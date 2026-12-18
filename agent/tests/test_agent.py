@@ -52,14 +52,14 @@ sys.exit(%d)
 '''
 
 
-def build_payload(value, rc=0):
+def build_payload(value, rc=0, extra=""):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("ansible/__init__.py", "")
         z.writestr("ansible/module_utils/__init__.py", "")
         z.writestr("ansible/module_utils/basic.py", "VALUE = %r\n" % value)
         z.writestr("ansible/modules/__init__.py", "")
-        z.writestr("ansible/modules/probe.py", MODULE % rc)
+        z.writestr("ansible/modules/probe.py", MODULE % rc + extra)
     return (WRAPPER % base64.b64encode(buf.getvalue()).decode()).encode()
 
 
@@ -108,6 +108,26 @@ class PayloadTests(unittest.TestCase):
         rc, out, err, mode = self.run_payload(payload)
         self.assertEqual(rc, 3)
         self.assertEqual(rc, vanilla(payload)[0])
+
+    def test_zip_files_are_reused_and_bounded(self):
+        self.agent.cache.keep = 2
+        for i in range(4):
+            payload = build_payload("v1", extra="# %d\n" % i)
+            for _ in range(2):
+                rc, out, err, mode = self.run_payload(payload)
+                self.assertEqual((rc, mode), (0, "warm"), err)
+        zips = [n for n in os.listdir(self.workdir) if n.endswith(".zip") and n != "cache.zip"]
+        self.assertEqual(len(zips), 2)
+        self.assertEqual(len(self.agent.cache.verdicts), 4)
+
+    def test_changed_compressed_entry_is_detected(self):
+        one = agent_mod.extract_zip(build_payload("v1"))
+        two = agent_mod.extract_zip(build_payload("v2"))
+        a = agent_mod.entry_digests(one)
+        b = agent_mod.entry_digests(two)
+        self.assertEqual(a["ansible/modules/probe.py"], b["ansible/modules/probe.py"])
+        self.assertNotEqual(a["ansible/module_utils/basic.py"], b["ansible/module_utils/basic.py"])
+        self.assertEqual(set(agent_mod.entry_digests(one, {"ansible/__init__.py"})), {"ansible/__init__.py"})
 
     def test_module_state_does_not_leak_between_runs(self):
         payload = build_payload("v1")

@@ -74,8 +74,8 @@ HUB_START_WAIT = 3.0
 
 
 
-def _ms(started):
-    return "%.1fms" % ((time.monotonic() - started) * 1000)
+def _ms(started, until=None):
+    return "%.1fms" % (((until or time.monotonic()) - started) * 1000)
 
 
 def _number(value):
@@ -215,6 +215,7 @@ class Connection(ConnectionBase):
     has_pipelining = True
 
     def __init__(self, play_context, *args, **kwargs):
+        self._warm_created = time.monotonic()
         super().__init__(play_context, *args, **kwargs)
         self._warm_delegate = connection_loader.get("ansible.builtin.ssh", play_context, *args, **kwargs)
         self._warm_built = {}
@@ -424,8 +425,9 @@ class Connection(ConnectionBase):
                 self._warm_launch(client, target, inner if payload_is_python else None)
                 started = time.monotonic()
                 result, out, err = client.call(request, in_data or b"")
-            display.vvvv("ansible-warm: exec mode=%s rc=%s total=%s %s" % (
-                result.get("mode"), result.get("rc"), _ms(started), _timing(result, len(in_data or b""))), host=self._warm_host())
+            display.vvvv("ansible-warm: exec mode=%s rc=%s total=%s age=%s pre=%s %s" % (
+                result.get("mode"), result.get("rc"), _ms(started), _ms(self._warm_created, started),
+                _ms(self._warm_entered, started), _timing(result, len(in_data or b""))), host=self._warm_host())
             return result["rc"], out, err
         except HubError as e:
             return self._warm_handle_error(e)
@@ -445,6 +447,7 @@ class Connection(ConnectionBase):
 
     def exec_command(self, cmd, in_data=None, sudoable=True):
         super().exec_command(cmd, in_data=in_data, sudoable=sudoable)
+        self._warm_entered = time.monotonic()
         result = self._warm_fast_exec(cmd, in_data)
         if result is not None:
             return result

@@ -24,6 +24,8 @@ DATA_TYPES = (STDIN, STDOUT, STDERR)
 EMPTY_TYPES = (STDIN_END, CANCEL, PING, PONG)
 CONNECTION_TYPES = (HELLO, PING, PONG)
 
+ZIP_FILES = 16
+VERDICTS = 256
 MAX_STDIN = 64 * 1024 * 1024
 BLOB_LIMIT = 64 * 1024 * 1024
 EXIT_PROTOCOL = 2
@@ -180,11 +182,35 @@ def module_name(payload):
     return match.group(1).decode() if match else None
 
 
+def entry_digests(raw, names=None):
+    digests = {}
+    view = memoryview(raw)
+    for info in zipfile.ZipFile(io.BytesIO(raw)).infolist():
+        if names is not None and info.filename not in names:
+            continue
+        header = raw[info.header_offset:info.header_offset + 30]
+        if len(header) != 30 or header[:4] != b"PK\x03\x04":
+            raise ValueError("bad local header")
+        name_len, extra_len = struct.unpack("<HH", header[26:30])
+        start = info.header_offset + 30 + name_len + extra_len
+        data = view[start:start + info.compress_size]
+        if len(data) != info.compress_size:
+            raise ValueError("truncated entry")
+        h = hashlib.sha256(struct.pack("<HIQ", info.compress_type, info.CRC, info.file_size))
+        h.update(data)
+        digests[info.filename] = h.digest()
+    return digests
+
+
 class ModuleCache:
-    def __init__(self, workdir):
+    def __init__(self, workdir, keep=ZIP_FILES):
         self.workdir = workdir
         self.prefix = None
-        self.hashes = {}
+        self.digests = {}
+        self.preloaded = {}
+        self.verdicts = {}
+        self.files = []
+        self.keep = keep
 
     def ensure(self, raw):
         if self.prefix is not None:
@@ -192,8 +218,7 @@ class ModuleCache:
         path = os.path.join(self.workdir, "cache.zip")
         with open(path, "wb") as f:
             f.write(raw)
-        archive = zipfile.ZipFile(io.BytesIO(raw))
-        self.hashes = {name: sha256(archive.read(name)) for name in archive.namelist()}
+        self.digests = entry_digests(raw)
         sys.path.insert(0, path)
         try:
             for name in ("ansible.module_utils.basic", "ansible.module_utils._internal._ansiballz._loader"):
@@ -204,36 +229,72 @@ class ModuleCache:
         finally:
             sys.path.remove(path)
         self.prefix = path + "/"
+        self.preloaded = self.loaded_files()
 
-    def prepare_child(self, raw):
-        loaded = dict((n, m) for n, m in sys.modules.items() if n == "ansible" or n.startswith("ansible."))
-        archive = zipfile.ZipFile(io.BytesIO(raw))
-        names = set(archive.namelist())
-        verified = set()
-        ok = True
-        for name, module in loaded.items():
-            path = getattr(module, "__file__", None) or ""
-            if self.prefix and path.startswith(self.prefix):
-                rel = path[len(self.prefix):]
-                if rel not in names or sha256(archive.read(rel)) != self.hashes.get(rel):
-                    ok = False
-                    break
-                verified.add(name)
-        if ok:
-            for name in loaded:
-                if name not in verified and not any(name.startswith(v + ".") for v in verified):
-                    ok = False
-                    break
-        if not ok:
-            for name in loaded:
+    def loaded_files(self):
+        files = {}
+        for name, module in list(sys.modules.items()):
+            if name == "ansible" or name.startswith("ansible."):
+                path = getattr(module, "__file__", None) or ""
+                files[name] = path[len(self.prefix):] if path.startswith(self.prefix) else None
+        return files
+
+    def matches(self, raw, digest):
+        verdict = self.verdicts.get(digest)
+        if verdict is None:
+            verdict = self.check(raw)
+            if len(self.verdicts) >= VERDICTS:
+                self.verdicts.clear()
+            self.verdicts[digest] = verdict
+        return verdict
+
+    def check(self, raw):
+        if self.loaded_files() != self.preloaded:
+            return False
+        rels = dict((n, r) for n, r in self.preloaded.items() if r is not None)
+        try:
+            current = entry_digests(raw, set(rels.values()))
+        except Exception:
+            return False
+        for rel in rels.values():
+            if rel not in current or current[rel] != self.digests.get(rel):
+                return False
+        verified = set(rels)
+        for name in self.preloaded:
+            if name not in verified and not any(name.startswith(v + ".") for v in verified):
+                return False
+        return True
+
+    def zip_path(self, raw, digest):
+        path = os.path.join(self.workdir, "%s.zip" % digest.hex())
+        if path in self.files:
+            self.files.remove(path)
+        else:
+            fd, tmp = tempfile.mkstemp(dir=self.workdir, suffix=".tmp")
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            os.rename(tmp, path)
+            while len(self.files) >= self.keep:
+                remove_quietly(self.files.pop(0))
+        self.files.append(path)
+        return path
+
+    def prepare(self, raw):
+        self.ensure(raw)
+        digest = sha256(raw)
+        if not self.matches(raw, digest):
+            return None
+        return self.zip_path(raw, digest)
+
+    def prepare_child(self, zip_path):
+        loaded = [(n, m) for n, m in sys.modules.items() if n == "ansible" or n.startswith("ansible.")]
+        if zip_path is None:
+            for name, _ in loaded:
                 del sys.modules[name]
             return "cold"
-        fd, path = tempfile.mkstemp(dir=self.workdir, suffix=".zip")
-        with os.fdopen(fd, "wb") as f:
-            f.write(raw)
-        for name, module in loaded.items():
+        for name, module in loaded:
             if hasattr(module, "__path__"):
-                module.__path__ = [path + "/" + name.replace(".", "/")]
+                module.__path__ = [zip_path + "/" + name.replace(".", "/")]
         return "warm"
 
 
@@ -420,7 +481,7 @@ class Agent:
 
     def run_payload(self, payload, raw, timing):
         started = time.monotonic()
-        self.cache.ensure(raw)
+        zip_path = self.cache.prepare(raw)
         code = compile(payload, "/tmp/ansiballz.py", "exec")
         timing["setup"] = elapsed_ms(started)
         started = time.monotonic()
@@ -446,7 +507,7 @@ class Agent:
                 sys.stdin = io.TextIOWrapper(io.FileIO(0, "r", closefd=False))
                 sys.stdout = io.TextIOWrapper(io.FileIO(1, "w", closefd=False), write_through=True)
                 sys.stderr = io.TextIOWrapper(io.FileIO(2, "w", closefd=False), write_through=True)
-                mode = self.cache.prepare_child(raw)
+                mode = self.cache.prepare_child(zip_path)
                 os.write(mode_w, ("%s %.1f" % (mode, elapsed_ms(started))).encode())
                 os.close(mode_w)
                 sys.argv = ["/tmp/ansiballz.py"]
