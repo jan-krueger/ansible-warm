@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -194,14 +194,24 @@ impl Hub {
                 let Some(agent) = guard.as_mut() else {
                     return need_launch();
                 };
+                let started = Instant::now();
                 let result = agent
                     .exec(&cmd, python.as_deref(), executable.as_deref(), stdin)
                     .await;
+                let hub_ms = elapsed_ms(started);
                 settle(
                     &mut guard,
                     &target,
                     result.map(|out| Reply::Done {
-                        result: json!({ "rc": out.result.rc, "mode": out.result.mode }),
+                        result: json!({
+                            "rc": out.result.rc,
+                            "mode": out.result.mode,
+                            "timing": out.result.timing,
+                            "hub_ms": hub_ms,
+                            "sent": out.sent,
+                            "received": out.received,
+                            "encode_ms": out.encode_ms,
+                        }),
                         stdout: out.stdout,
                         stderr: out.stderr,
                     }),
@@ -225,11 +235,20 @@ impl Hub {
                 let Some(agent) = guard.as_mut() else {
                     return need_launch();
                 };
+                let started = Instant::now();
                 let result = agent.put(&path, stdin).await;
+                let hub_ms = elapsed_ms(started);
                 settle(
                     &mut guard,
                     &target,
-                    result.map(|r| Reply::ok(json!({ "size": r.size, "sha256": r.sha256 }))),
+                    result.map(|r| {
+                        Reply::ok(json!({
+                            "size": r.size,
+                            "sha256": r.sha256,
+                            "timing": r.timing,
+                            "hub_ms": hub_ms,
+                        }))
+                    }),
                 )
             }
             ClientRequest::Fetch { target, path } => {
@@ -496,6 +515,10 @@ fn check_remote_path(path: &str) -> Result<(), Reply> {
             "path must be absolute",
         ))
     }
+}
+
+fn elapsed_ms(started: Instant) -> f64 {
+    (started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0
 }
 
 #[cfg(test)]

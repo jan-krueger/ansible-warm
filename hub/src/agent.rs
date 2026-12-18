@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
@@ -139,13 +139,31 @@ struct WireLimits {
     data: u32,
 }
 
-#[derive(Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Debug, Default, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentResult {
     pub rc: Option<i32>,
     pub mode: Option<String>,
     pub size: Option<u64>,
     pub sha256: Option<String>,
+    pub timing: Option<BTreeMap<String, f64>>,
+}
+
+const TIMING_ENTRIES: usize = 8;
+const TIMING_NAME: usize = 24;
+
+fn clean_timing(timing: BTreeMap<String, f64>) -> BTreeMap<String, f64> {
+    timing
+        .into_iter()
+        .filter(|(name, ms)| {
+            !name.is_empty()
+                && name.len() <= TIMING_NAME
+                && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                && ms.is_finite()
+                && (0.0..=86_400_000.0).contains(ms)
+        })
+        .take(TIMING_ENTRIES)
+        .collect()
 }
 
 #[derive(Deserialize, Debug)]
@@ -160,6 +178,9 @@ pub struct Output {
     pub result: AgentResult,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    pub sent: usize,
+    pub received: usize,
+    pub encode_ms: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -463,11 +484,15 @@ impl Agent {
                 .await?;
         }
         self.writer.flush().await.map_err(FrameError::from)?;
-        let mut out = Output::default();
+        let mut out = Output {
+            sent: stdin.map_or(0, <[u8]>::len),
+            ..Output::default()
+        };
         loop {
             let f = frame::read_frame(&mut self.reader, &self.limits)
                 .await?
                 .ok_or_else(|| AgentError::Protocol("agent closed the channel".into()))?;
+            out.received += f.body.len() + 9;
             if f.request != id {
                 return Err(AgentError::Protocol(format!(
                     "{:?} frame for request {} while waiting for {id}",
@@ -489,6 +514,12 @@ impl Agent {
                 }
                 FrameType::Result => {
                     out.result = json::parse(&f.body)?;
+                    out.result.timing = out
+                        .result
+                        .timing
+                        .take()
+                        .map(clean_timing)
+                        .filter(|t| !t.is_empty());
                     return Ok(out);
                 }
                 FrameType::Error => {
@@ -518,12 +549,16 @@ impl Agent {
         });
         if python.is_some() && self.hello.capabilities.iter().any(|c| c == "dedup") {
             let budget = dedup::STORE_LIMIT.saturating_sub(self.known_bytes);
-            if let Some(enc) = dedup::encode(stdin, &self.known, budget) {
+            let started = std::time::Instant::now();
+            let encoded = dedup::encode(stdin, &self.known, budget);
+            let encode_ms = (started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0;
+            if let Some(enc) = encoded {
                 if let Some(h) = header.as_object_mut() {
                     h.insert("dedup".into(), enc.spec);
                 }
                 match self.call(&header, Some(&enc.stdin)).await {
-                    Ok(out) => {
+                    Ok(mut out) => {
+                        out.encode_ms = encode_ms;
                         log_debug!(
                             "exec sent {} of {} payload bytes",
                             enc.stdin.len(),
@@ -799,6 +834,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn timing_keeps_only_plain_names_and_sane_values() {
+        let raw: BTreeMap<String, f64> = [
+            ("run", 12.5),
+            ("Run", 1.0),
+            ("\u{1b}[31m", 1.0),
+            ("", 1.0),
+            ("negative", -1.0),
+            ("nan", f64::NAN),
+            ("huge", 1e12),
+            ("a_very_long_name_beyond_the_limit", 1.0),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let clean = clean_timing(raw);
+        assert_eq!(
+            clean.into_iter().collect::<Vec<_>>(),
+            vec![("run".to_string(), 12.5)]
+        );
+        let many: BTreeMap<String, f64> = ('a'..='z').map(|c| (c.to_string(), 1.0)).collect();
+        assert_eq!(clean_timing(many).len(), TIMING_ENTRIES);
+    }
+
     #[tokio::test]
     async fn exec_passes_stdin_and_returns_output_and_rc() {
         let mut agent = start().await;
@@ -810,6 +869,9 @@ mod tests {
         assert_eq!(out.stderr, b"err\n");
         assert_eq!(out.result.rc, Some(3));
         assert_eq!(out.result.mode.as_deref(), Some("shell"));
+        assert_eq!(out.sent, 5);
+        let timing = out.result.timing.unwrap();
+        assert!(timing.get("run").is_some_and(|ms| *ms >= 0.0), "{timing:?}");
         let out = agent.exec("printf ok", None, None, b"").await.unwrap();
         assert_eq!(
             (out.stdout.as_slice(), out.result.rc),
@@ -843,6 +905,8 @@ mod tests {
         let mut agent = start().await;
         let r = agent.put(path_s, &data).await.unwrap();
         assert_eq!(r.size, Some(data.len() as u64));
+        let timing = r.timing.unwrap();
+        assert!(timing.contains_key("receive") && timing.contains_key("fsync"));
         assert_eq!(std::fs::read(&path).unwrap(), data);
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         let umask = rustix::process::umask(rustix::fs::Mode::empty());

@@ -73,6 +73,31 @@ HELLO, REQUEST, STDIN, STDIN_END, STDOUT, STDERR, RESULT, ERROR = range(1, 9)
 HUB_START_WAIT = 3.0
 
 
+
+def _ms(started):
+    return "%.1fms" % ((time.monotonic() - started) * 1000)
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _timing(result, size):
+    parts = []
+    if _number(result.get("hub_ms")):
+        parts.append("hub=%.1fms" % result["hub_ms"])
+    if _number(result.get("sent")):
+        parts.append("sent=%d/%dB" % (result["sent"], size))
+    if _number(result.get("received")):
+        parts.append("received=%dB" % result["received"])
+    if _number(result.get("encode_ms")):
+        parts.append("encode=%.1fms" % result["encode_ms"])
+    timing = result.get("timing")
+    if isinstance(timing, dict):
+        parts.extend("%s=%.1f" % (k, v) for k, v in sorted(timing.items())
+                     if isinstance(k, str) and k.replace("_", "").isalpha() and k.islower() and _number(v))
+    return " ".join(parts)
+
 class HubError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
@@ -354,12 +379,13 @@ class Connection(ConnectionBase):
                 "password": (b.get_option("become_pass") or None) if b.prompt else None,
             }
             request["expected_user"] = target["become_user"]
+        started = time.monotonic()
         try:
             result = client.call(request)[0]
         finally:
             request.pop("become", None)
-        display.vvv("ansible-warm: agent for %s as %s (python %s)" % (
-            self._warm_host(), result.get("user"), result.get("python")), host=self._warm_host())
+        display.vvv("ansible-warm: agent for %s as %s (python %s) in %s" % (
+            self._warm_host(), result.get("user"), result.get("python"), _ms(started)), host=self._warm_host())
 
     def _warm_fast_exec(self, cmd, in_data):
         if not self.get_option("warm_enabled"):
@@ -389,14 +415,17 @@ class Connection(ConnectionBase):
                 "python": inner if payload_is_python else None,
                 "executable": executable,
             }
+            started = time.monotonic()
             try:
                 result, out, err = client.call(request, in_data or b"")
             except HubError as e:
                 if e.code != "need_launch":
                     raise
                 self._warm_launch(client, target, inner if payload_is_python else None)
+                started = time.monotonic()
                 result, out, err = client.call(request, in_data or b"")
-            display.vvvv("ansible-warm: exec mode=%s rc=%s" % (result.get("mode"), result.get("rc")), host=self._warm_host())
+            display.vvvv("ansible-warm: exec mode=%s rc=%s total=%s %s" % (
+                result.get("mode"), result.get("rc"), _ms(started), _timing(result, len(in_data or b""))), host=self._warm_host())
             return result["rc"], out, err
         except HubError as e:
             return self._warm_handle_error(e)
@@ -419,13 +448,21 @@ class Connection(ConnectionBase):
         result = self._warm_fast_exec(cmd, in_data)
         if result is not None:
             return result
-        return self._warm_delegate.exec_command(cmd, in_data=in_data, sudoable=sudoable)
+        started = time.monotonic()
+        try:
+            return self._warm_delegate.exec_command(cmd, in_data=in_data, sudoable=sudoable)
+        finally:
+            display.vvvv("ansible-warm: exec via plain ssh total=%s" % _ms(started), host=self._warm_host())
 
     def put_file(self, in_path, out_path):
         super().put_file(in_path, out_path)
         if self._warm_fast_put(in_path, out_path):
             return None
-        return self._warm_delegate.put_file(in_path, out_path)
+        started = time.monotonic()
+        try:
+            return self._warm_delegate.put_file(in_path, out_path)
+        finally:
+            display.vvvv("ansible-warm: put via plain ssh total=%s" % _ms(started), host=self._warm_host())
 
     def _warm_fast_put(self, in_path, out_path):
         if not self.get_option("warm_enabled") or not os.path.isabs(out_path):
@@ -445,13 +482,17 @@ class Connection(ConnectionBase):
             with open(in_path, "rb") as f:
                 data = f.read()
             request = {"op": "put", "target": target, "path": out_path}
+            started = time.monotonic()
             try:
-                client.call(request, data)
+                result = client.call(request, data)[0]
             except HubError as e:
                 if e.code != "need_launch":
                     raise
                 self._warm_launch(client, target, None)
-                client.call(request, data)
+                started = time.monotonic()
+                result = client.call(request, data)[0]
+            display.vvvv("ansible-warm: put %dB total=%s %s" % (
+                len(data), _ms(started), _timing(result, len(data))), host=self._warm_host())
             return True
         except HubError as e:
             if e.code == "failed":
@@ -461,7 +502,11 @@ class Connection(ConnectionBase):
 
     def fetch_file(self, in_path, out_path):
         super().fetch_file(in_path, out_path)
-        return self._warm_delegate.fetch_file(in_path, out_path)
+        started = time.monotonic()
+        try:
+            return self._warm_delegate.fetch_file(in_path, out_path)
+        finally:
+            display.vvvv("ansible-warm: fetch via plain ssh total=%s" % _ms(started), host=self._warm_host())
 
     def reset(self):
         client = self._warm_client()

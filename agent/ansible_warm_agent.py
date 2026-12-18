@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 PROTO = 1
@@ -303,7 +304,9 @@ class Agent:
             op = header.get("op")
             try:
                 if op == "exec":
-                    self.op_exec(request, header, self.collect_stdin(request))
+                    started = time.monotonic()
+                    stdin = self.collect_stdin(request)
+                    self.op_exec(request, header, stdin, started)
                 elif op == "put":
                     self.op_put(request, header)
                 elif op == "fetch":
@@ -329,12 +332,16 @@ class Agent:
                 raise ProtocolError("stdin too large")
             parts.append(body)
 
-    def op_exec(self, request, header, stdin):
+    def op_exec(self, request, header, stdin, request_started=None):
         cmd = header.get("cmd")
         if not isinstance(cmd, str):
             raise OpError("exec needs cmd")
         python = header.get("python")
         spec = header.get("dedup")
+        timing = {}
+        if request_started is not None:
+            timing["receive"] = elapsed_ms(request_started)
+        started = time.monotonic()
         if spec is not None:
             try:
                 stdin = self.rebuild(spec, stdin)
@@ -342,6 +349,7 @@ class Agent:
                 self.blobs.clear()
                 self.blob_bytes = 0
                 raise
+            timing["rebuild"] = elapsed_ms(started)
         executable = header.get("executable") or "/bin/sh"
         if not isinstance(executable, str) or not os.path.isabs(executable):
             raise OpError("executable must be an absolute path")
@@ -349,15 +357,19 @@ class Agent:
         if isinstance(python, str) and stdin.startswith(b"#!") and same_file(python, sys.executable):
             raw = extract_zip(stdin)
         if raw is not None:
-            rc, out, err, mode = self.run_payload(stdin, raw)
+            rc, out, err, mode = self.run_payload(stdin, raw, timing)
             self.log("exec mode=%s module=%s rc=%d" % (mode, module_name(stdin) or "?", rc))
         else:
+            started = time.monotonic()
             rc, out, err = run_shell(executable, cmd, stdin)
+            timing["run"] = elapsed_ms(started)
             mode = "shell"
             self.log("exec mode=shell rc=%d cmd=%s" % (rc, cmd[:200]))
         self.ch.send_data(STDOUT, request, out)
         self.ch.send_data(STDERR, request, err)
-        self.ch.send_json(RESULT, request, {"rc": rc, "mode": mode})
+        if request_started is not None:
+            timing["agent_total"] = elapsed_ms(request_started)
+        self.ch.send_json(RESULT, request, {"rc": rc, "mode": mode, "timing": timing})
 
     def rebuild(self, spec, data):
         try:
@@ -406,9 +418,12 @@ class Agent:
             raise DedupMismatch("payload hash mismatch")
         return payload
 
-    def run_payload(self, payload, raw):
+    def run_payload(self, payload, raw, timing):
+        started = time.monotonic()
         self.cache.ensure(raw)
         code = compile(payload, "/tmp/ansiballz.py", "exec")
+        timing["setup"] = elapsed_ms(started)
+        started = time.monotonic()
         out_r, out_w = os.pipe()
         err_r, err_w = os.pipe()
         mode_r, mode_w = os.pipe()
@@ -432,7 +447,7 @@ class Agent:
                 sys.stdout = io.TextIOWrapper(io.FileIO(1, "w", closefd=False), write_through=True)
                 sys.stderr = io.TextIOWrapper(io.FileIO(2, "w", closefd=False), write_through=True)
                 mode = self.cache.prepare_child(raw)
-                os.write(mode_w, mode.encode())
+                os.write(mode_w, ("%s %.1f" % (mode, elapsed_ms(started))).encode())
                 os.close(mode_w)
                 sys.argv = ["/tmp/ansiballz.py"]
                 status = 0
@@ -461,7 +476,13 @@ class Agent:
         os.close(mode_w)
         out, err, mode = drain([out_r, err_r, mode_r])
         _, status = os.waitpid(pid, 0)
-        return wait_status(status), out, err, mode.decode() or "failed"
+        timing["run"] = elapsed_ms(started)
+        mode, _, prepared = mode.decode().partition(" ")
+        try:
+            timing["child_prepare"] = float(prepared)
+        except ValueError:
+            pass
+        return wait_status(status), out, err, mode or "failed"
 
     def op_put(self, request, header):
         path = header.get("path")
@@ -476,6 +497,8 @@ class Agent:
             raise OpError("cannot create %s: %s" % (path, e.strerror))
         digest = hashlib.sha256()
         size = 0
+        timing = {}
+        started = time.monotonic()
         try:
             with os.fdopen(fd, "wb") as f:
                 while True:
@@ -490,7 +513,10 @@ class Agent:
                     digest.update(body)
                     size += len(body)
                 f.flush()
+                timing["receive"] = elapsed_ms(started)
+                started = time.monotonic()
                 os.fsync(f.fileno())
+                timing["fsync"] = elapsed_ms(started)
                 os.fchmod(f.fileno(), 0o666 & ~self.umask)
             os.rename(tmp, path)
         except OSError as e:
@@ -500,7 +526,7 @@ class Agent:
             remove_quietly(tmp)
             raise
         self.log("put size=%d path=%s" % (size, path))
-        self.ch.send_json(RESULT, request, {"size": size, "sha256": digest.hexdigest()})
+        self.ch.send_json(RESULT, request, {"size": size, "sha256": digest.hexdigest(), "timing": timing})
 
     def op_fetch(self, request, header):
         path = header.get("path")
@@ -521,6 +547,10 @@ class Agent:
             raise OpError("cannot read %s: %s" % (path, e.strerror))
         self.log("fetch size=%d path=%s" % (size, path))
         self.ch.send_json(RESULT, request, {"size": size, "sha256": digest.hexdigest()})
+
+
+def elapsed_ms(started):
+    return round((time.monotonic() - started) * 1000, 1)
 
 
 def same_file(a, b):

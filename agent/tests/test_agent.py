@@ -83,7 +83,8 @@ class PayloadTests(unittest.TestCase):
     def run_payload(self, payload):
         raw = agent_mod.extract_zip(payload)
         self.assertIsNotNone(raw)
-        return self.agent.run_payload(payload, raw)
+        self.timing = {}
+        return self.agent.run_payload(payload, raw, self.timing)
 
     def test_warm_run_matches_vanilla(self):
         payload = build_payload("v1")
@@ -91,6 +92,8 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(mode, "warm", err)
         self.assertEqual((rc, out), vanilla(payload))
         self.assertEqual(json.loads(out.decode()), {"value": "v1", "argv": []})
+        self.assertEqual(sorted(self.timing), ["child_prepare", "run", "setup"])
+        self.assertTrue(all(v >= 0 for v in self.timing.values()))
 
     def test_changed_module_utils_run_cold_and_correct(self):
         self.run_payload(build_payload("v1"))
