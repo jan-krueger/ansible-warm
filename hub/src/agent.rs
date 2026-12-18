@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
@@ -12,8 +13,10 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
+use crate::dedup;
 use crate::frame::{self, FrameError, FrameType, Limits};
 use crate::json::{self, JsonError};
+use crate::log_debug;
 use crate::secret::Secret;
 
 pub const AGENT_SOURCE: &[u8] = include_bytes!("../../agent/ansible_warm_agent.py");
@@ -22,7 +25,8 @@ const EXIT_INTEGRITY: i32 = 97;
 const MAX_OUTPUT: usize = 512 * 1024 * 1024;
 const STDERR_TAIL: usize = 4096;
 const BECOME_OUTPUT: usize = 64 * 1024;
-const KNOWN_CAPABILITIES: &[&str] = &["exec", "put", "fetch"];
+const WRITE_BUFFER: usize = 2 * 1024 * 1024;
+const KNOWN_CAPABILITIES: &[&str] = &["exec", "put", "fetch", "dedup"];
 
 pub fn sha256_hex(data: &[u8]) -> String {
     Sha256::digest(data)
@@ -195,6 +199,8 @@ pub struct Agent {
     limits: Limits,
     next_request: u32,
     broken: bool,
+    known: HashSet<String>,
+    known_bytes: usize,
     pub hello: AgentHello,
 }
 
@@ -236,13 +242,15 @@ impl Agent {
         let limits = Limits::default();
         let mut agent = Self {
             child,
-            writer: BufWriter::new(stdin),
+            writer: BufWriter::with_capacity(WRITE_BUFFER, stdin),
             reader: BufReader::new(stdout),
             stderr_tail,
             stderr_rx: Some(stderr_rx),
             limits,
             next_request: 1,
             broken: false,
+            known: HashSet::new(),
+            known_bytes: 0,
             hello: placeholder_hello(),
         };
         match tokio::time::timeout(opts.hello_timeout, agent.bootstrap(source, opts, become_)).await
@@ -437,7 +445,7 @@ impl Agent {
     ) -> Result<Output, AgentError> {
         let id = self.allocate_request();
         let body = json::encode(header)?;
-        frame::write_frame(
+        frame::queue_frame(
             &mut self.writer,
             FrameType::Request,
             id,
@@ -448,12 +456,13 @@ impl Agent {
         if let Some(data) = stdin {
             let chunk = usize::try_from(self.limits.data).unwrap_or(usize::MAX);
             for part in data.chunks(chunk) {
-                frame::write_frame(&mut self.writer, FrameType::Stdin, id, part, &self.limits)
+                frame::queue_frame(&mut self.writer, FrameType::Stdin, id, part, &self.limits)
                     .await?;
             }
-            frame::write_frame(&mut self.writer, FrameType::StdinEnd, id, &[], &self.limits)
+            frame::queue_frame(&mut self.writer, FrameType::StdinEnd, id, &[], &self.limits)
                 .await?;
         }
+        self.writer.flush().await.map_err(FrameError::from)?;
         let mut out = Output::default();
         loop {
             let f = frame::read_frame(&mut self.reader, &self.limits)
@@ -501,12 +510,43 @@ impl Agent {
         executable: Option<&str>,
         stdin: &[u8],
     ) -> Result<Output, AgentError> {
-        let header = serde_json::json!({
+        let mut header = serde_json::json!({
             "op": "exec",
             "cmd": cmd,
             "python": python,
             "executable": executable,
         });
+        if python.is_some() && self.hello.capabilities.iter().any(|c| c == "dedup") {
+            let budget = dedup::STORE_LIMIT.saturating_sub(self.known_bytes);
+            if let Some(enc) = dedup::encode(stdin, &self.known, budget) {
+                if let Some(h) = header.as_object_mut() {
+                    h.insert("dedup".into(), enc.spec);
+                }
+                match self.call(&header, Some(&enc.stdin)).await {
+                    Ok(out) => {
+                        log_debug!(
+                            "exec sent {} of {} payload bytes",
+                            enc.stdin.len(),
+                            stdin.len()
+                        );
+                        for (hash, len) in enc.new_blobs {
+                            self.known_bytes += len;
+                            self.known.insert(hash);
+                        }
+                        return Ok(out);
+                    }
+                    Err(AgentError::Remote { code, message }) if code == "dedup_mismatch" => {
+                        log_debug!("dedup mismatch ({message}), resending in full");
+                        self.known.clear();
+                        self.known_bytes = 0;
+                        if let Some(h) = header.as_object_mut() {
+                            h.remove("dedup");
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         self.call(&header, Some(stdin)).await
     }
 
@@ -1043,12 +1083,19 @@ exit 1
         let argv: Vec<OsString> = vec![
             "sh".into(),
             "-c".into(),
-            "echo BECOME-SUCCESS-k1; echo junk; sleep 5".into(),
+            "printf 'BECOME-SUCCESS-k1\\njunk\\n'; sleep 5".into(),
         ];
         let e = Agent::spawn(&argv, &AgentOptions::default(), Some(&become_spec(None)))
             .await
             .unwrap_err();
         assert!(matches!(e, AgentError::Handshake(_)), "{e}");
+        let argv: Vec<OsString> = vec![
+            "sh".into(),
+            "-c".into(),
+            "echo BECOME-SUCCESS-k1; sleep 0.2; echo junk; sleep 1".into(),
+        ];
+        let r = Agent::spawn(&argv, &AgentOptions::default(), Some(&become_spec(None))).await;
+        assert!(r.is_err());
     }
 
     #[test]

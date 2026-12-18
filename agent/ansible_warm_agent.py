@@ -15,7 +15,7 @@ import zipfile
 
 PROTO = 1
 VERSION = "0.1.0"
-CAPABILITIES = ["exec", "put", "fetch"]
+CAPABILITIES = ["exec", "put", "fetch", "dedup"]
 
 HELLO, REQUEST, STDIN, STDIN_END, STDOUT, STDERR, RESULT, ERROR, CANCEL, PING, PONG = range(1, 12)
 JSON_TYPES = (HELLO, REQUEST, RESULT, ERROR)
@@ -24,6 +24,7 @@ EMPTY_TYPES = (STDIN_END, CANCEL, PING, PONG)
 CONNECTION_TYPES = (HELLO, PING, PONG)
 
 MAX_STDIN = 64 * 1024 * 1024
+BLOB_LIMIT = 64 * 1024 * 1024
 EXIT_PROTOCOL = 2
 
 ZIP_PATTERNS = (
@@ -37,7 +38,11 @@ class ProtocolError(Exception):
 
 
 class OpError(Exception):
-    pass
+    code = "failed"
+
+
+class DedupMismatch(OpError):
+    code = "dedup_mismatch"
 
 
 class Channel:
@@ -46,6 +51,8 @@ class Channel:
         self.writer = writer
         self.json_limit = 64 * 1024
         self.data_limit = 1024 * 1024
+        self.pending = []
+        self.pending_bytes = 0
 
     def _read_exact(self, n):
         chunks = []
@@ -80,19 +87,28 @@ class Channel:
             raise ProtocolError("bad request id")
         return kind, request, self._read_exact(size) if size else b""
 
-    def send(self, kind, request, body=b""):
-        self.writer.write(struct.pack(">IBI", len(body) + 5, kind, request))
+    def send(self, kind, request, body=b"", flush=True):
+        self.pending.append(struct.pack(">IBI", len(body) + 5, kind, request))
         if body:
-            self.writer.write(body)
+            self.pending.append(body)
+        self.pending_bytes += len(body) + 9
+        if flush or self.pending_bytes >= self.data_limit:
+            self.flush()
+
+    def flush(self):
+        if self.pending:
+            self.writer.write(b"".join(self.pending))
+            self.pending = []
+            self.pending_bytes = 0
         self.writer.flush()
 
-    def send_json(self, kind, request, value):
-        self.send(kind, request, json.dumps(value, separators=(",", ":")).encode())
+    def send_json(self, kind, request, value, flush=True):
+        self.send(kind, request, json.dumps(value, separators=(",", ":")).encode(), flush)
 
     def send_data(self, kind, request, data):
         view = memoryview(data)
         for start in range(0, len(view), self.data_limit):
-            self.send(kind, request, bytes(view[start:start + self.data_limit]))
+            self.send(kind, request, bytes(view[start:start + self.data_limit]), flush=False)
 
 
 def harden():
@@ -225,6 +241,8 @@ class Agent:
         self.ch = channel
         self.workdir = workdir
         self.cache = ModuleCache(workdir)
+        self.blobs = {}
+        self.blob_bytes = 0
         self.audit = False
         mask = os.umask(0)
         os.umask(mask)
@@ -293,7 +311,7 @@ class Agent:
                 else:
                     raise OpError("unknown operation %r" % op)
             except OpError as e:
-                self.ch.send_json(ERROR, request, {"code": "failed", "message": str(e)})
+                self.ch.send_json(ERROR, request, {"code": e.code, "message": str(e)})
 
     def collect_stdin(self, request):
         parts = []
@@ -316,6 +334,14 @@ class Agent:
         if not isinstance(cmd, str):
             raise OpError("exec needs cmd")
         python = header.get("python")
+        spec = header.get("dedup")
+        if spec is not None:
+            try:
+                stdin = self.rebuild(spec, stdin)
+            except DedupMismatch:
+                self.blobs.clear()
+                self.blob_bytes = 0
+                raise
         executable = header.get("executable") or "/bin/sh"
         if not isinstance(executable, str) or not os.path.isabs(executable):
             raise OpError("executable must be an absolute path")
@@ -332,6 +358,53 @@ class Agent:
         self.ch.send_data(STDOUT, request, out)
         self.ch.send_data(STDERR, request, err)
         self.ch.send_json(RESULT, request, {"rc": rc, "mode": mode})
+
+    def rebuild(self, spec, data):
+        try:
+            view = memoryview(data)
+            pos = int(spec["prefix"])
+            prefix = bytes(view[:pos])
+            parts = []
+            for part in spec["parts"]:
+                kind = part[0]
+                if kind == "i":
+                    n = int(part[1])
+                    parts.append(bytes(view[pos:pos + n]))
+                    pos += n
+                elif kind == "n":
+                    n = int(part[2])
+                    blob = bytes(view[pos:pos + n])
+                    pos += n
+                    if hashlib.sha256(blob).hexdigest() != part[1]:
+                        raise DedupMismatch("blob hash mismatch")
+                    if part[1] not in self.blobs and self.blob_bytes + n <= BLOB_LIMIT:
+                        self.blobs[part[1]] = blob
+                        self.blob_bytes += n
+                    parts.append(blob)
+                elif kind == "r":
+                    blob = self.blobs.get(part[1])
+                    if blob is None:
+                        raise DedupMismatch("unknown blob")
+                    parts.append(blob)
+                else:
+                    raise DedupMismatch("unknown part")
+            suffix = bytes(view[pos:])
+            if len(suffix) != int(spec["suffix"]):
+                raise DedupMismatch("length mismatch")
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise DedupMismatch("malformed spec")
+        raw = b"".join(parts)
+        keep = spec.get("keep")
+        if keep is not None and keep not in self.blobs:
+            if hashlib.sha256(raw).hexdigest() != keep:
+                raise DedupMismatch("zip hash mismatch")
+            if self.blob_bytes + len(raw) <= BLOB_LIMIT:
+                self.blobs[keep] = raw
+                self.blob_bytes += len(raw)
+        payload = prefix + base64.b64encode(raw) + suffix
+        if hashlib.sha256(payload).hexdigest() != spec.get("sha256"):
+            raise DedupMismatch("payload hash mismatch")
+        return payload
 
     def run_payload(self, payload, raw):
         self.cache.ensure(raw)
@@ -443,7 +516,7 @@ class Agent:
                         break
                     digest.update(chunk)
                     size += len(chunk)
-                    self.ch.send(STDOUT, request, chunk)
+                    self.ch.send(STDOUT, request, chunk, flush=False)
         except OSError as e:
             raise OpError("cannot read %s: %s" % (path, e.strerror))
         self.log("fetch size=%d path=%s" % (size, path))

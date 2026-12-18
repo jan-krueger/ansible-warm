@@ -5,6 +5,11 @@
   tasks:
     - name: warm-up
       ansible.builtin.ping:
+      loop: [1, 2]
+
+    - name: warm-up become
+      ansible.builtin.ping:
+      become: true
 
     - name: ping
       ansible.builtin.ping:

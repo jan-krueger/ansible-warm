@@ -235,6 +235,18 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     body: &[u8],
     limits: &Limits,
 ) -> Result<(), FrameError> {
+    queue_frame(writer, kind, request, body, limits).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub async fn queue_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    kind: FrameType,
+    request: u32,
+    body: &[u8],
+    limits: &Limits,
+) -> Result<(), FrameError> {
     let body_len = u32::try_from(body.len()).map_err(|_| FrameError::TooLarge {
         kind,
         len: u32::MAX,
@@ -249,7 +261,6 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     request_part.copy_from_slice(&request.to_be_bytes());
     writer.write_all(&prefix).await?;
     writer.write_all(body).await?;
-    writer.flush().await?;
     Ok(())
 }
 

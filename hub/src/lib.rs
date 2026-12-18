@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod dedup;
 pub mod frame;
 pub mod json;
 pub mod lifetime;
