@@ -316,6 +316,9 @@ class Agent:
         if not isinstance(cmd, str):
             raise OpError("exec needs cmd")
         python = header.get("python")
+        executable = header.get("executable") or "/bin/sh"
+        if not isinstance(executable, str) or not os.path.isabs(executable):
+            raise OpError("executable must be an absolute path")
         raw = None
         if isinstance(python, str) and stdin.startswith(b"#!") and same_file(python, sys.executable):
             raw = extract_zip(stdin)
@@ -323,7 +326,7 @@ class Agent:
             rc, out, err, mode = self.run_payload(stdin, raw)
             self.log("exec mode=%s module=%s rc=%d" % (mode, module_name(stdin) or "?", rc))
         else:
-            rc, out, err = run_shell(cmd, stdin)
+            rc, out, err = run_shell(executable, cmd, stdin)
             mode = "shell"
             self.log("exec mode=shell rc=%d cmd=%s" % (rc, cmd[:200]))
         self.ch.send_data(STDOUT, request, out)
@@ -454,8 +457,8 @@ def same_file(a, b):
         return False
 
 
-def run_shell(cmd, stdin):
-    proc = subprocess.Popen(["/bin/sh", "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+def run_shell(executable, cmd, stdin):
+    proc = subprocess.Popen([executable, "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, close_fds=True)
     out, err = proc.communicate(stdin)
     return proc.returncode, out, err

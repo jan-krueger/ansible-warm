@@ -99,7 +99,7 @@ async fn hello(stream: &mut UnixStream, proto: u32) -> frame::Frame {
 }
 
 #[tokio::test]
-async fn handshake_ping_and_unimplemented_request() {
+async fn handshake_ping_and_requests() {
     let run = Run::new();
     let mut hub = run.start_hub(&[]);
     wait_for(&run.socket());
@@ -122,13 +122,48 @@ async fn handshake_ping_and_unimplemented_request() {
         FrameType::Pong
     );
 
+    frame::write_frame(
+        &mut s,
+        FrameType::Request,
+        3,
+        br#"{"op":"stage0","python":"/usr/bin/python3"}"#,
+        &limits,
+    )
+    .await
+    .unwrap();
+    let res = frame::read_frame(&mut s, &limits).await.unwrap().unwrap();
+    assert_eq!((res.kind, res.request), (FrameType::Result, 3));
+    let v: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+    assert!(
+        v["stage0"]
+            .as_str()
+            .unwrap()
+            .starts_with("/usr/bin/python3 -c '")
+    );
+    assert_eq!(v["agent_sha256"].as_str().unwrap().len(), 64);
+
+    let exec = br#"{"op":"exec","target":{"control_path":"/tmp/cp","host":"h","become_user":null},"cmd":"true","python":null}"#;
+    frame::write_frame(&mut s, FrameType::Request, 4, exec, &limits)
+        .await
+        .unwrap();
+    frame::write_frame(&mut s, FrameType::Stdin, 4, b"data", &limits)
+        .await
+        .unwrap();
+    frame::write_frame(&mut s, FrameType::StdinEnd, 4, &[], &limits)
+        .await
+        .unwrap();
+    let err = frame::read_frame(&mut s, &limits).await.unwrap().unwrap();
+    assert_eq!((err.kind, err.request), (FrameType::Error, 4));
+    let v: serde_json::Value = serde_json::from_slice(&err.body).unwrap();
+    assert_eq!(v["code"], "need_launch");
+
     frame::write_frame(&mut s, FrameType::Request, 5, br#"{"op":"exec"}"#, &limits)
         .await
         .unwrap();
     let err = frame::read_frame(&mut s, &limits).await.unwrap().unwrap();
     assert_eq!((err.kind, err.request), (FrameType::Error, 5));
     let v: serde_json::Value = serde_json::from_slice(&err.body).unwrap();
-    assert_eq!(v["code"], "unsupported");
+    assert_eq!(v["code"], "invalid_request");
 
     hub.kill().unwrap();
     hub.wait().unwrap();

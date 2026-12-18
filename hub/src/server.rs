@@ -1,6 +1,8 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
+
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
@@ -8,6 +10,7 @@ use tokio::net::{UnixListener, UnixStream};
 use crate::frame::{self, FrameError, FrameType, Limits};
 use crate::json::{self, JsonError};
 use crate::messages::{ClientHello, ErrorBody, ErrorCode, HubHello, PROTO};
+use crate::router::{ClientRequest, Hub, MAX_STDIN, Reply};
 use crate::{log_debug, log_error, log_info};
 
 #[derive(Debug, Clone)]
@@ -56,6 +59,15 @@ pub async fn serve(
     cfg: Config,
     shutdown: impl Future<Output = ()>,
 ) -> Stop {
+    serve_with(listener, cfg, Arc::new(Hub::new()), shutdown).await
+}
+
+pub async fn serve_with(
+    listener: UnixListener,
+    cfg: Config,
+    hub: Arc<Hub>,
+    shutdown: impl Future<Output = ()>,
+) -> Stop {
     let cfg = Arc::new(cfg);
     let activity = Arc::new(Activity::new());
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -80,8 +92,9 @@ pub async fn serve(
                     activity.update(1);
                     let cfg = Arc::clone(&cfg);
                     let activity = Arc::clone(&activity);
+                    let hub = Arc::clone(&hub);
                     tokio::spawn(async move {
-                        if let Err(e) = handle(stream, &cfg).await {
+                        if let Err(e) = handle(stream, &cfg, &hub).await {
                             log_info!("client connection closed: {e}");
                         }
                         activity.update(-1);
@@ -130,9 +143,9 @@ impl From<JsonError> for ConnError {
     }
 }
 
-async fn handle(stream: UnixStream, cfg: &Config) -> Result<(), ConnError> {
+async fn handle(stream: UnixStream, cfg: &Config, hub: &Hub) -> Result<(), ConnError> {
     let (mut reader, mut writer) = stream.into_split();
-    let result = session(&mut reader, &mut writer, cfg).await;
+    let result = session(&mut reader, &mut writer, cfg, hub).await;
     if let Err(e) = &result {
         let code = match e {
             ConnError::Protocol("unsupported protocol version") => ErrorCode::Unsupported,
@@ -158,7 +171,12 @@ async fn send_error<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn session<R, W>(reader: &mut R, writer: &mut W, cfg: &Config) -> Result<(), ConnError>
+async fn session<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    cfg: &Config,
+    hub: &Hub,
+) -> Result<(), ConnError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -182,15 +200,29 @@ where
         match f.kind {
             FrameType::Ping => frame::write_frame(writer, FrameType::Pong, 0, &[], limits).await?,
             FrameType::Request => {
-                let _request: serde_json::Value = json::parse(&f.body)?;
-                send_error(
-                    writer,
-                    f.request,
-                    ErrorCode::Unsupported,
-                    "operation not implemented",
-                    limits,
-                )
-                .await?;
+                let request: ClientRequest = match json::parse(&f.body) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let message = format!("invalid request: {e}");
+                        send_error(
+                            writer,
+                            f.request,
+                            ErrorCode::InvalidRequest,
+                            &message,
+                            limits,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                };
+                let stdin = if request.takes_stdin() {
+                    collect_stdin(reader, f.request, limits).await?
+                } else {
+                    Zeroizing::new(Vec::new())
+                };
+                let reply = hub.handle(request, &stdin).await;
+                drop(stdin);
+                send_reply(writer, f.request, reply, limits).await?;
             }
             FrameType::Hello => return Err(ConnError::Protocol("HELLO sent twice")),
             FrameType::Stdin | FrameType::StdinEnd | FrameType::Cancel => {
@@ -206,6 +238,62 @@ where
         }
     }
     Ok(())
+}
+
+async fn collect_stdin<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    request: u32,
+    limits: &Limits,
+) -> Result<Zeroizing<Vec<u8>>, ConnError> {
+    let mut data = Zeroizing::new(Vec::new());
+    loop {
+        let f = frame::read_frame(reader, limits)
+            .await?
+            .ok_or(ConnError::Protocol("connection closed during stdin"))?;
+        if f.request != request {
+            return Err(ConnError::Protocol(
+                "frame for another request during stdin",
+            ));
+        }
+        match f.kind {
+            FrameType::Stdin => {
+                if data.len() + f.body.len() > MAX_STDIN {
+                    return Err(ConnError::Protocol("stdin exceeds the limit"));
+                }
+                data.extend_from_slice(&f.body);
+            }
+            FrameType::StdinEnd => return Ok(data),
+            _ => return Err(ConnError::Protocol("expected STDIN or STDIN_END")),
+        }
+    }
+}
+
+async fn send_reply<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    request: u32,
+    reply: Reply,
+    limits: &Limits,
+) -> Result<(), ConnError> {
+    match reply {
+        Reply::Done {
+            result,
+            stdout,
+            stderr,
+        } => {
+            let chunk = usize::try_from(limits.data).unwrap_or(usize::MAX);
+            for (kind, data) in [(FrameType::Stdout, &stdout), (FrameType::Stderr, &stderr)] {
+                for part in data.chunks(chunk) {
+                    frame::write_frame(writer, kind, request, part, limits).await?;
+                }
+            }
+            let body = json::encode(&result)?;
+            frame::write_frame(writer, FrameType::Result, request, &body, limits).await?;
+            Ok(())
+        }
+        Reply::Failed { code, message } => {
+            send_error(writer, request, code, &message, limits).await
+        }
+    }
 }
 
 #[cfg(test)]

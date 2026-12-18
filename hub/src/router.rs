@@ -1,0 +1,637 @@
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::process::Command;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+use crate::agent::{self, Agent, AgentError, AgentOptions, Become};
+use crate::messages::ErrorCode;
+use crate::{log_debug, log_info};
+
+pub const MAX_STDIN: usize = 64 * 1024 * 1024;
+const MAX_PATH: usize = 4096;
+const MAX_SSH_ARGS: usize = 128;
+const MAX_CONTROL_PATH: usize = 107;
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_LAUNCH_TIMEOUT: u64 = 30;
+const MAX_LAUNCH_TIMEOUT: u64 = 300;
+
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    pub control_path: String,
+    pub host: String,
+    pub become_user: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClientRequest {
+    Stage0 {
+        python: String,
+    },
+    Launch {
+        target: Target,
+        command: String,
+        #[serde(rename = "become")]
+        become_: Option<Become>,
+        expected_user: Option<String>,
+        timeout: Option<u64>,
+        audit: Option<bool>,
+    },
+    Exec {
+        target: Target,
+        cmd: String,
+        python: Option<String>,
+        executable: Option<String>,
+    },
+    Resolve {
+        args: Vec<String>,
+        host: String,
+        port: Option<u16>,
+        user: Option<String>,
+    },
+    Reset {
+        control_path: String,
+        host: String,
+    },
+    Put {
+        target: Target,
+        path: String,
+    },
+    Fetch {
+        target: Target,
+        path: String,
+    },
+}
+
+impl ClientRequest {
+    pub fn takes_stdin(&self) -> bool {
+        matches!(self, Self::Exec { .. } | Self::Put { .. })
+    }
+}
+
+#[derive(Debug)]
+pub enum Reply {
+    Done {
+        result: Value,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    Failed {
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+impl Reply {
+    fn ok(result: Value) -> Self {
+        Self::Done {
+            result,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
+    }
+
+    fn failed(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::Failed {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+type Slot = Arc<AsyncMutex<Option<Agent>>>;
+
+#[derive(Debug, Default)]
+pub struct Hub {
+    agents: Mutex<HashMap<Target, Slot>>,
+    failed: Mutex<HashMap<Target, ErrorCode>>,
+    resolved: Mutex<HashMap<Vec<String>, Option<String>>>,
+    ssh: Option<OsString>,
+}
+
+impl Hub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_ssh(ssh: OsString) -> Self {
+        Self {
+            ssh: Some(ssh),
+            ..Self::default()
+        }
+    }
+
+    fn ssh(&self) -> OsString {
+        self.ssh.clone().unwrap_or_else(|| "ssh".into())
+    }
+
+    fn slot(&self, target: &Target) -> Slot {
+        let mut agents = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(agents.entry(target.clone()).or_default())
+    }
+
+    fn remembered_failure(&self, target: &Target) -> Option<ErrorCode> {
+        let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        failed.get(target).copied()
+    }
+
+    fn remember_failure(&self, target: &Target, code: ErrorCode) {
+        let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        failed.insert(target.clone(), code);
+    }
+
+    pub async fn handle(&self, request: ClientRequest, stdin: &[u8]) -> Reply {
+        match request {
+            ClientRequest::Stage0 { python } => match agent::stage0(&python, agent::AGENT_SOURCE) {
+                Ok(stage0) => Reply::ok(json!({
+                    "stage0": stage0,
+                    "agent_sha256": agent::agent_sha256(),
+                })),
+                Err(e) => Reply::failed(ErrorCode::InvalidRequest, e.to_string()),
+            },
+            ClientRequest::Launch {
+                target,
+                command,
+                become_,
+                expected_user,
+                timeout,
+                audit,
+            } => {
+                let opts = AgentOptions {
+                    expected_user,
+                    audit: audit.unwrap_or(false),
+                    hello_timeout: Duration::from_secs(
+                        timeout
+                            .unwrap_or(DEFAULT_LAUNCH_TIMEOUT)
+                            .clamp(1, MAX_LAUNCH_TIMEOUT),
+                    ),
+                };
+                self.launch(&target, &command, become_.as_ref(), &opts)
+                    .await
+            }
+            ClientRequest::Exec {
+                target,
+                cmd,
+                python,
+                executable,
+            } => {
+                if executable
+                    .as_deref()
+                    .is_some_and(|e| !agent::valid_interpreter(e) || !e.starts_with('/'))
+                {
+                    return Reply::failed(ErrorCode::InvalidRequest, "invalid executable");
+                }
+                let mut guard = match self.agent(&target).await {
+                    Ok(g) => g,
+                    Err(r) => return r,
+                };
+                let Some(agent) = guard.as_mut() else {
+                    return need_launch();
+                };
+                let result = agent
+                    .exec(&cmd, python.as_deref(), executable.as_deref(), stdin)
+                    .await;
+                settle(
+                    &mut guard,
+                    &target,
+                    result.map(|out| Reply::Done {
+                        result: json!({ "rc": out.result.rc, "mode": out.result.mode }),
+                        stdout: out.stdout,
+                        stderr: out.stderr,
+                    }),
+                )
+            }
+            ClientRequest::Resolve {
+                args,
+                host,
+                port,
+                user,
+            } => self.resolve(args, host, port, user).await,
+            ClientRequest::Reset { control_path, host } => self.reset(&control_path, &host),
+            ClientRequest::Put { target, path } => {
+                if let Err(r) = check_remote_path(&path) {
+                    return r;
+                }
+                let mut guard = match self.agent(&target).await {
+                    Ok(g) => g,
+                    Err(r) => return r,
+                };
+                let Some(agent) = guard.as_mut() else {
+                    return need_launch();
+                };
+                let result = agent.put(&path, stdin).await;
+                settle(
+                    &mut guard,
+                    &target,
+                    result.map(|r| Reply::ok(json!({ "size": r.size, "sha256": r.sha256 }))),
+                )
+            }
+            ClientRequest::Fetch { target, path } => {
+                if let Err(r) = check_remote_path(&path) {
+                    return r;
+                }
+                let mut guard = match self.agent(&target).await {
+                    Ok(g) => g,
+                    Err(r) => return r,
+                };
+                let Some(agent) = guard.as_mut() else {
+                    return need_launch();
+                };
+                let result = agent.fetch(&path).await;
+                settle(
+                    &mut guard,
+                    &target,
+                    result.map(|data| Reply::Done {
+                        result: json!({ "size": data.len(), "sha256": agent::sha256_hex(&data) }),
+                        stdout: data,
+                        stderr: Vec::new(),
+                    }),
+                )
+            }
+        }
+    }
+
+    async fn resolve(
+        &self,
+        args: Vec<String>,
+        host: String,
+        port: Option<u16>,
+        user: Option<String>,
+    ) -> Reply {
+        if args.len() > MAX_SSH_ARGS || args.iter().any(|a| a.len() > MAX_PATH || a.contains('\0'))
+        {
+            return Reply::failed(
+                ErrorCode::InvalidRequest,
+                "too many or too long ssh arguments",
+            );
+        }
+        let probe = Target {
+            control_path: "/".into(),
+            host: host.clone(),
+            become_user: user.clone(),
+        };
+        if let Err(message) = check_target(&probe) {
+            return Reply::failed(ErrorCode::InvalidRequest, message);
+        }
+        let mut argv = vec!["-G".to_string()];
+        argv.extend(args);
+        if let Some(port) = port {
+            argv.extend(["-p".into(), port.to_string()]);
+        }
+        if let Some(user) = user {
+            argv.extend(["-l".into(), user]);
+        }
+        argv.extend(["--".into(), host]);
+        let cached = {
+            let cache = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.get(&argv).cloned()
+        };
+        let control_path = match cached {
+            Some(cp) => cp,
+            None => {
+                let output = Command::new(self.ssh())
+                    .args(&argv)
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .output();
+                let cp = match tokio::time::timeout(CHECK_TIMEOUT, output).await {
+                    Ok(Ok(out)) if out.status.success() => control_path_from_config(&out.stdout),
+                    Ok(Ok(_)) => return Reply::failed(ErrorCode::Failed, "ssh -G failed"),
+                    Ok(Err(e)) => {
+                        return Reply::failed(ErrorCode::Failed, format!("cannot run ssh: {e}"));
+                    }
+                    Err(_) => return Reply::failed(ErrorCode::Failed, "ssh -G timed out"),
+                };
+                let mut cache = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
+                cache.insert(argv, cp.clone());
+                cp
+            }
+        };
+        Reply::ok(json!({ "control_path": control_path }))
+    }
+
+    fn reset(&self, control_path: &str, host: &str) -> Reply {
+        let matches = |t: &Target| t.control_path == control_path && t.host == host;
+        let dropped = {
+            let mut agents = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = agents.len();
+            agents.retain(|t, _| !matches(t));
+            before - agents.len()
+        };
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|t, _| !matches(t));
+        Reply::ok(json!({ "dropped": dropped }))
+    }
+
+    async fn agent(&self, target: &Target) -> Result<OwnedMutexGuard<Option<Agent>>, Reply> {
+        if let Some(code) = self.remembered_failure(target) {
+            return Err(Reply::failed(
+                code,
+                "become failed earlier for this host and user",
+            ));
+        }
+        Ok(self.slot(target).lock_owned().await)
+    }
+
+    async fn launch(
+        &self,
+        target: &Target,
+        command: &str,
+        become_: Option<&Become>,
+        opts: &AgentOptions,
+    ) -> Reply {
+        if let Err(message) = check_target(target) {
+            return Reply::failed(ErrorCode::InvalidRequest, message);
+        }
+        if let Some(code) = self.remembered_failure(target) {
+            return Reply::failed(code, "become failed earlier for this host and user");
+        }
+        let slot = self.slot(target);
+        let mut guard = slot.lock().await;
+        if let Some(agent) = guard.as_ref() {
+            return Reply::ok(launch_result(agent, true));
+        }
+        if let Some(code) = self.remembered_failure(target) {
+            return Reply::failed(code, "become failed earlier for this host and user");
+        }
+        if let Err(message) = self.check_master(target).await {
+            return Reply::failed(ErrorCode::NoMaster, message);
+        }
+        let argv: Vec<OsString> = vec![
+            self.ssh(),
+            "-S".into(),
+            target.control_path.clone().into(),
+            "-o".into(),
+            "ControlMaster=no".into(),
+            "-o".into(),
+            "BatchMode=yes".into(),
+            "-T".into(),
+            "--".into(),
+            target.host.clone().into(),
+            command.into(),
+        ];
+        log_debug!("launching agent for {}", target.host);
+        match Agent::spawn(&argv, opts, become_).await {
+            Ok(agent) => {
+                let result = launch_result(&agent, false);
+                *guard = Some(agent);
+                Reply::ok(result)
+            }
+            Err(AgentError::BecomeIncorrect) => {
+                self.remember_failure(target, ErrorCode::BecomeIncorrect);
+                Reply::failed(ErrorCode::BecomeIncorrect, "incorrect become password")
+            }
+            Err(AgentError::BecomeMissing) => {
+                self.remember_failure(target, ErrorCode::BecomeMissing);
+                Reply::failed(ErrorCode::BecomeMissing, "missing become password")
+            }
+            Err(e) => {
+                log_info!("agent for {} not started: {e}", target.host);
+                self.remember_failure(target, ErrorCode::BootstrapFailed);
+                Reply::failed(ErrorCode::BootstrapFailed, e.to_string())
+            }
+        }
+    }
+
+    async fn check_master(&self, target: &Target) -> Result<(), String> {
+        let status = Command::new(self.ssh())
+            .arg("-S")
+            .arg(&target.control_path)
+            .args(["-O", "check", "--"])
+            .arg(&target.host)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status();
+        match tokio::time::timeout(CHECK_TIMEOUT, status).await {
+            Ok(Ok(s)) if s.success() => Ok(()),
+            Ok(Ok(_)) => Err("no ssh master connection on the control path".into()),
+            Ok(Err(e)) => Err(format!("cannot run ssh: {e}")),
+            Err(_) => Err("ssh master check timed out".into()),
+        }
+    }
+}
+
+fn need_launch() -> Reply {
+    Reply::failed(ErrorCode::NeedLaunch, "no agent for this target")
+}
+
+fn settle(
+    guard: &mut OwnedMutexGuard<Option<Agent>>,
+    target: &Target,
+    result: Result<Reply, AgentError>,
+) -> Reply {
+    match result {
+        Ok(reply) => reply,
+        Err(AgentError::Remote { message, .. }) => Reply::failed(ErrorCode::Failed, message),
+        Err(e) => {
+            log_info!("agent for {} lost: {e}", target.host);
+            **guard = None;
+            Reply::failed(ErrorCode::AgentLost, e.to_string())
+        }
+    }
+}
+
+fn launch_result(agent: &Agent, reused: bool) -> Value {
+    json!({
+        "reused": reused,
+        "user": agent.hello.user,
+        "uid": agent.hello.uid,
+        "python": agent.hello.python,
+        "executable": agent.hello.executable,
+        "agent_version": agent.hello.agent_version,
+    })
+}
+
+fn control_path_from_config(output: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(output)
+        .lines()
+        .find_map(|l| l.strip_prefix("controlpath "))
+        .map(str::trim)
+        .filter(|cp| !cp.is_empty() && *cp != "none")
+        .map(str::to_owned)
+}
+
+fn printable(s: &str) -> bool {
+    s.chars().all(|c| !c.is_control())
+}
+
+pub fn check_target(target: &Target) -> Result<(), String> {
+    let cp = &target.control_path;
+    if !cp.starts_with('/') || cp.len() > MAX_CONTROL_PATH || !printable(cp) {
+        return Err("control_path must be an absolute path of at most 107 bytes".into());
+    }
+    let host = &target.host;
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.len() > 255
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("invalid host".into());
+    }
+    if let Some(user) = &target.become_user {
+        if user.is_empty() || !printable(user) || user.len() > 64 {
+            return Err("invalid become_user".into());
+        }
+    }
+    Ok(())
+}
+
+fn check_remote_path(path: &str) -> Result<(), Reply> {
+    if path.starts_with('/') && path.len() <= MAX_PATH && !path.contains('\0') {
+        Ok(())
+    } else {
+        Err(Reply::failed(
+            ErrorCode::InvalidRequest,
+            "path must be absolute",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target() -> Target {
+        Target {
+            control_path: "/tmp/cp".into(),
+            host: "web1".into(),
+            become_user: None,
+        }
+    }
+
+    #[test]
+    fn requests_parse_strictly() {
+        let r: ClientRequest = serde_json::from_str(
+            r#"{"op":"exec","target":{"control_path":"/c","host":"h","become_user":null},"cmd":"true","python":null}"#,
+        )
+        .unwrap();
+        assert!(r.takes_stdin());
+        assert!(
+            serde_json::from_str::<ClientRequest>(r#"{"op":"stage0","python":"python3","x":1}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<ClientRequest>(r#"{"op":"shell","cmd":"id"}"#).is_err());
+        let launch: ClientRequest = serde_json::from_str(
+            r#"{"op":"launch","target":{"control_path":"/c","host":"h","become_user":"root"},
+                "command":"sudo x","become":{"success":"S","prompt":"P","fail":[],"missing":[],"password":"pw"},
+                "expected_user":"root","timeout":10,"audit":false}"#,
+        )
+        .unwrap();
+        assert!(!format!("{launch:?}").contains("\"pw\""));
+    }
+
+    #[test]
+    fn targets_are_validated() {
+        assert!(check_target(&target()).is_ok());
+        let bad = |f: fn(&mut Target)| {
+            let mut t = target();
+            f(&mut t);
+            check_target(&t).is_err()
+        };
+        assert!(bad(|t| t.control_path = "relative".into()));
+        assert!(bad(|t| t.control_path = format!("/{}", "x".repeat(200))));
+        assert!(bad(|t| t.host = "-oProxyCommand=x".into()));
+        assert!(bad(|t| t.host = "a b".into()));
+        assert!(bad(|t| t.host = String::new()));
+        assert!(bad(|t| t.become_user = Some("ro\not".into())));
+    }
+
+    #[tokio::test]
+    async fn ops_without_an_agent_ask_for_a_launch() {
+        let hub = Hub::new();
+        let req = ClientRequest::Exec {
+            target: target(),
+            cmd: "true".into(),
+            python: None,
+            executable: None,
+        };
+        match hub.handle(req, b"").await {
+            Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::NeedLaunch),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_without_master_is_refused_before_starting_anything() {
+        let hub = Hub::with_ssh("false".into());
+        let reply = hub
+            .launch(&target(), "python3", None, &AgentOptions::default())
+            .await;
+        match reply {
+            Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::NoMaster),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn remembered_become_failure_is_final() {
+        let hub = Hub::new();
+        hub.remember_failure(&target(), ErrorCode::BecomeIncorrect);
+        let reply = hub
+            .launch(&target(), "python3", None, &AgentOptions::default())
+            .await;
+        match reply {
+            Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::BecomeIncorrect),
+            other => panic!("{other:?}"),
+        }
+        let req = ClientRequest::Put {
+            target: target(),
+            path: "/tmp/x".into(),
+        };
+        match hub.handle(req, b"").await {
+            Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::BecomeIncorrect),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn control_path_is_read_from_ssh_config_output() {
+        assert_eq!(
+            control_path_from_config(b"user ops\ncontrolpath /tmp/cm-ops@h:22\nport 22\n"),
+            Some("/tmp/cm-ops@h:22".into())
+        );
+        assert_eq!(control_path_from_config(b"controlpath none\n"), None);
+        assert_eq!(control_path_from_config(b"user ops\n"), None);
+    }
+
+    #[tokio::test]
+    async fn reset_drops_agents_and_failures_for_the_host_only() {
+        let hub = Hub::new();
+        let other = Target {
+            host: "web2".into(),
+            ..target()
+        };
+        hub.remember_failure(&target(), ErrorCode::BecomeIncorrect);
+        hub.remember_failure(&other, ErrorCode::BecomeIncorrect);
+        hub.reset("/tmp/cp", "web1");
+        assert_eq!(hub.remembered_failure(&target()), None);
+        assert_eq!(
+            hub.remembered_failure(&other),
+            Some(ErrorCode::BecomeIncorrect)
+        );
+    }
+
+    #[tokio::test]
+    async fn relative_paths_are_refused() {
+        let hub = Hub::new();
+        let req = ClientRequest::Fetch {
+            target: target(),
+            path: "etc/passwd".into(),
+        };
+        match hub.handle(req, b"").await {
+            Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
+            other => panic!("{other:?}"),
+        }
+    }
+}

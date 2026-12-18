@@ -8,6 +8,7 @@ x-host: &host
 services:
   controller:
     build: ./controller
+    init: true
     cap_add: [NET_ADMIN]
     environment:
       LAB_DELAY: ${LAB_DELAY:-22ms}

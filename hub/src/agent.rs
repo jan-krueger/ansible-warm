@@ -175,7 +175,8 @@ impl Default for AgentOptions {
     }
 }
 
-#[derive(Debug)]
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Become {
     pub success: String,
     pub prompt: Option<String>,
@@ -497,9 +498,15 @@ impl Agent {
         &mut self,
         cmd: &str,
         python: Option<&str>,
+        executable: Option<&str>,
         stdin: &[u8],
     ) -> Result<Output, AgentError> {
-        let header = serde_json::json!({ "op": "exec", "cmd": cmd, "python": python });
+        let header = serde_json::json!({
+            "op": "exec",
+            "cmd": cmd,
+            "python": python,
+            "executable": executable,
+        });
         self.call(&header, Some(stdin)).await
     }
 
@@ -756,14 +763,14 @@ mod tests {
     async fn exec_passes_stdin_and_returns_output_and_rc() {
         let mut agent = start().await;
         let out = agent
-            .exec("cat; echo err >&2; exit 3", None, b"hello")
+            .exec("cat; echo err >&2; exit 3", None, None, b"hello")
             .await
             .unwrap();
         assert_eq!(out.stdout, b"hello");
         assert_eq!(out.stderr, b"err\n");
         assert_eq!(out.result.rc, Some(3));
         assert_eq!(out.result.mode.as_deref(), Some("shell"));
-        let out = agent.exec("printf ok", None, b"").await.unwrap();
+        let out = agent.exec("printf ok", None, None, b"").await.unwrap();
         assert_eq!(
             (out.stdout.as_slice(), out.result.rc),
             (&b"ok"[..], Some(0))
@@ -775,7 +782,12 @@ mod tests {
         let mut agent = start().await;
         let exe = agent.hello.executable.clone();
         let out = agent
-            .exec(&exe, Some(&exe), b"#!/usr/bin/python3\nprint('plain')\n")
+            .exec(
+                &exe,
+                Some(&exe),
+                None,
+                b"#!/usr/bin/python3\nprint('plain')\n",
+            )
             .await
             .unwrap();
         assert_eq!(out.stdout, b"plain\n");
@@ -826,7 +838,7 @@ mod tests {
         assert!(matches!(e, AgentError::Remote { .. }), "{e}");
         agent.ping().await.unwrap();
         assert_eq!(
-            agent.exec("true", None, b"").await.unwrap().result.rc,
+            agent.exec("true", None, None, b"").await.unwrap().result.rc,
             Some(0)
         );
     }
@@ -980,7 +992,7 @@ exit 1
         assert_eq!(answers, b"good\n");
         agent.ping().await.unwrap();
         assert_eq!(
-            agent.exec("echo ok", None, b"").await.unwrap().stdout,
+            agent.exec("echo ok", None, None, b"").await.unwrap().stdout,
             b"ok\n"
         );
     }

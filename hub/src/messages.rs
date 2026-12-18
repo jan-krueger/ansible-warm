@@ -43,9 +43,14 @@ impl HubHello {
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     Unsupported,
+    InvalidRequest,
+    NeedLaunch,
+    NoMaster,
     BootstrapFailed,
-    BecomeFailed,
-    Timeout,
+    BecomeIncorrect,
+    BecomeMissing,
+    AgentLost,
+    Failed,
     Protocol,
 }
 

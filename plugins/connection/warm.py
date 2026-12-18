@@ -1,0 +1,482 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+DOCUMENTATION = """
+name: warm
+short_description: ssh with a persistent agent per host and user
+description:
+  - Runs tasks through ansible.builtin.ssh and, once its ControlMaster is up,
+    through a persistent agent on the target, started over that master.
+  - Anything the agent cannot do exactly like ssh is handed to ansible.builtin.ssh.
+extends_documentation_fragment:
+  - warm_ssh_options
+options:
+  warm_enabled:
+    description: Use the agent. When false, the plugin behaves exactly like ansible.builtin.ssh.
+    type: bool
+    default: true
+    env:
+      - name: ANSIBLE_WARM_ENABLED
+    vars:
+      - name: ansible_warm_enabled
+  warm_hub:
+    description: Path or name of the ansible-warm-hub executable.
+    default: ansible-warm-hub
+    env:
+      - name: ANSIBLE_WARM_HUB
+    vars:
+      - name: ansible_warm_hub
+  warm_socket_dir:
+    description:
+      - Private directory for the hub socket. Created with mode 0700 and refused when
+        other users can enter it.
+      - Defaults to C($XDG_RUNTIME_DIR/ansible-warm), else C(~/.ansible/warm).
+    env:
+      - name: ANSIBLE_WARM_SOCKET_DIR
+  warm_agent_python:
+    description: Interpreter for the agent. C(auto) uses the task's interpreter when it is known, else C(python3).
+    default: auto
+    vars:
+      - name: ansible_warm_agent_python
+  warm_put_max:
+    description: Files larger than this many bytes are transferred by ansible.builtin.ssh.
+    type: int
+    default: 16777216
+  warm_audit:
+    description: Have the agent log each operation to the target's syslog (authpriv).
+    type: bool
+    default: false
+    vars:
+      - name: ansible_warm_audit
+"""
+
+import gettext
+import hashlib
+import os
+import shlex
+import socket
+import struct
+import subprocess
+import time
+
+from ansible import constants as C
+from ansible.errors import AnsibleConnectionFailure, AnsibleError
+from ansible.module_utils.common.text.converters import to_text
+from ansible.plugins.connection import ConnectionBase
+from ansible.plugins.loader import become_loader, connection_loader
+from ansible.utils.display import Display
+from ansible.utils.path import unfrackpath
+
+display = Display()
+
+VERSION = "0.1.0"
+PROTO = 1
+HELLO, REQUEST, STDIN, STDIN_END, STDOUT, STDERR, RESULT, ERROR = range(1, 9)
+HUB_START_WAIT = 3.0
+
+
+class HubError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class HubClient:
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.sock.connect(path)
+        except OSError:
+            self.sock.close()
+            raise
+        self.file = self.sock.makefile("rwb")
+        self.next_id = 1
+        self.data_limit = 1024 * 1024
+        self._send(HELLO, 0, self._json({"proto": PROTO, "client": "ansible-warm-plugin", "version": VERSION}))
+        self.file.flush()
+        kind, _, body = self._recv()
+        if kind != HELLO:
+            raise HubError("protocol", "hub did not answer HELLO")
+        hello = self._load(body)
+        if hello.get("proto") != PROTO:
+            raise HubError("unsupported", "hub speaks protocol %r" % hello.get("proto"))
+        self.data_limit = int(hello.get("limits", {}).get("data", self.data_limit))
+
+    @staticmethod
+    def _json(value):
+        import json
+        return json.dumps(value, separators=(",", ":")).encode()
+
+    @staticmethod
+    def _load(body):
+        import json
+        return json.loads(body.decode())
+
+    def _send(self, kind, request, body=b""):
+        self.file.write(struct.pack(">IBI", len(body) + 5, kind, request) + body)
+
+    def _recv(self):
+        head = self.file.read(9)
+        if len(head) != 9:
+            raise HubError("protocol", "hub closed the connection")
+        length, kind, request = struct.unpack(">IBI", head)
+        body = self.file.read(length - 5) if length > 5 else b""
+        if len(body) != max(length - 5, 0):
+            raise HubError("protocol", "hub closed the connection")
+        return kind, request, body
+
+    def call(self, header, stdin=None):
+        request = self.next_id
+        self.next_id += 1
+        self._send(REQUEST, request, self._json(header))
+        if stdin is not None:
+            view = memoryview(stdin)
+            for start in range(0, len(view), self.data_limit):
+                self._send(STDIN, request, bytes(view[start:start + self.data_limit]))
+            self._send(STDIN_END, request)
+        self.file.flush()
+        out, err = [], []
+        while True:
+            kind, req, body = self._recv()
+            if req != request:
+                raise HubError("protocol", "answer for another request")
+            if kind == STDOUT:
+                out.append(body)
+            elif kind == STDERR:
+                err.append(body)
+            elif kind == RESULT:
+                return self._load(body), b"".join(out), b"".join(err)
+            elif kind == ERROR:
+                e = self._load(body)
+                raise HubError(e.get("code", "protocol"), e.get("message", ""))
+            else:
+                raise HubError("protocol", "unexpected frame type %d" % kind)
+
+    def close(self):
+        try:
+            self.file.close()
+        finally:
+            self.sock.close()
+
+
+class _BecomeRecorder:
+    def __init__(self, plugin, built):
+        object.__setattr__(self, "_plugin", plugin)
+        object.__setattr__(self, "_warm_built", built)
+
+    def __getattr__(self, name):
+        return getattr(self._plugin, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._plugin, name, value)
+
+    def build_become_command(self, cmd, shell):
+        out = self._plugin.build_become_command(cmd, shell)
+        if out != cmd:
+            self._warm_built[out] = cmd
+        return out
+
+
+def _ansible_persistence(args):
+    persist = path = False
+    for arg in (a.lower() for a in args):
+        if "controlpersist" in arg:
+            persist = True
+        elif "controlpath" in arg:
+            path = True
+    return persist, path
+
+
+class Connection(ConnectionBase):
+    transport = "warm"
+    has_pipelining = True
+
+    def __init__(self, play_context, *args, **kwargs):
+        super().__init__(play_context, *args, **kwargs)
+        self._warm_delegate = connection_loader.get("ansible.builtin.ssh", play_context, *args, **kwargs)
+        self._warm_built = {}
+        self._warm_hub = None
+        self._warm_hub_failed = False
+        self._warm_target_cache = None
+
+    def set_options(self, task_keys=None, var_options=None, direct=None):
+        super().set_options(task_keys=task_keys, var_options=var_options, direct=direct)
+        self._warm_delegate.set_options(task_keys=task_keys, var_options=var_options, direct=direct)
+        if not self._warm_delegate.get_option("control_path"):
+            key = "\0".join(str(self._warm_delegate.get_option(n)) for n in ("host", "port", "remote_user"))
+            self._warm_delegate.set_option("control_path", "%(directory)s/warm-" + hashlib.sha256(key.encode()).hexdigest()[:20])
+        self._warm_target_cache = None
+
+    def set_become_plugin(self, plugin):
+        super().set_become_plugin(_BecomeRecorder(plugin, self._warm_built) if plugin else plugin)
+        self._warm_delegate.set_become_plugin(plugin)
+
+    def _connect(self):
+        self._connected = True
+        return self
+
+    def _warm_ssh_args(self):
+        args = []
+        for name in ("ssh_args", "ssh_common_args", "ssh_extra_args"):
+            args += shlex.split(to_text(self._warm_delegate.get_option(name) or ""))
+        return args
+
+    def _warm_socket_path(self):
+        base = self.get_option("warm_socket_dir")
+        if not base:
+            runtime = os.environ.get("XDG_RUNTIME_DIR")
+            if runtime and os.path.isabs(runtime):
+                base = os.path.join(runtime, "ansible-warm")
+            else:
+                home = os.path.expanduser("~/.ansible")
+                os.makedirs(home, mode=0o700, exist_ok=True)
+                base = os.path.join(home, "warm")
+        run = getattr(self, "_ansible_playbook_pid", None) or os.getppid()
+        return os.path.abspath(base), int(run)
+
+    def _warm_client(self):
+        if self._warm_hub is not None or self._warm_hub_failed:
+            return self._warm_hub
+        directory, run = self._warm_socket_path()
+        path = os.path.join(directory, "hub-%d.sock" % run)
+        deadline = None
+        while True:
+            try:
+                self._warm_hub = HubClient(path)
+                return self._warm_hub
+            except (OSError, HubError) as e:
+                if deadline is None:
+                    deadline = time.monotonic() + HUB_START_WAIT
+                    if not self._warm_start_hub(directory, run):
+                        break
+                elif time.monotonic() > deadline:
+                    display.vvv("ansible-warm: hub not reachable: %s" % e, host=self._warm_host())
+                    break
+                time.sleep(0.02)
+        self._warm_hub_failed = True
+        return None
+
+    def _warm_start_hub(self, directory, run):
+        hub = self.get_option("warm_hub")
+        try:
+            subprocess.Popen(
+                [hub, "--parent-pid", str(run), "--socket-dir", directory],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                start_new_session=True,
+            )
+            return True
+        except OSError as e:
+            display.warning("ansible-warm: cannot start the hub %r (%s); using plain ssh" % (hub, e))
+            return False
+
+    def _warm_host(self):
+        return self._warm_delegate.get_option("host")
+
+    def _warm_target(self, client, become_user):
+        if self._warm_target_cache is None:
+            d = self._warm_delegate
+            persist, has_path = _ansible_persistence(self._warm_ssh_args())
+            if persist and not has_path:
+                cp = d.get_option("control_path") % dict(directory=unfrackpath(d.get_option("control_path_dir")))
+            else:
+                port = d.get_option("port")
+                result, _, _ = client.call({
+                    "op": "resolve",
+                    "args": self._warm_ssh_args(),
+                    "host": self._warm_host(),
+                    "port": int(port) if port else None,
+                    "user": d.get_option("remote_user") or None,
+                })
+                cp = result.get("control_path")
+            self._warm_target_cache = cp
+        cp = self._warm_target_cache
+        if not cp or not os.path.exists(cp):
+            return None
+        return {"control_path": cp, "host": self._warm_host(), "become_user": become_user}
+
+    def _warm_unwrap(self, cmd):
+        executable, inner = None, cmd
+        parts = shlex.split(cmd) if cmd.startswith("/") else []
+        if len(parts) == 3 and parts[1] == "-c" and "%s -c %s" % (parts[0], shlex.quote(parts[2])) == cmd:
+            executable, inner = parts[0], parts[2]
+        if executable and inner.endswith(" && sleep 0"):
+            base = inner[: -len(" && sleep 0")]
+            if self._shell.append_command(base, "sleep 0") == inner:
+                inner = base
+        return executable, inner
+
+    def _warm_fresh_become(self):
+        orig = self.become._plugin
+        name = orig._load_name
+        fresh = become_loader.get(name)
+        if fresh is None:
+            return None
+        opts = {}
+        for opt in C.config.get_configuration_definitions("become", name) or {}:
+            try:
+                opts[opt] = orig.get_option(opt)
+            except KeyError:
+                pass
+        fresh.set_options(direct=opts)
+        return fresh
+
+    def _warm_agent_python(self, payload):
+        configured = self.get_option("warm_agent_python")
+        if configured and configured != "auto":
+            return configured
+        if payload and "/" in payload and " " not in payload and os.path.basename(payload).startswith("python"):
+            return payload
+        return "python3"
+
+    def _warm_launch(self, client, target, payload):
+        python = self._warm_agent_python(payload)
+        stage0 = client.call({"op": "stage0", "python": python})[0]["stage0"]
+        request = {
+            "op": "launch",
+            "target": target,
+            "command": stage0,
+            "become": None,
+            "expected_user": None,
+            "timeout": int(self._warm_delegate.get_option("timeout") or 10) + 20,
+            "audit": bool(self.get_option("warm_audit")),
+        }
+        if target["become_user"] is not None:
+            b = self._warm_fresh_become()
+            if b is None:
+                raise HubError("unsupported", "become plugin unavailable")
+            request["command"] = b.build_become_command(stage0, self._shell)
+            request["become"] = {
+                "success": b.success,
+                "prompt": b.prompt or None,
+                "fail": [gettext.dgettext(b.name, m) for m in b.fail],
+                "missing": [gettext.dgettext(b.name, m) for m in b.missing],
+                "password": (b.get_option("become_pass") or None) if b.prompt else None,
+            }
+            request["expected_user"] = target["become_user"]
+        try:
+            result = client.call(request)[0]
+        finally:
+            request.pop("become", None)
+        display.vvv("ansible-warm: agent for %s as %s (python %s)" % (
+            self._warm_host(), result.get("user"), result.get("python")), host=self._warm_host())
+
+    def _warm_fast_exec(self, cmd, in_data):
+        if not self.get_option("warm_enabled"):
+            return None
+        executable, inner = self._warm_unwrap(cmd)
+        if executable is None:
+            return None
+        become_user = None
+        if inner in self._warm_built:
+            if self.become.name != "sudo":
+                return None
+            become_user = self.become.get_option("become_user") or "root"
+            inner = self._warm_built[inner]
+            executable = getattr(self._shell, "executable", None) or "/bin/sh"
+        client = self._warm_client()
+        if client is None:
+            return None
+        try:
+            target = self._warm_target(client, become_user)
+            if target is None:
+                return None
+            payload_is_python = in_data is not None and self._warm_agent_python(inner) == inner
+            request = {
+                "op": "exec",
+                "target": target,
+                "cmd": inner,
+                "python": inner if payload_is_python else None,
+                "executable": executable,
+            }
+            try:
+                result, out, err = client.call(request, in_data or b"")
+            except HubError as e:
+                if e.code != "need_launch":
+                    raise
+                self._warm_launch(client, target, inner if payload_is_python else None)
+                result, out, err = client.call(request, in_data or b"")
+            display.vvvv("ansible-warm: exec mode=%s rc=%s" % (result.get("mode"), result.get("rc")), host=self._warm_host())
+            return result["rc"], out, err
+        except HubError as e:
+            return self._warm_handle_error(e)
+
+    def _warm_handle_error(self, e):
+        if e.code == "become_incorrect":
+            raise AnsibleError("Incorrect %s password" % self.become.name)
+        if e.code == "become_missing":
+            raise AnsibleError("Missing %s password" % self.become.name)
+        if e.code == "agent_lost":
+            raise AnsibleConnectionFailure("ansible-warm: lost the agent on %s: %s" % (self._warm_host(), e))
+        if e.code == "bootstrap_failed":
+            display.warning("ansible-warm: no agent on %s, using plain ssh: %s" % (self._warm_host(), e))
+        else:
+            display.vvv("ansible-warm: using plain ssh (%s: %s)" % (e.code, e), host=self._warm_host())
+        return None
+
+    def exec_command(self, cmd, in_data=None, sudoable=True):
+        super().exec_command(cmd, in_data=in_data, sudoable=sudoable)
+        result = self._warm_fast_exec(cmd, in_data)
+        if result is not None:
+            return result
+        return self._warm_delegate.exec_command(cmd, in_data=in_data, sudoable=sudoable)
+
+    def put_file(self, in_path, out_path):
+        super().put_file(in_path, out_path)
+        if self._warm_fast_put(in_path, out_path):
+            return None
+        return self._warm_delegate.put_file(in_path, out_path)
+
+    def _warm_fast_put(self, in_path, out_path):
+        if not self.get_option("warm_enabled") or not os.path.isabs(out_path):
+            return False
+        try:
+            if os.path.getsize(in_path) > int(self.get_option("warm_put_max")):
+                return False
+        except OSError:
+            return False
+        client = self._warm_client()
+        if client is None:
+            return False
+        try:
+            target = self._warm_target(client, None)
+            if target is None:
+                return False
+            with open(in_path, "rb") as f:
+                data = f.read()
+            request = {"op": "put", "target": target, "path": out_path}
+            try:
+                client.call(request, data)
+            except HubError as e:
+                if e.code != "need_launch":
+                    raise
+                self._warm_launch(client, target, None)
+                client.call(request, data)
+            return True
+        except HubError as e:
+            if e.code == "failed":
+                raise AnsibleError("failed to transfer file to %s: %s" % (out_path, e))
+            self._warm_handle_error(e)
+            return False
+
+    def fetch_file(self, in_path, out_path):
+        super().fetch_file(in_path, out_path)
+        return self._warm_delegate.fetch_file(in_path, out_path)
+
+    def reset(self):
+        client = self._warm_client()
+        if client is not None:
+            try:
+                target = self._warm_target(client, None)
+                if target is not None:
+                    client.call({"op": "reset", "control_path": target["control_path"], "host": target["host"]})
+            except HubError as e:
+                display.vvv("ansible-warm: reset failed: %s" % e, host=self._warm_host())
+        return self._warm_delegate.reset()
+
+    def close(self):
+        if self._warm_hub is not None:
+            self._warm_hub.close()
+            self._warm_hub = None
+        self._connected = False
+        return self._warm_delegate.close()

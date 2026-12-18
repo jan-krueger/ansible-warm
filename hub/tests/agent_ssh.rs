@@ -68,7 +68,7 @@ fn become_password() -> Option<String> {
 async fn agent_over_ssh() {
     let mut agent = connect_plain().await;
     assert!(!agent.hello.dumpable);
-    let out = agent.exec("id -un", None, b"").await.unwrap();
+    let out = agent.exec("id -un", None, None, b"").await.unwrap();
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         agent.hello.user
@@ -77,7 +77,7 @@ async fn agent_over_ssh() {
     agent.put("/tmp/ansible-warm-test", &data).await.unwrap();
     assert_eq!(agent.fetch("/tmp/ansible-warm-test").await.unwrap(), data);
     agent
-        .exec("rm -f /tmp/ansible-warm-test", None, b"")
+        .exec("rm -f /tmp/ansible-warm-test", None, None, b"")
         .await
         .unwrap();
     agent.ping().await.unwrap();
@@ -89,7 +89,7 @@ async fn agent_over_ssh() {
 async fn root_agent_over_ssh() {
     let mut agent = connect_root(become_password().as_deref()).await.unwrap();
     assert_eq!(agent.hello.uid, 0);
-    let out = agent.exec("id -u", None, b"").await.unwrap();
+    let out = agent.exec("id -u", None, None, b"").await.unwrap();
     assert_eq!(out.stdout, b"0\n");
 }
 
@@ -111,7 +111,10 @@ async fn ansible_payload_over_ssh() {
     let python = agent.hello.executable.clone();
     let mut modes = Vec::new();
     for _ in 0..3 {
-        let out = agent.exec(&python, Some(&python), &payload).await.unwrap();
+        let out = agent
+            .exec(&python, Some(&python), None, &payload)
+            .await
+            .unwrap();
         assert_eq!(
             out.result.rc,
             Some(0),
