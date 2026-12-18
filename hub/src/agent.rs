@@ -1,0 +1,731 @@
+use std::ffi::OsString;
+use std::fmt;
+use std::io;
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+use crate::frame::{self, FrameError, FrameType, Limits};
+use crate::json::{self, JsonError};
+
+pub const AGENT_SOURCE: &[u8] = include_bytes!("../../agent/ansible_warm_agent.py");
+pub const PROTO: u32 = 1;
+const EXIT_INTEGRITY: i32 = 97;
+const MAX_OUTPUT: usize = 512 * 1024 * 1024;
+const STDERR_TAIL: usize = 4096;
+const KNOWN_CAPABILITIES: &[&str] = &["exec", "put", "fetch"];
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub fn agent_sha256() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| sha256_hex(AGENT_SOURCE))
+}
+
+pub fn valid_interpreter(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 256
+        && !path.starts_with('-')
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'))
+}
+
+pub fn stage0(interpreter: &str, source: &[u8]) -> Result<String, AgentError> {
+    if !valid_interpreter(interpreter) {
+        return Err(AgentError::Bootstrap(format!(
+            "invalid interpreter path {interpreter:?}"
+        )));
+    }
+    let n = source.len();
+    let hash = sha256_hex(source);
+    let code = format!(
+        "import sys,hashlib;d=sys.stdin.buffer.read({n});\
+         (len(d)=={n} and hashlib.sha256(d).hexdigest()==\"{hash}\") or sys.exit({EXIT_INTEGRITY});\
+         exec(compile(d,\"ansible-warm-agent\",\"exec\"),{{\"__name__\":\"ansible_warm_agent\"}})"
+    );
+    Ok(format!("{interpreter} -c '{code}'"))
+}
+
+#[derive(Debug)]
+pub enum AgentError {
+    Spawn(io::Error),
+    Bootstrap(String),
+    Handshake(String),
+    Protocol(String),
+    Frame(FrameError),
+    Json(JsonError),
+    Remote { code: String, message: String },
+    Broken,
+}
+
+impl fmt::Display for AgentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Spawn(e) => write!(f, "cannot start agent: {e}"),
+            Self::Bootstrap(m) => write!(f, "agent bootstrap failed: {m}"),
+            Self::Handshake(m) => write!(f, "agent handshake failed: {m}"),
+            Self::Protocol(m) => write!(f, "agent protocol error: {m}"),
+            Self::Frame(e) => write!(f, "agent protocol error: {e}"),
+            Self::Json(e) => write!(f, "agent protocol error: {e}"),
+            Self::Remote { code, message } => write!(f, "agent error {code}: {message}"),
+            Self::Broken => write!(f, "agent channel is no longer usable"),
+        }
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+impl From<FrameError> for AgentError {
+    fn from(e: FrameError) -> Self {
+        Self::Frame(e)
+    }
+}
+
+impl From<JsonError> for AgentError {
+    fn from(e: JsonError) -> Self {
+        Self::Json(e)
+    }
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct AgentHello {
+    pub proto: u32,
+    pub agent_version: String,
+    pub python: String,
+    pub executable: String,
+    pub platform: String,
+    pub uid: u32,
+    pub user: String,
+    pub pid: u32,
+    pub dumpable: bool,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Serialize, Debug)]
+struct HubToAgentHello<'a> {
+    proto: u32,
+    agent_sha256: &'a str,
+    limits: WireLimits,
+    audit: bool,
+}
+
+#[derive(Serialize, Debug)]
+struct WireLimits {
+    json: u32,
+    data: u32,
+}
+
+#[derive(Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentResult {
+    pub rc: Option<i32>,
+    pub mode: Option<String>,
+    pub size: Option<u64>,
+    pub sha256: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct RemoteError {
+    code: String,
+    message: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Output {
+    pub result: AgentResult,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentOptions {
+    pub expected_user: Option<String>,
+    pub audit: bool,
+    pub hello_timeout: Duration,
+}
+
+impl Default for AgentOptions {
+    fn default() -> Self {
+        Self {
+            expected_user: None,
+            audit: false,
+            hello_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Agent {
+    child: Child,
+    writer: BufWriter<ChildStdin>,
+    reader: BufReader<ChildStdout>,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
+    limits: Limits,
+    next_request: u32,
+    broken: bool,
+    pub hello: AgentHello,
+}
+
+impl Agent {
+    pub async fn spawn(argv: &[OsString], opts: &AgentOptions) -> Result<Self, AgentError> {
+        Self::spawn_with_source(argv, AGENT_SOURCE, opts).await
+    }
+
+    pub(crate) async fn spawn_with_source(
+        argv: &[OsString],
+        source: &[u8],
+        opts: &AgentOptions,
+    ) -> Result<Self, AgentError> {
+        let (program, args) = argv
+            .split_first()
+            .ok_or_else(|| AgentError::Bootstrap("empty command".into()))?;
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(AgentError::Spawn)?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            return Err(AgentError::Bootstrap("missing pipes".into()));
+        };
+        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+        tokio::spawn(keep_tail(stderr, Arc::clone(&stderr_tail)));
+
+        let limits = Limits::default();
+        let mut agent = Self {
+            child,
+            writer: BufWriter::new(stdin),
+            reader: BufReader::new(stdout),
+            stderr_tail,
+            limits,
+            next_request: 1,
+            broken: false,
+            hello: placeholder_hello(),
+        };
+        match tokio::time::timeout(opts.hello_timeout, agent.bootstrap(source, opts)).await {
+            Ok(Ok(hello)) => {
+                agent.hello = hello;
+                Ok(agent)
+            }
+            Ok(Err(e)) => Err(agent.explain(e).await),
+            Err(_) => Err(AgentError::Bootstrap(format!(
+                "no answer within {}s{}",
+                opts.hello_timeout.as_secs(),
+                agent.stderr_suffix()
+            ))),
+        }
+    }
+
+    async fn bootstrap(
+        &mut self,
+        source: &[u8],
+        opts: &AgentOptions,
+    ) -> Result<AgentHello, AgentError> {
+        let hello = json::encode(&HubToAgentHello {
+            proto: PROTO,
+            agent_sha256: &sha256_hex(source),
+            limits: WireLimits {
+                json: self.limits.json,
+                data: self.limits.data,
+            },
+            audit: opts.audit,
+        })?;
+        self.writer
+            .write_all(source)
+            .await
+            .map_err(FrameError::from)?;
+        frame::write_frame(&mut self.writer, FrameType::Hello, 0, &hello, &self.limits).await?;
+        let reply = frame::read_frame(&mut self.reader, &self.limits)
+            .await?
+            .ok_or_else(|| AgentError::Bootstrap("agent closed the channel".into()))?;
+        if reply.kind != FrameType::Hello || reply.request != 0 {
+            return Err(AgentError::Handshake(format!(
+                "expected HELLO, got {:?}",
+                reply.kind
+            )));
+        }
+        let hello: AgentHello = json::parse(&reply.body)?;
+        if hello.proto != PROTO {
+            return Err(AgentError::Handshake(format!(
+                "protocol {} not supported",
+                hello.proto
+            )));
+        }
+        if let Some(unknown) = hello
+            .capabilities
+            .iter()
+            .find(|c| !KNOWN_CAPABILITIES.contains(&c.as_str()))
+        {
+            return Err(AgentError::Handshake(format!(
+                "unknown capability {unknown:?}"
+            )));
+        }
+        if let Some(want) = &opts.expected_user {
+            if &hello.user != want {
+                return Err(AgentError::Handshake(format!(
+                    "agent runs as {:?}, expected {want:?}",
+                    hello.user
+                )));
+            }
+        }
+        Ok(hello)
+    }
+
+    async fn explain(&mut self, e: AgentError) -> AgentError {
+        let status = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        match status {
+            Ok(Ok(s)) if s.code() == Some(EXIT_INTEGRITY) => {
+                AgentError::Bootstrap("agent integrity check failed (SHA-256 mismatch)".into())
+            }
+            Ok(Ok(s)) => match e {
+                AgentError::Bootstrap(_)
+                | AgentError::Frame(FrameError::Truncated | FrameError::Io(_)) => {
+                    AgentError::Bootstrap(format!(
+                        "agent exited with {}{}",
+                        describe(s),
+                        self.stderr_suffix()
+                    ))
+                }
+                other => other,
+            },
+            _ => e,
+        }
+    }
+
+    fn stderr_suffix(&self) -> String {
+        let tail = self
+            .stderr_tail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if tail.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", String::from_utf8_lossy(&tail).trim())
+        }
+    }
+
+    fn allocate_request(&mut self) -> u32 {
+        let id = self.next_request;
+        self.next_request = self.next_request.wrapping_add(1).max(1);
+        id
+    }
+
+    pub async fn call(
+        &mut self,
+        header: &serde_json::Value,
+        stdin: Option<&[u8]>,
+    ) -> Result<Output, AgentError> {
+        if self.broken {
+            return Err(AgentError::Broken);
+        }
+        let result = self.call_inner(header, stdin).await;
+        if let Err(e) = &result {
+            if !matches!(e, AgentError::Remote { .. }) {
+                self.broken = true;
+            }
+        }
+        result
+    }
+
+    async fn call_inner(
+        &mut self,
+        header: &serde_json::Value,
+        stdin: Option<&[u8]>,
+    ) -> Result<Output, AgentError> {
+        let id = self.allocate_request();
+        let body = json::encode(header)?;
+        frame::write_frame(
+            &mut self.writer,
+            FrameType::Request,
+            id,
+            &body,
+            &self.limits,
+        )
+        .await?;
+        if let Some(data) = stdin {
+            let chunk = usize::try_from(self.limits.data).unwrap_or(usize::MAX);
+            for part in data.chunks(chunk) {
+                frame::write_frame(&mut self.writer, FrameType::Stdin, id, part, &self.limits)
+                    .await?;
+            }
+            frame::write_frame(&mut self.writer, FrameType::StdinEnd, id, &[], &self.limits)
+                .await?;
+        }
+        let mut out = Output::default();
+        loop {
+            let f = frame::read_frame(&mut self.reader, &self.limits)
+                .await?
+                .ok_or_else(|| AgentError::Protocol("agent closed the channel".into()))?;
+            if f.request != id {
+                return Err(AgentError::Protocol(format!(
+                    "{:?} frame for request {} while waiting for {id}",
+                    f.kind, f.request
+                )));
+            }
+            match f.kind {
+                FrameType::Stdout | FrameType::Stderr => {
+                    let total = out.stdout.len() + out.stderr.len() + f.body.len();
+                    if total > MAX_OUTPUT {
+                        return Err(AgentError::Protocol("output exceeds the limit".into()));
+                    }
+                    let target = if f.kind == FrameType::Stdout {
+                        &mut out.stdout
+                    } else {
+                        &mut out.stderr
+                    };
+                    target.extend_from_slice(&f.body);
+                }
+                FrameType::Result => {
+                    out.result = json::parse(&f.body)?;
+                    return Ok(out);
+                }
+                FrameType::Error => {
+                    let e: RemoteError = json::parse(&f.body)?;
+                    return Err(AgentError::Remote {
+                        code: e.code,
+                        message: e.message,
+                    });
+                }
+                other => return Err(AgentError::Protocol(format!("unexpected {other:?} frame"))),
+            }
+        }
+    }
+
+    pub async fn exec(
+        &mut self,
+        cmd: &str,
+        python: Option<&str>,
+        stdin: &[u8],
+    ) -> Result<Output, AgentError> {
+        let header = serde_json::json!({ "op": "exec", "cmd": cmd, "python": python });
+        self.call(&header, Some(stdin)).await
+    }
+
+    pub async fn put(&mut self, path: &str, data: &[u8]) -> Result<AgentResult, AgentError> {
+        let header = serde_json::json!({ "op": "put", "path": path });
+        let out = self.call(&header, Some(data)).await?;
+        let expected = sha256_hex(data);
+        if out.result.sha256.as_deref() != Some(expected.as_str())
+            || out.result.size != Some(data.len() as u64)
+        {
+            self.broken = true;
+            return Err(AgentError::Protocol(
+                "put: agent reported a different size or hash".into(),
+            ));
+        }
+        Ok(out.result)
+    }
+
+    pub async fn fetch(&mut self, path: &str) -> Result<Vec<u8>, AgentError> {
+        let header = serde_json::json!({ "op": "fetch", "path": path });
+        let out = self.call(&header, None).await?;
+        let expected = sha256_hex(&out.stdout);
+        if out.result.sha256.as_deref() != Some(expected.as_str())
+            || out.result.size != Some(out.stdout.len() as u64)
+        {
+            self.broken = true;
+            return Err(AgentError::Protocol(
+                "fetch: content does not match the reported hash".into(),
+            ));
+        }
+        Ok(out.stdout)
+    }
+
+    pub async fn ping(&mut self) -> Result<(), AgentError> {
+        if self.broken {
+            return Err(AgentError::Broken);
+        }
+        frame::write_frame(&mut self.writer, FrameType::Ping, 0, &[], &self.limits).await?;
+        match frame::read_frame(&mut self.reader, &self.limits).await? {
+            Some(f) if f.kind == FrameType::Pong => Ok(()),
+            _ => {
+                self.broken = true;
+                Err(AgentError::Protocol("expected PONG".into()))
+            }
+        }
+    }
+
+    pub async fn close(mut self) -> io::Result<ExitStatus> {
+        self.writer.shutdown().await?;
+        drop(self.writer);
+        self.child.wait().await
+    }
+}
+
+fn placeholder_hello() -> AgentHello {
+    AgentHello {
+        proto: 0,
+        agent_version: String::new(),
+        python: String::new(),
+        executable: String::new(),
+        platform: String::new(),
+        uid: 0,
+        user: String::new(),
+        pid: 0,
+        dumpable: true,
+        capabilities: Vec::new(),
+    }
+}
+
+fn describe(status: ExitStatus) -> String {
+    match status.code() {
+        Some(127) => "status 127 (interpreter not found)".into(),
+        Some(code) => format!("status {code}"),
+        None => "a signal".into(),
+    }
+}
+
+async fn keep_tail(mut stderr: tokio::process::ChildStderr, tail: Arc<Mutex<Vec<u8>>>) {
+    let mut buf = [0u8; 1024];
+    while let Ok(n) = stderr.read(&mut buf).await {
+        let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
+            break;
+        };
+        let mut t = tail.lock().unwrap_or_else(PoisonError::into_inner);
+        t.extend_from_slice(chunk);
+        let excess = t.len().saturating_sub(STDERR_TAIL);
+        t.drain(..excess);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn local(interpreter: &str, source: &[u8]) -> Vec<OsString> {
+        vec![
+            "sh".into(),
+            "-c".into(),
+            stage0(interpreter, source).unwrap().into(),
+        ]
+    }
+
+    async fn start() -> Agent {
+        Agent::spawn(&local("python3", AGENT_SOURCE), &AgentOptions::default())
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn interpreter_paths_are_validated() {
+        assert!(valid_interpreter("/usr/bin/python3"));
+        assert!(valid_interpreter("python3.11"));
+        assert!(!valid_interpreter(""));
+        assert!(!valid_interpreter("-c"));
+        assert!(!valid_interpreter("python3; rm -rf /"));
+        assert!(!valid_interpreter("python3 -c x"));
+        assert!(!valid_interpreter("py'thon"));
+        assert!(stage0("python3$(id)", AGENT_SOURCE).is_err());
+    }
+
+    #[test]
+    fn stage0_code_has_no_single_quotes() {
+        let cmd = stage0("python3", AGENT_SOURCE).unwrap();
+        let inner = cmd
+            .trim_start_matches("python3 -c '")
+            .trim_end_matches('\'');
+        assert!(!inner.contains('\''));
+        assert!(inner.contains(agent_sha256()));
+    }
+
+    #[tokio::test]
+    async fn handshake_reports_the_agent() {
+        let agent = start().await;
+        assert_eq!(agent.hello.proto, PROTO);
+        assert_eq!(agent.hello.agent_version, "0.1.0");
+        assert_eq!(agent.hello.uid, rustix::process::geteuid().as_raw());
+        if cfg!(target_os = "linux") {
+            assert!(!agent.hello.dumpable);
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_passes_stdin_and_returns_output_and_rc() {
+        let mut agent = start().await;
+        let out = agent
+            .exec("cat; echo err >&2; exit 3", None, b"hello")
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, b"hello");
+        assert_eq!(out.stderr, b"err\n");
+        assert_eq!(out.result.rc, Some(3));
+        assert_eq!(out.result.mode.as_deref(), Some("shell"));
+        let out = agent.exec("printf ok", None, b"").await.unwrap();
+        assert_eq!(
+            (out.stdout.as_slice(), out.result.rc),
+            (&b"ok"[..], Some(0))
+        );
+    }
+
+    #[tokio::test]
+    async fn python_flag_without_ansiballz_runs_the_command_literally() {
+        let mut agent = start().await;
+        let exe = agent.hello.executable.clone();
+        let out = agent
+            .exec(&exe, Some(&exe), b"#!/usr/bin/python3\nprint('plain')\n")
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, b"plain\n");
+        assert_eq!(out.result.mode.as_deref(), Some("shell"));
+    }
+
+    #[tokio::test]
+    async fn put_and_fetch_roundtrip_with_vanilla_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let path_s = path.to_str().unwrap();
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let mut agent = start().await;
+        let r = agent.put(path_s, &data).await.unwrap();
+        assert_eq!(r.size, Some(data.len() as u64));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let umask = rustix::process::umask(rustix::fs::Mode::empty());
+        rustix::process::umask(umask);
+        assert_eq!(mode, 0o666 & !umask.bits());
+        assert_eq!(agent.fetch(path_s).await.unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn put_replaces_a_symlink_instead_of_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"original").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let mut agent = start().await;
+        agent.put(link.to_str().unwrap(), b"new").await.unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        assert!(
+            !std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[tokio::test]
+    async fn operation_errors_keep_the_agent_usable() {
+        let mut agent = start().await;
+        let e = agent.put("relative/path", b"x").await.unwrap_err();
+        assert!(matches!(e, AgentError::Remote { .. }), "{e}");
+        let e = agent.fetch("/nonexistent/ansible-warm").await.unwrap_err();
+        assert!(matches!(e, AgentError::Remote { .. }), "{e}");
+        agent.ping().await.unwrap();
+        assert_eq!(
+            agent.exec("true", None, b"").await.unwrap().result.rc,
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn tampered_agent_source_is_refused_by_stage0() {
+        let honest = stage0("python3", AGENT_SOURCE).unwrap();
+        let mut tampered = AGENT_SOURCE.to_vec();
+        if let Some(b) = tampered.iter_mut().rev().find(|b| **b == b'0') {
+            *b = b'1';
+        }
+        let argv = vec!["sh".into(), "-c".into(), honest.into()];
+        let e = Agent::spawn_with_source(&argv, &tampered, &AgentOptions::default())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("integrity check failed"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn missing_interpreter_is_a_bootstrap_failure() {
+        let e = Agent::spawn(
+            &local("/nonexistent/python3", AGENT_SOURCE),
+            &AgentOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, AgentError::Bootstrap(_)), "{e}");
+        assert!(e.to_string().contains("127"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn wrong_user_is_refused() {
+        let opts = AgentOptions {
+            expected_user: Some("definitely-not-this-user".into()),
+            ..AgentOptions::default()
+        };
+        let e = Agent::spawn(&local("python3", AGENT_SOURCE), &opts)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, AgentError::Handshake(_)), "{e}");
+    }
+
+    #[tokio::test]
+    async fn agent_exits_on_eof() {
+        let agent = start().await;
+        let status = tokio::time::timeout(Duration::from_secs(5), agent.close())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn fake_agent(script: &str) -> Vec<OsString> {
+        let code = format!(
+            "import sys,struct;sys.stdin.buffer.read({});w=sys.stdout.buffer;{script};w.flush()",
+            AGENT_SOURCE.len()
+        );
+        vec!["python3".into(), "-c".into(), code.into()]
+    }
+
+    #[tokio::test]
+    async fn hostile_agent_with_oversized_frame_is_rejected() {
+        let argv = fake_agent("w.write(struct.pack('>IBI',0xffffffff,1,0))");
+        let e = Agent::spawn_with_source(&argv, AGENT_SOURCE, &AgentOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, AgentError::Frame(FrameError::TooLarge { .. })),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hostile_agent_with_unknown_hello_fields_is_rejected() {
+        let body = r#"{"proto":1,"agent_version":"0","python":"3","executable":"/x","platform":"linux","uid":0,"user":"root","pid":1,"dumpable":false,"capabilities":[],"evil":1}"#;
+        let argv = fake_agent(&format!(
+            "b=b'{body}';w.write(struct.pack('>IBI',len(b)+5,1,0)+b)"
+        ));
+        let e = Agent::spawn_with_source(&argv, AGENT_SOURCE, &AgentOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, AgentError::Json(_)), "{e}");
+    }
+
+    #[tokio::test]
+    async fn silent_agent_times_out() {
+        let argv = vec!["sleep".into(), "10".into()];
+        let opts = AgentOptions {
+            hello_timeout: Duration::from_millis(300),
+            ..AgentOptions::default()
+        };
+        let e = Agent::spawn_with_source(&argv, AGENT_SOURCE, &opts)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("no answer"), "{e}");
+    }
+}

@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+import base64
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SPEC = importlib.util.spec_from_file_location("agent_under_test", os.path.join(HERE, "..", "ansible_warm_agent.py"))
+agent_mod = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(agent_mod)
+
+WRAPPER = '''#!/usr/bin/python3
+import sys
+
+
+def _ansiballz_main(zip_data, ansible_module):
+    import base64
+    import os
+    import runpy
+    import shutil
+    import tempfile
+    d = tempfile.mkdtemp()
+    try:
+        p = os.path.join(d, "payload.zip")
+        with open(p, "wb") as f:
+            f.write(base64.b64decode(zip_data))
+        sys.path.insert(0, p)
+        runpy.run_module("ansible.modules.probe", run_name="__main__", alter_sys=True)
+    finally:
+        shutil.rmtree(d)
+
+
+if __name__ == "__main__":
+    _ansiballz_main(
+ansible_module='ansible.builtin.probe',
+zip_data='%s',
+)
+'''
+
+MODULE = '''import json
+import sys
+from ansible.module_utils.basic import VALUE
+print(json.dumps({"value": VALUE, "argv": sys.argv[1:]}))
+sys.exit(%d)
+'''
+
+
+def build_payload(value, rc=0):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("ansible/__init__.py", "")
+        z.writestr("ansible/module_utils/__init__.py", "")
+        z.writestr("ansible/module_utils/basic.py", "VALUE = %r\n" % value)
+        z.writestr("ansible/modules/__init__.py", "")
+        z.writestr("ansible/modules/probe.py", MODULE % rc)
+    return (WRAPPER % base64.b64encode(buf.getvalue()).decode()).encode()
+
+
+def vanilla(payload):
+    proc = subprocess.run([sys.executable], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return proc.returncode, proc.stdout
+
+
+class PayloadTests(unittest.TestCase):
+    def setUp(self):
+        self.workdir = tempfile.mkdtemp()
+        self.agent = agent_mod.Agent(None, self.workdir)
+        for name in [n for n in sys.modules if n == "ansible" or n.startswith("ansible.")]:
+            del sys.modules[name]
+
+    def tearDown(self):
+        shutil.rmtree(self.workdir, ignore_errors=True)
+        for name in [n for n in sys.modules if n == "ansible" or n.startswith("ansible.")]:
+            del sys.modules[name]
+
+    def run_payload(self, payload):
+        raw = agent_mod.extract_zip(payload)
+        self.assertIsNotNone(raw)
+        return self.agent.run_payload(payload, raw)
+
+    def test_warm_run_matches_vanilla(self):
+        payload = build_payload("v1")
+        rc, out, err, mode = self.run_payload(payload)
+        self.assertEqual(mode, "warm", err)
+        self.assertEqual((rc, out), vanilla(payload))
+        self.assertEqual(json.loads(out.decode()), {"value": "v1", "argv": []})
+
+    def test_changed_module_utils_run_cold_and_correct(self):
+        self.run_payload(build_payload("v1"))
+        payload = build_payload("v2")
+        rc, out, err, mode = self.run_payload(payload)
+        self.assertEqual(mode, "cold", err)
+        self.assertEqual(json.loads(out.decode())["value"], "v2")
+        self.assertEqual((rc, out), vanilla(payload))
+
+    def test_exit_code_is_preserved(self):
+        payload = build_payload("v1", rc=3)
+        rc, out, err, mode = self.run_payload(payload)
+        self.assertEqual(rc, 3)
+        self.assertEqual(rc, vanilla(payload)[0])
+
+    def test_module_state_does_not_leak_between_runs(self):
+        payload = build_payload("v1")
+        self.run_payload(payload)
+        self.assertNotIn("ansible.modules.probe", sys.modules)
+
+
+class ExtractTests(unittest.TestCase):
+    def test_needs_exactly_one_zip(self):
+        payload = build_payload("v1")
+        self.assertIsNotNone(agent_mod.extract_zip(payload))
+        line = payload.splitlines()[-2]
+        self.assertIsNone(agent_mod.extract_zip(payload + b"\n" + line + b"\n"))
+        self.assertIsNone(agent_mod.extract_zip(b"#!/usr/bin/python3\nprint(1)\n"))
+
+    def test_rejects_invalid_base64_and_non_zip(self):
+        self.assertIsNone(agent_mod.extract_zip(b"zip_data='AAAA',\n"))
+        self.assertIsNone(agent_mod.extract_zip(b"zip_data='!!!!',\n"))
+
+
+class ChannelTests(unittest.TestCase):
+    def roundtrip(self, frames):
+        out = io.BytesIO()
+        ch = agent_mod.Channel(io.BytesIO(), out)
+        for kind, request, body in frames:
+            ch.send(kind, request, body)
+        return agent_mod.Channel(io.BytesIO(out.getvalue()), io.BytesIO())
+
+    def test_roundtrip(self):
+        ch = self.roundtrip([(agent_mod.REQUEST, 1, b"{}"), (agent_mod.PING, 0, b"")])
+        self.assertEqual(ch.recv(), (agent_mod.REQUEST, 1, b"{}"))
+        self.assertEqual(ch.recv(), (agent_mod.PING, 0, b""))
+        self.assertRaises(EOFError, ch.recv)
+
+    def test_limits_and_types(self):
+        ch = agent_mod.Channel(io.BytesIO(b"\xff\xff\xff\xff\x03\x00\x00\x00\x01"), io.BytesIO())
+        self.assertRaises(agent_mod.ProtocolError, ch.recv)
+        ch = agent_mod.Channel(io.BytesIO(b"\x00\x00\x00\x05\x0c\x00\x00\x00\x00"), io.BytesIO())
+        self.assertRaises(agent_mod.ProtocolError, ch.recv)
+        ch = agent_mod.Channel(io.BytesIO(b"\x00\x00\x00\x06\x0a\x00\x00\x00\x00x"), io.BytesIO())
+        self.assertRaises(agent_mod.ProtocolError, ch.recv)
+        ch = agent_mod.Channel(io.BytesIO(b"\x00\x00\x00\x07\x02\x00\x00\x00\x00{}"), io.BytesIO())
+        self.assertRaises(agent_mod.ProtocolError, ch.recv)
+
+    def test_truncated_frame(self):
+        ch = agent_mod.Channel(io.BytesIO(b"\x00\x00\x00\x09\x03\x00\x00\x00\x01ab"), io.BytesIO())
+        self.assertRaises(EOFError, ch.recv)
+
+
+if __name__ == "__main__":
+    unittest.main()

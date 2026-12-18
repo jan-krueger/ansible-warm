@@ -1,0 +1,492 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+import base64
+import hashlib
+import io
+import json
+import os
+import re
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+PROTO = 1
+VERSION = "0.1.0"
+CAPABILITIES = ["exec", "put", "fetch"]
+
+HELLO, REQUEST, STDIN, STDIN_END, STDOUT, STDERR, RESULT, ERROR, CANCEL, PING, PONG = range(1, 12)
+JSON_TYPES = (HELLO, REQUEST, RESULT, ERROR)
+DATA_TYPES = (STDIN, STDOUT, STDERR)
+EMPTY_TYPES = (STDIN_END, CANCEL, PING, PONG)
+CONNECTION_TYPES = (HELLO, PING, PONG)
+
+MAX_STDIN = 64 * 1024 * 1024
+EXIT_PROTOCOL = 2
+
+ZIP_PATTERNS = (
+    re.compile(rb"^zip_data='([A-Za-z0-9+/=]+)',$", re.M),
+    re.compile(rb'^    ZIPDATA = """([A-Za-z0-9+/=]+)"""$', re.M),
+)
+
+
+class ProtocolError(Exception):
+    pass
+
+
+class OpError(Exception):
+    pass
+
+
+class Channel:
+    def __init__(self, reader, writer):
+        self.reader = reader
+        self.writer = writer
+        self.json_limit = 64 * 1024
+        self.data_limit = 1024 * 1024
+
+    def _read_exact(self, n):
+        chunks = []
+        while n:
+            chunk = self.reader.read(n)
+            if not chunk:
+                raise EOFError
+            chunks.append(chunk)
+            n -= len(chunk)
+        return b"".join(chunks)
+
+    def recv(self):
+        first = self.reader.read(1)
+        if not first:
+            raise EOFError
+        head = first + self._read_exact(8)
+        length, kind, request = struct.unpack(">IBI", head)
+        if length < 5:
+            raise ProtocolError("short frame")
+        size = length - 5
+        if kind in JSON_TYPES:
+            limit = self.json_limit
+        elif kind in DATA_TYPES:
+            limit = self.data_limit
+        elif kind in EMPTY_TYPES:
+            limit = 0
+        else:
+            raise ProtocolError("unknown frame type %d" % kind)
+        if size > limit:
+            raise ProtocolError("frame too large")
+        if (kind in CONNECTION_TYPES) != (request == 0) and kind != ERROR:
+            raise ProtocolError("bad request id")
+        return kind, request, self._read_exact(size) if size else b""
+
+    def send(self, kind, request, body=b""):
+        self.writer.write(struct.pack(">IBI", len(body) + 5, kind, request))
+        if body:
+            self.writer.write(body)
+        self.writer.flush()
+
+    def send_json(self, kind, request, value):
+        self.send(kind, request, json.dumps(value, separators=(",", ":")).encode())
+
+    def send_data(self, kind, request, data):
+        view = memoryview(data)
+        for start in range(0, len(view), self.data_limit):
+            self.send(kind, request, bytes(view[start:start + self.data_limit]))
+
+
+def harden():
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        return libc.prctl(4, 0, 0, 0, 0) == 0
+    except Exception:
+        return False
+
+
+def close_inherited_fds():
+    try:
+        fds = [int(name) for name in os.listdir("/proc/self/fd")]
+    except OSError:
+        fds = range(3, 256)
+    for fd in fds:
+        if fd > 2:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def wait_status(status):
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return -os.WTERMSIG(status)
+    return 255
+
+
+def drain(fds):
+    out = {fd: [] for fd in fds}
+    open_fds = list(fds)
+    while open_fds:
+        ready, _, _ = select.select(open_fds, [], [])
+        for fd in ready:
+            chunk = os.read(fd, 65536)
+            if chunk:
+                out[fd].append(chunk)
+            else:
+                open_fds.remove(fd)
+                os.close(fd)
+    return [b"".join(out[fd]) for fd in fds]
+
+
+def sha256(data):
+    return hashlib.sha256(data).digest()
+
+
+def extract_zip(payload):
+    hits = [m for pattern in ZIP_PATTERNS for m in pattern.findall(payload)]
+    if len(hits) != 1:
+        return None
+    try:
+        raw = base64.b64decode(hits[0], validate=True)
+        zipfile.ZipFile(io.BytesIO(raw)).namelist()
+    except Exception:
+        return None
+    return raw
+
+
+def module_name(payload):
+    match = re.search(rb"^ansible_module='([A-Za-z0-9_.]+)',$", payload, re.M)
+    return match.group(1).decode() if match else None
+
+
+class ModuleCache:
+    def __init__(self, workdir):
+        self.workdir = workdir
+        self.prefix = None
+        self.hashes = {}
+
+    def ensure(self, raw):
+        if self.prefix is not None:
+            return
+        path = os.path.join(self.workdir, "cache.zip")
+        with open(path, "wb") as f:
+            f.write(raw)
+        archive = zipfile.ZipFile(io.BytesIO(raw))
+        self.hashes = {name: sha256(archive.read(name)) for name in archive.namelist()}
+        sys.path.insert(0, path)
+        try:
+            for name in ("ansible.module_utils.basic", "ansible.module_utils._internal._ansiballz._loader"):
+                try:
+                    __import__(name)
+                except Exception:
+                    pass
+        finally:
+            sys.path.remove(path)
+        self.prefix = path + "/"
+
+    def prepare_child(self, raw):
+        loaded = dict((n, m) for n, m in sys.modules.items() if n == "ansible" or n.startswith("ansible."))
+        archive = zipfile.ZipFile(io.BytesIO(raw))
+        names = set(archive.namelist())
+        verified = set()
+        ok = True
+        for name, module in loaded.items():
+            path = getattr(module, "__file__", None) or ""
+            if self.prefix and path.startswith(self.prefix):
+                rel = path[len(self.prefix):]
+                if rel not in names or sha256(archive.read(rel)) != self.hashes.get(rel):
+                    ok = False
+                    break
+                verified.add(name)
+        if ok:
+            for name in loaded:
+                if name not in verified and not any(name.startswith(v + ".") for v in verified):
+                    ok = False
+                    break
+        if not ok:
+            for name in loaded:
+                del sys.modules[name]
+            return "cold"
+        fd, path = tempfile.mkstemp(dir=self.workdir, suffix=".zip")
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        for name, module in loaded.items():
+            if hasattr(module, "__path__"):
+                module.__path__ = [path + "/" + name.replace(".", "/")]
+        return "warm"
+
+
+class Agent:
+    def __init__(self, channel, workdir):
+        self.ch = channel
+        self.workdir = workdir
+        self.cache = ModuleCache(workdir)
+        self.audit = False
+        mask = os.umask(0)
+        os.umask(mask)
+        self.umask = mask
+
+    def handshake(self, dumpable):
+        kind, request, body = self.ch.recv()
+        if kind != HELLO:
+            raise ProtocolError("expected HELLO")
+        hello = json.loads(body.decode())
+        if hello.get("proto") != PROTO:
+            raise ProtocolError("unsupported protocol")
+        limits = hello.get("limits", {})
+        self.ch.json_limit = int(limits.get("json", self.ch.json_limit))
+        self.ch.data_limit = int(limits.get("data", self.ch.data_limit))
+        self.audit = bool(hello.get("audit"))
+        try:
+            import pwd
+            user = pwd.getpwuid(os.geteuid()).pw_name
+        except Exception:
+            user = str(os.geteuid())
+        self.ch.send_json(HELLO, 0, {
+            "proto": PROTO,
+            "agent_version": VERSION,
+            "python": "%d.%d.%d" % sys.version_info[:3],
+            "executable": sys.executable,
+            "platform": sys.platform,
+            "uid": os.geteuid(),
+            "user": user,
+            "pid": os.getpid(),
+            "dumpable": dumpable,
+            "capabilities": CAPABILITIES,
+        })
+        if self.audit:
+            import syslog
+            syslog.openlog("ansible-warm", syslog.LOG_PID, syslog.LOG_AUTHPRIV)
+            syslog.syslog(syslog.LOG_INFO, "agent started user=%s" % user)
+
+    def log(self, message):
+        if self.audit:
+            import syslog
+            syslog.syslog(syslog.LOG_INFO, message)
+
+    def serve(self):
+        while True:
+            try:
+                kind, request, body = self.ch.recv()
+            except EOFError:
+                return
+            if kind == PING:
+                self.ch.send(PONG, 0)
+                continue
+            if kind == CANCEL:
+                continue
+            if kind != REQUEST:
+                raise ProtocolError("unexpected frame type %d" % kind)
+            header = json.loads(body.decode())
+            op = header.get("op")
+            try:
+                if op == "exec":
+                    self.op_exec(request, header, self.collect_stdin(request))
+                elif op == "put":
+                    self.op_put(request, header)
+                elif op == "fetch":
+                    self.op_fetch(request, header)
+                else:
+                    raise OpError("unknown operation %r" % op)
+            except OpError as e:
+                self.ch.send_json(ERROR, request, {"code": "failed", "message": str(e)})
+
+    def collect_stdin(self, request):
+        parts = []
+        total = 0
+        while True:
+            kind, req, body = self.ch.recv()
+            if req != request:
+                raise ProtocolError("frame for another request")
+            if kind == STDIN_END:
+                return b"".join(parts)
+            if kind != STDIN:
+                raise ProtocolError("expected STDIN")
+            total += len(body)
+            if total > MAX_STDIN:
+                raise ProtocolError("stdin too large")
+            parts.append(body)
+
+    def op_exec(self, request, header, stdin):
+        cmd = header.get("cmd")
+        if not isinstance(cmd, str):
+            raise OpError("exec needs cmd")
+        python = header.get("python")
+        raw = None
+        if isinstance(python, str) and stdin.startswith(b"#!") and same_file(python, sys.executable):
+            raw = extract_zip(stdin)
+        if raw is not None:
+            rc, out, err, mode = self.run_payload(stdin, raw)
+            self.log("exec mode=%s module=%s rc=%d" % (mode, module_name(stdin) or "?", rc))
+        else:
+            rc, out, err = run_shell(cmd, stdin)
+            mode = "shell"
+            self.log("exec mode=shell rc=%d cmd=%s" % (rc, cmd[:200]))
+        self.ch.send_data(STDOUT, request, out)
+        self.ch.send_data(STDERR, request, err)
+        self.ch.send_json(RESULT, request, {"rc": rc, "mode": mode})
+
+    def run_payload(self, payload, raw):
+        self.cache.ensure(raw)
+        code = compile(payload, "/tmp/ansiballz.py", "exec")
+        out_r, out_w = os.pipe()
+        err_r, err_w = os.pipe()
+        mode_r, mode_w = os.pipe()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        pid = os.fork()
+        if pid == 0:
+            status = 70
+            try:
+                os.close(out_r)
+                os.close(err_r)
+                os.close(mode_r)
+                null = os.open(os.devnull, os.O_RDONLY)
+                os.dup2(null, 0)
+                os.dup2(out_w, 1)
+                os.dup2(err_w, 2)
+                os.close(null)
+                os.close(out_w)
+                os.close(err_w)
+                sys.stdin = io.TextIOWrapper(io.FileIO(0, "r", closefd=False))
+                sys.stdout = io.TextIOWrapper(io.FileIO(1, "w", closefd=False), write_through=True)
+                sys.stderr = io.TextIOWrapper(io.FileIO(2, "w", closefd=False), write_through=True)
+                mode = self.cache.prepare_child(raw)
+                os.write(mode_w, mode.encode())
+                os.close(mode_w)
+                sys.argv = ["/tmp/ansiballz.py"]
+                status = 0
+                try:
+                    exec(code, {"__name__": "__main__", "__file__": "/tmp/ansiballz.py", "__builtins__": __builtins__})
+                except SystemExit as e:
+                    if e.code is None:
+                        status = 0
+                    elif isinstance(e.code, int):
+                        status = e.code
+                    else:
+                        sys.stderr.write("%s\n" % (e.code,))
+                        status = 1
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except BaseException:
+                try:
+                    import traceback
+                    os.write(2, traceback.format_exc().encode())
+                except BaseException:
+                    pass
+                status = 70
+            os._exit(status & 0xFF)
+        os.close(out_w)
+        os.close(err_w)
+        os.close(mode_w)
+        out, err, mode = drain([out_r, err_r, mode_r])
+        _, status = os.waitpid(pid, 0)
+        return wait_status(status), out, err, mode.decode() or "failed"
+
+    def op_put(self, request, header):
+        path = header.get("path")
+        if not isinstance(path, str) or not os.path.isabs(path):
+            self.collect_stdin(request)
+            raise OpError("put needs an absolute path")
+        directory = os.path.dirname(path)
+        try:
+            fd, tmp = tempfile.mkstemp(dir=directory, prefix=".ansible-warm-")
+        except OSError as e:
+            self.collect_stdin(request)
+            raise OpError("cannot create %s: %s" % (path, e.strerror))
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with os.fdopen(fd, "wb") as f:
+                while True:
+                    kind, req, body = self.ch.recv()
+                    if req != request:
+                        raise ProtocolError("frame for another request")
+                    if kind == STDIN_END:
+                        break
+                    if kind != STDIN:
+                        raise ProtocolError("expected STDIN")
+                    f.write(body)
+                    digest.update(body)
+                    size += len(body)
+                f.flush()
+                os.fsync(f.fileno())
+                os.fchmod(f.fileno(), 0o666 & ~self.umask)
+            os.rename(tmp, path)
+        except OSError as e:
+            remove_quietly(tmp)
+            raise OpError("cannot write %s: %s" % (path, e.strerror))
+        except BaseException:
+            remove_quietly(tmp)
+            raise
+        self.log("put size=%d path=%s" % (size, path))
+        self.ch.send_json(RESULT, request, {"size": size, "sha256": digest.hexdigest()})
+
+    def op_fetch(self, request, header):
+        path = header.get("path")
+        if not isinstance(path, str) or not os.path.isabs(path):
+            raise OpError("fetch needs an absolute path")
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(self.ch.data_limit)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    size += len(chunk)
+                    self.ch.send(STDOUT, request, chunk)
+        except OSError as e:
+            raise OpError("cannot read %s: %s" % (path, e.strerror))
+        self.log("fetch size=%d path=%s" % (size, path))
+        self.ch.send_json(RESULT, request, {"size": size, "sha256": digest.hexdigest()})
+
+
+def same_file(a, b):
+    try:
+        return os.path.realpath(a) == os.path.realpath(b)
+    except Exception:
+        return False
+
+
+def run_shell(cmd, stdin):
+    proc = subprocess.Popen(["/bin/sh", "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, close_fds=True)
+    out, err = proc.communicate(stdin)
+    return proc.returncode, out, err
+
+
+def remove_quietly(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def main():
+    reader = sys.stdin.buffer
+    writer = sys.stdout.buffer
+    sys.stdout = sys.stderr
+    close_inherited_fds()
+    dumpable = not harden()
+    workdir = tempfile.mkdtemp(prefix="ansible-warm-")
+    try:
+        agent = Agent(Channel(reader, writer), workdir)
+        agent.handshake(dumpable)
+        agent.serve()
+    except (EOFError, BrokenPipeError):
+        pass
+    except ProtocolError as e:
+        sys.stderr.write("ansible-warm agent: protocol error: %s\n" % e)
+        sys.exit(EXIT_PROTOCOL)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+if __name__ == "ansible_warm_agent":
+    main()
