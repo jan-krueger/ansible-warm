@@ -1,0 +1,28 @@
+[workspace]
+members = ["hub"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+cast_possible_truncation = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+
+[profile.release]
+overflow-checks = true
+lto = true
+codegen-units = 1

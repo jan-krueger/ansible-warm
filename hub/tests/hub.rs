@@ -1,0 +1,247 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use ansible_warm_hub::frame::{self, FrameType, Limits};
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
+
+const HUB: &str = env!("CARGO_BIN_EXE_ansible-warm-hub");
+
+struct Run {
+    _base: tempfile::TempDir,
+    dir: PathBuf,
+    parent: Child,
+}
+
+impl Run {
+    fn new() -> Self {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("run");
+        let parent = Command::new("sleep").arg("60").spawn().unwrap();
+        Self {
+            _base: base,
+            dir,
+            parent,
+        }
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.dir.join(format!("hub-{}.sock", self.parent.id()))
+    }
+
+    fn start_hub(&self, extra: &[&str]) -> Child {
+        Command::new(HUB)
+            .arg("--parent-pid")
+            .arg(self.parent.id().to_string())
+            .arg("--socket-dir")
+            .arg(&self.dir)
+            .args(extra)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let _ = self.parent.kill();
+        let _ = self.parent.wait();
+    }
+}
+
+fn wait_for(path: &Path) {
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "socket never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_exit(child: &mut Child, within: Duration) -> std::process::ExitStatus {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(start.elapsed() < within, "hub did not exit in time");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+async fn hello(stream: &mut UnixStream, proto: u32) -> frame::Frame {
+    let body = format!(r#"{{"proto":{proto},"client":"test","version":"0"}}"#);
+    frame::write_frame(
+        stream,
+        FrameType::Hello,
+        0,
+        body.as_bytes(),
+        &Limits::default(),
+    )
+    .await
+    .unwrap();
+    frame::read_frame(stream, &Limits::default())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn handshake_ping_and_unimplemented_request() {
+    let run = Run::new();
+    let mut hub = run.start_hub(&[]);
+    wait_for(&run.socket());
+    let mut s = UnixStream::connect(run.socket()).await.unwrap();
+    let reply = hello(&mut s, 1).await;
+    assert_eq!(reply.kind, FrameType::Hello);
+    let v: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(v["proto"], 1);
+
+    let limits = Limits::default();
+    frame::write_frame(&mut s, FrameType::Ping, 0, &[], &limits)
+        .await
+        .unwrap();
+    assert_eq!(
+        frame::read_frame(&mut s, &limits)
+            .await
+            .unwrap()
+            .unwrap()
+            .kind,
+        FrameType::Pong
+    );
+
+    frame::write_frame(&mut s, FrameType::Request, 5, br#"{"op":"exec"}"#, &limits)
+        .await
+        .unwrap();
+    let err = frame::read_frame(&mut s, &limits).await.unwrap().unwrap();
+    assert_eq!((err.kind, err.request), (FrameType::Error, 5));
+    let v: serde_json::Value = serde_json::from_slice(&err.body).unwrap();
+    assert_eq!(v["code"], "unsupported");
+
+    hub.kill().unwrap();
+    hub.wait().unwrap();
+}
+
+#[tokio::test]
+async fn oversized_frame_closes_the_connection_and_the_hub_survives() {
+    let run = Run::new();
+    let mut hub = run.start_hub(&[]);
+    wait_for(&run.socket());
+    let limits = Limits::default();
+
+    let mut s = UnixStream::connect(run.socket()).await.unwrap();
+    hello(&mut s, 1).await;
+    let mut header = (u32::MAX).to_be_bytes().to_vec();
+    header.push(3);
+    header.extend_from_slice(&1u32.to_be_bytes());
+    s.write_all(&header).await.unwrap();
+    let err = frame::read_frame(&mut s, &limits).await.unwrap().unwrap();
+    assert_eq!((err.kind, err.request), (FrameType::Error, 0));
+    assert!(frame::read_frame(&mut s, &limits).await.unwrap().is_none());
+
+    let mut again = UnixStream::connect(run.socket()).await.unwrap();
+    assert_eq!(hello(&mut again, 1).await.kind, FrameType::Hello);
+
+    hub.kill().unwrap();
+    hub.wait().unwrap();
+}
+
+#[tokio::test]
+async fn wrong_protocol_and_wrong_first_frame_are_refused() {
+    let run = Run::new();
+    let mut hub = run.start_hub(&[]);
+    wait_for(&run.socket());
+    let limits = Limits::default();
+
+    let mut s = UnixStream::connect(run.socket()).await.unwrap();
+    let reply = hello(&mut s, 99).await;
+    assert_eq!(reply.kind, FrameType::Error);
+    let v: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(v["code"], "unsupported");
+    assert!(frame::read_frame(&mut s, &limits).await.unwrap().is_none());
+
+    let mut s = UnixStream::connect(run.socket()).await.unwrap();
+    frame::write_frame(&mut s, FrameType::Ping, 0, &[], &limits)
+        .await
+        .unwrap();
+    let reply = frame::read_frame(&mut s, &limits).await.unwrap().unwrap();
+    assert_eq!(reply.kind, FrameType::Error);
+
+    let mut s = UnixStream::connect(run.socket()).await.unwrap();
+    frame::write_frame(
+        &mut s,
+        FrameType::Hello,
+        0,
+        br#"{"proto":1,"client":"t","version":"0","extra":1}"#,
+        &limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        frame::read_frame(&mut s, &limits)
+            .await
+            .unwrap()
+            .unwrap()
+            .kind,
+        FrameType::Error
+    );
+
+    hub.kill().unwrap();
+    hub.wait().unwrap();
+}
+
+#[test]
+fn second_hub_for_the_same_run_exits_and_first_keeps_serving() {
+    let run = Run::new();
+    let mut first = run.start_hub(&[]);
+    wait_for(&run.socket());
+    let mut second = run.start_hub(&[]);
+    assert!(wait_exit(&mut second, Duration::from_secs(5)).success());
+    assert!(first.try_wait().unwrap().is_none());
+    assert!(run.socket().exists());
+    first.kill().unwrap();
+    first.wait().unwrap();
+}
+
+#[test]
+fn hub_exits_and_removes_its_socket_when_the_parent_exits() {
+    let mut run = Run::new();
+    let mut hub = run.start_hub(&[]);
+    wait_for(&run.socket());
+    run.parent.kill().unwrap();
+    run.parent.wait().unwrap();
+    assert!(wait_exit(&mut hub, Duration::from_secs(3)).success());
+    assert!(!run.socket().exists());
+}
+
+#[test]
+fn hub_exits_after_the_idle_timeout() {
+    let run = Run::new();
+    let mut hub = run.start_hub(&["--idle-timeout", "1"]);
+    wait_for(&run.socket());
+    assert!(wait_exit(&mut hub, Duration::from_secs(4)).success());
+    assert!(!run.socket().exists());
+}
+
+#[test]
+fn hub_refuses_a_directory_other_users_can_enter() {
+    let run = Run::new();
+    fs::create_dir(&run.dir).unwrap();
+    fs::set_permissions(&run.dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut hub = run.start_hub(&[]);
+    let status = wait_exit(&mut hub, Duration::from_secs(3));
+    assert_eq!(status.code(), Some(1));
+    assert!(!run.socket().exists());
+}

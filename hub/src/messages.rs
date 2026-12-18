@@ -1,0 +1,56 @@
+use serde::{Deserialize, Serialize};
+
+use crate::frame::Limits;
+
+pub const PROTO: u32 = 1;
+pub const HUB_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ClientHello {
+    pub proto: u32,
+    pub client: String,
+    pub version: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct HubHello {
+    pub proto: u32,
+    pub hub_version: &'static str,
+    pub limits: WireLimits,
+}
+
+#[derive(Serialize, Debug)]
+pub struct WireLimits {
+    pub json: u32,
+    pub data: u32,
+}
+
+impl HubHello {
+    pub fn new(limits: &Limits) -> Self {
+        Self {
+            proto: PROTO,
+            hub_version: HUB_VERSION,
+            limits: WireLimits {
+                json: limits.json,
+                data: limits.data,
+            },
+        }
+    }
+}
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    Unsupported,
+    BootstrapFailed,
+    BecomeFailed,
+    Timeout,
+    Protocol,
+}
+
+#[derive(Serialize, Debug)]
+pub struct ErrorBody {
+    pub code: ErrorCode,
+    pub message: String,
+}

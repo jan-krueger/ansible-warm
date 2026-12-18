@@ -1,0 +1,221 @@
+use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{UnixListener, UnixStream};
+
+use crate::frame::{self, FrameError, FrameType, Limits};
+use crate::json::{self, JsonError};
+use crate::messages::{ClientHello, ErrorBody, ErrorCode, HubHello, PROTO};
+use crate::{log_debug, log_error, log_info};
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub limits: Limits,
+    pub idle_timeout: Duration,
+    pub uid: u32,
+}
+
+#[derive(Debug)]
+struct Activity {
+    state: Mutex<(usize, Instant)>,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((0, Instant::now())),
+        }
+    }
+
+    fn update(&self, delta: isize) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.0 = s.0.saturating_add_signed(delta);
+        s.1 = Instant::now();
+    }
+
+    fn idle_longer_than(&self, limit: Duration) -> bool {
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.0 == 0 && s.1.elapsed() >= limit
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stop {
+    Shutdown,
+    Idle,
+}
+
+pub fn authorized(peer_uid: u32, own_uid: u32) -> bool {
+    peer_uid == own_uid
+}
+
+pub async fn serve(
+    listener: UnixListener,
+    cfg: Config,
+    shutdown: impl Future<Output = ()>,
+) -> Stop {
+    let cfg = Arc::new(cfg);
+    let activity = Arc::new(Activity::new());
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            () = &mut shutdown => return Stop::Shutdown,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    let peer = stream.peer_cred().map(|c| c.uid());
+                    match peer {
+                        Ok(uid) if authorized(uid, cfg.uid) => {}
+                        Ok(uid) => {
+                            log_error!("refused connection from uid {uid}");
+                            continue;
+                        }
+                        Err(e) => {
+                            log_error!("refused connection, peer credentials unavailable: {e}");
+                            continue;
+                        }
+                    }
+                    activity.update(1);
+                    let cfg = Arc::clone(&cfg);
+                    let activity = Arc::clone(&activity);
+                    tokio::spawn(async move {
+                        if let Err(e) = handle(stream, &cfg).await {
+                            log_info!("client connection closed: {e}");
+                        }
+                        activity.update(-1);
+                    });
+                }
+                Err(e) => {
+                    log_error!("accept failed: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            },
+            _ = tick.tick() => {
+                if activity.idle_longer_than(cfg.idle_timeout) {
+                    return Stop::Idle;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ConnError {
+    Frame(FrameError),
+    Json(JsonError),
+    Protocol(&'static str),
+}
+
+impl std::fmt::Display for ConnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Frame(e) => write!(f, "{e}"),
+            Self::Json(e) => write!(f, "{e}"),
+            Self::Protocol(m) => f.write_str(m),
+        }
+    }
+}
+
+impl From<FrameError> for ConnError {
+    fn from(e: FrameError) -> Self {
+        Self::Frame(e)
+    }
+}
+
+impl From<JsonError> for ConnError {
+    fn from(e: JsonError) -> Self {
+        Self::Json(e)
+    }
+}
+
+async fn handle(stream: UnixStream, cfg: &Config) -> Result<(), ConnError> {
+    let (mut reader, mut writer) = stream.into_split();
+    let result = session(&mut reader, &mut writer, cfg).await;
+    if let Err(e) = &result {
+        let code = match e {
+            ConnError::Protocol("unsupported protocol version") => ErrorCode::Unsupported,
+            _ => ErrorCode::Protocol,
+        };
+        let _ = send_error(&mut writer, 0, code, &e.to_string(), &cfg.limits).await;
+    }
+    result
+}
+
+async fn send_error<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    request: u32,
+    code: ErrorCode,
+    message: &str,
+    limits: &Limits,
+) -> Result<(), ConnError> {
+    let body = json::encode(&ErrorBody {
+        code,
+        message: message.to_owned(),
+    })?;
+    frame::write_frame(writer, FrameType::Error, request, &body, limits).await?;
+    Ok(())
+}
+
+async fn session<R, W>(reader: &mut R, writer: &mut W, cfg: &Config) -> Result<(), ConnError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let limits = &cfg.limits;
+    let Some(first) = frame::read_frame(reader, limits).await? else {
+        return Ok(());
+    };
+    if first.kind != FrameType::Hello {
+        return Err(ConnError::Protocol("first frame must be HELLO"));
+    }
+    let hello: ClientHello = json::parse(&first.body)?;
+    if hello.proto != PROTO {
+        return Err(ConnError::Protocol("unsupported protocol version"));
+    }
+    log_debug!("client {} {} connected", hello.client, hello.version);
+    let reply = json::encode(&HubHello::new(limits))?;
+    frame::write_frame(writer, FrameType::Hello, 0, &reply, limits).await?;
+
+    while let Some(f) = frame::read_frame(reader, limits).await? {
+        match f.kind {
+            FrameType::Ping => frame::write_frame(writer, FrameType::Pong, 0, &[], limits).await?,
+            FrameType::Request => {
+                let _request: serde_json::Value = json::parse(&f.body)?;
+                send_error(
+                    writer,
+                    f.request,
+                    ErrorCode::Unsupported,
+                    "operation not implemented",
+                    limits,
+                )
+                .await?;
+            }
+            FrameType::Hello => return Err(ConnError::Protocol("HELLO sent twice")),
+            FrameType::Stdin | FrameType::StdinEnd | FrameType::Cancel => {
+                return Err(ConnError::Protocol("frame for an unknown request"));
+            }
+            FrameType::Stdout
+            | FrameType::Stderr
+            | FrameType::Result
+            | FrameType::Error
+            | FrameType::Pong => {
+                return Err(ConnError::Protocol("frame type not allowed from a client"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_same_uid_is_authorized() {
+        assert!(authorized(1000, 1000));
+        assert!(!authorized(0, 1000));
+        assert!(!authorized(1001, 1000));
+    }
+}
