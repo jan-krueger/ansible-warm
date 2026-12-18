@@ -1,0 +1,15 @@
+all:
+  vars:
+    ansible_user: ops
+  hosts:
+    jump: {}
+  children:
+    targets:
+      vars:
+        ansible_ssh_common_args: >-
+          -o ProxyCommand="ssh -W %h:%p -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/state/known_hosts
+          -o ControlMaster=auto -o ControlPersist=10m -o ControlPath=/tmp/cm-jump-%r@%h:%p ops@jump"
+      hosts:
+        target-a: {}
+        target-b:
+          ansible_become_password: lab-become-password

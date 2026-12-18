@@ -1,0 +1,53 @@
+name: ansible-warm-lab
+
+x-host: &host
+  build: ./host
+  volumes:
+    - ./.state/lab_key.pub:/state/lab_key.pub:ro
+
+services:
+  controller:
+    build: ./controller
+    cap_add: [NET_ADMIN]
+    environment:
+      LAB_DELAY: ${LAB_DELAY:-22ms}
+    volumes:
+      - ./.state:/state
+      - ./ansible:/lab/ansible:ro
+      - ..:/src:ro
+    working_dir: /lab/ansible
+    networks: [edge]
+
+  jump:
+    <<: *host
+    environment:
+      ALLOW_TCP_FORWARDING: "yes"
+    volumes:
+      - ./.state/lab_key.pub:/state/lab_key.pub:ro
+      - ./.state/hostkeys/jump:/hostkeys
+    networks: [edge, internal]
+
+  target-a:
+    <<: *host
+    environment:
+      SUDO_MODE: nopasswd
+    volumes:
+      - ./.state/lab_key.pub:/state/lab_key.pub:ro
+      - ./.state/hostkeys/target-a:/hostkeys
+    networks: [internal]
+
+  target-b:
+    <<: *host
+    environment:
+      SUDO_MODE: password
+      SUDO_PASSWORD: lab-become-password
+      SUDO_AUTH_DELAY: "0.7"
+    volumes:
+      - ./.state/lab_key.pub:/state/lab_key.pub:ro
+      - ./.state/hostkeys/target-b:/hostkeys
+    networks: [internal]
+
+networks:
+  edge: {}
+  internal:
+    internal: true
