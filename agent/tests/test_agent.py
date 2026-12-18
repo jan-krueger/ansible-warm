@@ -125,6 +125,47 @@ class ExtractTests(unittest.TestCase):
         self.assertIsNone(agent_mod.extract_zip(b"zip_data='!!!!',\n"))
 
 
+def sha(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+class RebuildTests(unittest.TestCase):
+    def setUp(self):
+        self.workdir = tempfile.mkdtemp()
+        self.agent = agent_mod.Agent(None, self.workdir)
+        self.raw = bytes(range(256)) * 2
+        self.payload = b"head line\n" + base64.b64encode(self.raw) + b"\ntail"
+        self.spec = {
+            "sha256": sha(self.payload),
+            "prefix": 10,
+            "parts": [["i", 12], ["n", sha(self.raw[12:]), len(self.raw) - 12]],
+            "suffix": 5,
+            "keep": sha(self.raw),
+        }
+        self.data = b"head line\n" + self.raw + b"\ntail"
+
+    def tearDown(self):
+        shutil.rmtree(self.workdir, ignore_errors=True)
+
+    def test_rebuilds_and_then_accepts_references(self):
+        self.assertEqual(self.agent.rebuild(self.spec, self.data), self.payload)
+        spec = dict(self.spec, parts=[["r", sha(self.raw)]])
+        spec.pop("keep")
+        self.assertEqual(self.agent.rebuild(spec, b"head line\n\ntail"), self.payload)
+
+    def test_tampered_data_is_refused(self):
+        bad = bytearray(self.data)
+        bad[20] ^= 1
+        self.assertRaises(agent_mod.DedupMismatch, self.agent.rebuild, self.spec, bytes(bad))
+
+    def test_unknown_reference_and_leftover_bytes_are_refused(self):
+        spec = dict(self.spec, parts=[["r", "0" * 64]])
+        self.assertRaises(agent_mod.DedupMismatch, self.agent.rebuild, spec, b"head line\n\ntail")
+        self.assertRaises(agent_mod.DedupMismatch, self.agent.rebuild, self.spec, self.data + b"x")
+        self.assertRaises(agent_mod.DedupMismatch, self.agent.rebuild, {"prefix": "x"}, b"")
+
+
 class ChannelTests(unittest.TestCase):
     def roundtrip(self, frames):
         out = io.BytesIO()
