@@ -9,15 +9,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 use crate::frame::{self, FrameError, FrameType, Limits};
 use crate::json::{self, JsonError};
+use crate::secret::Secret;
 
 pub const AGENT_SOURCE: &[u8] = include_bytes!("../../agent/ansible_warm_agent.py");
 pub const PROTO: u32 = 1;
 const EXIT_INTEGRITY: i32 = 97;
 const MAX_OUTPUT: usize = 512 * 1024 * 1024;
 const STDERR_TAIL: usize = 4096;
+const BECOME_OUTPUT: usize = 64 * 1024;
 const KNOWN_CAPABILITIES: &[&str] = &["exec", "put", "fetch"];
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -66,6 +70,8 @@ pub enum AgentError {
     Frame(FrameError),
     Json(JsonError),
     Remote { code: String, message: String },
+    BecomeIncorrect,
+    BecomeMissing,
     Broken,
 }
 
@@ -79,6 +85,8 @@ impl fmt::Display for AgentError {
             Self::Frame(e) => write!(f, "agent protocol error: {e}"),
             Self::Json(e) => write!(f, "agent protocol error: {e}"),
             Self::Remote { code, message } => write!(f, "agent error {code}: {message}"),
+            Self::BecomeIncorrect => write!(f, "incorrect become password"),
+            Self::BecomeMissing => write!(f, "missing become password"),
             Self::Broken => write!(f, "agent channel is no longer usable"),
         }
     }
@@ -168,11 +176,21 @@ impl Default for AgentOptions {
 }
 
 #[derive(Debug)]
+pub struct Become {
+    pub success: String,
+    pub prompt: Option<String>,
+    pub fail: Vec<String>,
+    pub missing: Vec<String>,
+    pub password: Option<Secret>,
+}
+
+#[derive(Debug)]
 pub struct Agent {
     child: Child,
     writer: BufWriter<ChildStdin>,
     reader: BufReader<ChildStdout>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
+    stderr_rx: Option<mpsc::Receiver<Vec<u8>>>,
     limits: Limits,
     next_request: u32,
     broken: bool,
@@ -180,14 +198,19 @@ pub struct Agent {
 }
 
 impl Agent {
-    pub async fn spawn(argv: &[OsString], opts: &AgentOptions) -> Result<Self, AgentError> {
-        Self::spawn_with_source(argv, AGENT_SOURCE, opts).await
+    pub async fn spawn(
+        argv: &[OsString],
+        opts: &AgentOptions,
+        become_: Option<&Become>,
+    ) -> Result<Self, AgentError> {
+        Self::spawn_with_source(argv, AGENT_SOURCE, opts, become_).await
     }
 
     pub(crate) async fn spawn_with_source(
         argv: &[OsString],
         source: &[u8],
         opts: &AgentOptions,
+        become_: Option<&Become>,
     ) -> Result<Self, AgentError> {
         let (program, args) = argv
             .split_first()
@@ -206,7 +229,8 @@ impl Agent {
             return Err(AgentError::Bootstrap("missing pipes".into()));
         };
         let stderr_tail = Arc::new(Mutex::new(Vec::new()));
-        tokio::spawn(keep_tail(stderr, Arc::clone(&stderr_tail)));
+        let (stderr_tx, stderr_rx) = mpsc::channel(64);
+        tokio::spawn(keep_tail(stderr, Arc::clone(&stderr_tail), stderr_tx));
 
         let limits = Limits::default();
         let mut agent = Self {
@@ -214,12 +238,14 @@ impl Agent {
             writer: BufWriter::new(stdin),
             reader: BufReader::new(stdout),
             stderr_tail,
+            stderr_rx: Some(stderr_rx),
             limits,
             next_request: 1,
             broken: false,
             hello: placeholder_hello(),
         };
-        match tokio::time::timeout(opts.hello_timeout, agent.bootstrap(source, opts)).await {
+        match tokio::time::timeout(opts.hello_timeout, agent.bootstrap(source, opts, become_)).await
+        {
             Ok(Ok(hello)) => {
                 agent.hello = hello;
                 Ok(agent)
@@ -237,7 +263,12 @@ impl Agent {
         &mut self,
         source: &[u8],
         opts: &AgentOptions,
+        become_: Option<&Become>,
     ) -> Result<AgentHello, AgentError> {
+        let stderr_rx = self.stderr_rx.take();
+        if let (Some(b), Some(mut rx)) = (become_, stderr_rx) {
+            self.become_handshake(b, &mut rx).await?;
+        }
         let hello = json::encode(&HubToAgentHello {
             proto: PROTO,
             agent_sha256: &sha256_hex(source),
@@ -286,6 +317,60 @@ impl Agent {
             }
         }
         Ok(hello)
+    }
+
+    async fn become_handshake(
+        &mut self,
+        b: &Become,
+        stderr: &mut mpsc::Receiver<Vec<u8>>,
+    ) -> Result<(), AgentError> {
+        if b.password
+            .as_ref()
+            .is_some_and(|p| p.expose().contains(&b'\n'))
+        {
+            return Err(AgentError::Bootstrap(
+                "become password contains a newline".into(),
+            ));
+        }
+        let mut st = BecomeState::default();
+        let mut buf = [0u8; 4096];
+        loop {
+            tokio::select! {
+                n = self.reader.read(&mut buf) => {
+                    let n = n.map_err(FrameError::from)?;
+                    let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
+                        while let Ok(Some(chunk)) =
+                            tokio::time::timeout(Duration::from_millis(500), stderr.recv()).await
+                        {
+                            st.push_err(&chunk)?;
+                        }
+                        st.check_failures(b)?;
+                        return Err(AgentError::Bootstrap("connection closed during become".into()));
+                    };
+                    st.push_out(chunk)?;
+                }
+                chunk = stderr.recv() => match chunk {
+                    Some(chunk) => st.push_err(&chunk)?,
+                    None => std::future::pending::<()>().await,
+                },
+            }
+            match st.step(b)? {
+                Step::Wait => {}
+                Step::Done => return Ok(()),
+                Step::Answer => {
+                    let Some(password) = &b.password else {
+                        return Err(AgentError::BecomeMissing);
+                    };
+                    let mut line = Zeroizing::new(Vec::with_capacity(password.expose().len() + 1));
+                    line.extend_from_slice(password.expose());
+                    line.push(b'\n');
+                    self.writer.flush().await.map_err(FrameError::from)?;
+                    let raw = self.writer.get_mut();
+                    raw.write_all(&line).await.map_err(FrameError::from)?;
+                    raw.flush().await.map_err(FrameError::from)?;
+                }
+            }
+        }
     }
 
     async fn explain(&mut self, e: AgentError) -> AgentError {
@@ -469,6 +554,104 @@ impl Agent {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Wait,
+    Answer,
+    Done,
+}
+
+#[derive(Debug, Default)]
+struct BecomeState {
+    out: Vec<u8>,
+    err: Vec<u8>,
+    prompt_from_out: usize,
+    prompt_from_err: usize,
+    answered: bool,
+}
+
+impl BecomeState {
+    fn push_out(&mut self, chunk: &[u8]) -> Result<(), AgentError> {
+        push_limited(&mut self.out, chunk)
+    }
+
+    fn push_err(&mut self, chunk: &[u8]) -> Result<(), AgentError> {
+        push_limited(&mut self.err, chunk)
+    }
+
+    fn check_failures(&self, b: &Become) -> Result<(), AgentError> {
+        let seen = |needles: &[String]| {
+            needles
+                .iter()
+                .filter(|n| !n.is_empty())
+                .any(|n| contains(&self.err, n.as_bytes()) || contains(&self.out, n.as_bytes()))
+        };
+        if seen(&b.fail) {
+            return Err(AgentError::BecomeIncorrect);
+        }
+        if seen(&b.missing) {
+            return Err(AgentError::BecomeMissing);
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, b: &Become) -> Result<Step, AgentError> {
+        let marker = b.success.as_bytes();
+        let mut consumed = 0;
+        for line in self.out.split_inclusive(|c| *c == b'\n') {
+            consumed += line.len();
+            if line.ends_with(b"\n") && !marker.is_empty() && line.trim_ascii() == marker {
+                return if self.out.len() == consumed {
+                    Ok(Step::Done)
+                } else {
+                    Err(AgentError::Handshake(
+                        "unexpected output after the become marker".into(),
+                    ))
+                };
+            }
+        }
+        self.check_failures(b)?;
+        let Some(prompt) = b.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+            return Ok(Step::Wait);
+        };
+        let prompted = [
+            (&self.err, self.prompt_from_err),
+            (&self.out, self.prompt_from_out),
+        ]
+        .iter()
+        .any(|(buf, from)| {
+            buf.get(*from..)
+                .unwrap_or_default()
+                .split(|c| *c == b'\n')
+                .any(|l| l.trim_ascii().starts_with(prompt.as_bytes()))
+        });
+        if !prompted {
+            return Ok(Step::Wait);
+        }
+        if self.answered {
+            return Err(AgentError::BecomeIncorrect);
+        }
+        self.answered = true;
+        self.prompt_from_err = self.err.len();
+        self.prompt_from_out = self.out.len();
+        Ok(Step::Answer)
+    }
+}
+
+fn push_limited(buf: &mut Vec<u8>, chunk: &[u8]) -> Result<(), AgentError> {
+    if buf.len() + chunk.len() > BECOME_OUTPUT {
+        return Err(AgentError::Handshake(
+            "too much output during become".into(),
+        ));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 fn placeholder_hello() -> AgentHello {
     AgentHello {
         proto: 0,
@@ -492,7 +675,11 @@ fn describe(status: ExitStatus) -> String {
     }
 }
 
-async fn keep_tail(mut stderr: tokio::process::ChildStderr, tail: Arc<Mutex<Vec<u8>>>) {
+async fn keep_tail(
+    mut stderr: tokio::process::ChildStderr,
+    tail: Arc<Mutex<Vec<u8>>>,
+    forward: mpsc::Sender<Vec<u8>>,
+) {
     let mut buf = [0u8; 1024];
     while let Ok(n) = stderr.read(&mut buf).await {
         let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
@@ -502,6 +689,10 @@ async fn keep_tail(mut stderr: tokio::process::ChildStderr, tail: Arc<Mutex<Vec<
         t.extend_from_slice(chunk);
         let excess = t.len().saturating_sub(STDERR_TAIL);
         t.drain(..excess);
+        drop(t);
+        if !forward.is_closed() {
+            let _ = forward.try_send(chunk.to_vec());
+        }
     }
 }
 
@@ -519,9 +710,13 @@ mod tests {
     }
 
     async fn start() -> Agent {
-        Agent::spawn(&local("python3", AGENT_SOURCE), &AgentOptions::default())
-            .await
-            .unwrap()
+        Agent::spawn(
+            &local("python3", AGENT_SOURCE),
+            &AgentOptions::default(),
+            None,
+        )
+        .await
+        .unwrap()
     }
 
     #[test]
@@ -644,7 +839,7 @@ mod tests {
             *b = b'1';
         }
         let argv = vec!["sh".into(), "-c".into(), honest.into()];
-        let e = Agent::spawn_with_source(&argv, &tampered, &AgentOptions::default())
+        let e = Agent::spawn_with_source(&argv, &tampered, &AgentOptions::default(), None)
             .await
             .unwrap_err();
         assert!(e.to_string().contains("integrity check failed"), "{e}");
@@ -655,6 +850,7 @@ mod tests {
         let e = Agent::spawn(
             &local("/nonexistent/python3", AGENT_SOURCE),
             &AgentOptions::default(),
+            None,
         )
         .await
         .unwrap_err();
@@ -668,7 +864,7 @@ mod tests {
             expected_user: Some("definitely-not-this-user".into()),
             ..AgentOptions::default()
         };
-        let e = Agent::spawn(&local("python3", AGENT_SOURCE), &opts)
+        let e = Agent::spawn(&local("python3", AGENT_SOURCE), &opts, None)
             .await
             .unwrap_err();
         assert!(matches!(e, AgentError::Handshake(_)), "{e}");
@@ -695,7 +891,7 @@ mod tests {
     #[tokio::test]
     async fn hostile_agent_with_oversized_frame_is_rejected() {
         let argv = fake_agent("w.write(struct.pack('>IBI',0xffffffff,1,0))");
-        let e = Agent::spawn_with_source(&argv, AGENT_SOURCE, &AgentOptions::default())
+        let e = Agent::spawn_with_source(&argv, AGENT_SOURCE, &AgentOptions::default(), None)
             .await
             .unwrap_err();
         assert!(
@@ -710,7 +906,7 @@ mod tests {
         let argv = fake_agent(&format!(
             "b=b'{body}';w.write(struct.pack('>IBI',len(b)+5,1,0)+b)"
         ));
-        let e = Agent::spawn_with_source(&argv, AGENT_SOURCE, &AgentOptions::default())
+        let e = Agent::spawn_with_source(&argv, AGENT_SOURCE, &AgentOptions::default(), None)
             .await
             .unwrap_err();
         assert!(matches!(e, AgentError::Json(_)), "{e}");
@@ -723,9 +919,142 @@ mod tests {
             hello_timeout: Duration::from_millis(300),
             ..AgentOptions::default()
         };
-        let e = Agent::spawn_with_source(&argv, AGENT_SOURCE, &opts)
+        let e = Agent::spawn_with_source(&argv, AGENT_SOURCE, &opts, None)
             .await
             .unwrap_err();
         assert!(e.to_string().contains("no answer"), "{e}");
+    }
+
+    const FAKE_SUDO: &str = r#"
+printf '[sudo via ansible, key=k1] password:' >&2
+IFS= read -r pw || exit 1
+echo "$pw" >> "$2"
+if [ "$pw" = good ]; then echo BECOME-SUCCESS-k1; eval "$1"; fi
+case "$3" in
+  silent) sleep 10 ;;
+  reprompt) printf '[sudo via ansible, key=k1] password:' >&2; IFS= read -r pw; echo "$pw" >> "$2" ;;
+  *) echo 'Sorry, try again.' >&2; printf '[sudo via ansible, key=k1] password:' >&2; IFS= read -r pw; echo "$pw" >> "$2" ;;
+esac
+exit 1
+"#;
+
+    fn become_spec(password: Option<&str>) -> Become {
+        Become {
+            success: "BECOME-SUCCESS-k1".into(),
+            prompt: Some("[sudo via ansible, key=k1] password:".into()),
+            fail: vec!["Sorry, try again.".into()],
+            missing: vec!["sudo: a password is required".into()],
+            password: password.map(|p| serde_json::from_value(serde_json::json!(p)).unwrap()),
+        }
+    }
+
+    async fn fake_sudo(
+        password: Option<&str>,
+        variant: &str,
+    ) -> (Result<Agent, AgentError>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("answers");
+        std::fs::write(&log, b"").unwrap();
+        let argv: Vec<OsString> = vec![
+            "sh".into(),
+            "-c".into(),
+            FAKE_SUDO.into(),
+            "fake-sudo".into(),
+            stage0("python3", AGENT_SOURCE).unwrap().into(),
+            log.clone().into(),
+            variant.into(),
+        ];
+        let opts = AgentOptions {
+            hello_timeout: Duration::from_secs(5),
+            ..AgentOptions::default()
+        };
+        let r = Agent::spawn(&argv, &opts, Some(&become_spec(password))).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (r, std::fs::read(&log).unwrap())
+    }
+
+    #[tokio::test]
+    async fn become_answers_the_prompt_once_and_starts_the_agent() {
+        let (r, answers) = fake_sudo(Some("good"), "").await;
+        let mut agent = r.unwrap();
+        assert_eq!(answers, b"good\n");
+        agent.ping().await.unwrap();
+        assert_eq!(
+            agent.exec("echo ok", None, b"").await.unwrap().stdout,
+            b"ok\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_become_password_is_tried_once_and_reported_as_incorrect() {
+        let (r, answers) = fake_sudo(Some("bad"), "").await;
+        assert!(matches!(r.unwrap_err(), AgentError::BecomeIncorrect));
+        assert_eq!(answers, b"bad\n");
+    }
+
+    #[tokio::test]
+    async fn second_prompt_without_fail_string_is_incorrect() {
+        let (r, answers) = fake_sudo(Some("bad"), "reprompt").await;
+        assert!(matches!(r.unwrap_err(), AgentError::BecomeIncorrect));
+        assert_eq!(answers, b"bad\n");
+    }
+
+    #[tokio::test]
+    async fn prompt_without_password_is_missing() {
+        let (r, answers) = fake_sudo(None, "").await;
+        assert!(matches!(r.unwrap_err(), AgentError::BecomeMissing));
+        assert_eq!(answers, b"");
+    }
+
+    #[tokio::test]
+    async fn missing_string_before_exit_is_reported_as_missing() {
+        let argv: Vec<OsString> = vec![
+            "sh".into(),
+            "-c".into(),
+            "echo 'sudo: a password is required' >&2; exit 1".into(),
+        ];
+        let e = Agent::spawn(&argv, &AgentOptions::default(), Some(&become_spec(None)))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, AgentError::BecomeMissing), "{e}");
+    }
+
+    #[tokio::test]
+    async fn password_with_newline_is_never_sent() {
+        let (r, answers) = fake_sudo(Some("good\nprint(1)"), "").await;
+        assert!(r.unwrap_err().to_string().contains("newline"));
+        assert_eq!(answers, b"");
+    }
+
+    #[tokio::test]
+    async fn output_after_the_marker_is_refused() {
+        let argv: Vec<OsString> = vec![
+            "sh".into(),
+            "-c".into(),
+            "echo BECOME-SUCCESS-k1; echo junk; sleep 5".into(),
+        ];
+        let e = Agent::spawn(&argv, &AgentOptions::default(), Some(&become_spec(None)))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, AgentError::Handshake(_)), "{e}");
+    }
+
+    #[test]
+    fn marker_must_be_a_whole_line() {
+        let b = become_spec(None);
+        let mut st = BecomeState::default();
+        st.push_out(b"xBECOME-SUCCESS-k1\n").unwrap();
+        assert_eq!(st.step(&b).unwrap(), Step::Wait);
+        let mut st = BecomeState::default();
+        st.push_out(b"motd\nBECOME-SUCCESS-k1").unwrap();
+        assert_eq!(st.step(&b).unwrap(), Step::Wait);
+        st.push_out(b"\r\n").unwrap();
+        assert_eq!(st.step(&b).unwrap(), Step::Done);
+    }
+
+    #[test]
+    fn become_debug_output_hides_the_password() {
+        let shown = format!("{:?}", become_spec(Some("hunter2")));
+        assert!(!shown.contains("hunter2"));
     }
 }

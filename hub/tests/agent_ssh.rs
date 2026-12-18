@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 
-use ansible_warm_hub::agent::{Agent, AgentOptions, stage0};
+use ansible_warm_hub::agent::{AGENT_SOURCE, Agent, AgentError, AgentOptions, Become, stage0};
 
 fn ssh_argv(remote: &str) -> Vec<OsString> {
     let prefix = std::env::var("ANSIBLE_WARM_SSH").expect("ANSIBLE_WARM_SSH is not set");
@@ -16,24 +16,57 @@ fn ssh_argv(remote: &str) -> Vec<OsString> {
     argv
 }
 
-async fn connect(become_root: bool) -> Agent {
-    let boot = stage0("python3", ansible_warm_hub::agent::AGENT_SOURCE).unwrap();
-    let (remote, user) = if become_root {
-        (format!("sudo -n {boot}"), Some("root".to_string()))
-    } else {
-        (boot, None)
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r#"'"'"'"#))
+}
+
+fn sudo(password: Option<&str>) -> (String, Become) {
+    let key = "warmtest";
+    let success = format!("BECOME-SUCCESS-{key}");
+    let prompt = format!("[sudo via ansible, key={key}] password:");
+    let boot = stage0("python3", AGENT_SOURCE).unwrap();
+    let inner = sh_quote(&format!("echo {success} ; {boot}"));
+    let launch = match password {
+        Some(_) => format!("sudo -H -S -p \"{prompt}\" -u root /bin/sh -c {inner}"),
+        None => format!("sudo -H -S -n -u root /bin/sh -c {inner}"),
     };
+    let spec = Become {
+        success,
+        prompt: password.map(|_| prompt),
+        fail: vec!["Sorry, try again.".into()],
+        missing: vec![
+            "Sorry, a password is required to run sudo".into(),
+            "sudo: a password is required".into(),
+        ],
+        password: password.map(|p| serde_json::from_value(serde_json::json!(p)).unwrap()),
+    };
+    (launch, spec)
+}
+
+async fn connect_plain() -> Agent {
+    let boot = stage0("python3", AGENT_SOURCE).unwrap();
+    Agent::spawn(&ssh_argv(&boot), &AgentOptions::default(), None)
+        .await
+        .unwrap()
+}
+
+async fn connect_root(password: Option<&str>) -> Result<Agent, AgentError> {
+    let (launch, spec) = sudo(password);
     let opts = AgentOptions {
-        expected_user: user,
+        expected_user: Some("root".into()),
         ..AgentOptions::default()
     };
-    Agent::spawn(&ssh_argv(&remote), &opts).await.unwrap()
+    Agent::spawn(&ssh_argv(&launch), &opts, Some(&spec)).await
+}
+
+fn become_password() -> Option<String> {
+    std::env::var("ANSIBLE_WARM_BECOME_PASSWORD").ok()
 }
 
 #[tokio::test]
 #[ignore = "needs ANSIBLE_WARM_SSH pointing at a lab target"]
 async fn agent_over_ssh() {
-    let mut agent = connect(false).await;
+    let mut agent = connect_plain().await;
     assert!(!agent.hello.dumpable);
     let out = agent.exec("id -un", None, b"").await.unwrap();
     assert_eq!(
@@ -52,19 +85,29 @@ async fn agent_over_ssh() {
 }
 
 #[tokio::test]
-#[ignore = "needs ANSIBLE_WARM_SSH pointing at a lab target with passwordless sudo"]
+#[ignore = "needs ANSIBLE_WARM_SSH; uses ANSIBLE_WARM_BECOME_PASSWORD when set"]
 async fn root_agent_over_ssh() {
-    let mut agent = connect(true).await;
+    let mut agent = connect_root(become_password().as_deref()).await.unwrap();
     assert_eq!(agent.hello.uid, 0);
     let out = agent.exec("id -u", None, b"").await.unwrap();
     assert_eq!(out.stdout, b"0\n");
 }
 
 #[tokio::test]
+#[ignore = "needs ANSIBLE_WARM_SSH and ANSIBLE_WARM_BECOME_PASSWORD"]
+async fn wrong_become_password_over_ssh() {
+    become_password().expect("ANSIBLE_WARM_BECOME_PASSWORD is not set");
+    let e = connect_root(Some("definitely-wrong")).await.unwrap_err();
+    assert!(matches!(e, AgentError::BecomeIncorrect), "{e}");
+    let e = connect_root(None).await.unwrap_err();
+    assert!(matches!(e, AgentError::BecomeMissing), "{e}");
+}
+
+#[tokio::test]
 #[ignore = "needs ANSIBLE_WARM_SSH and ANSIBLE_WARM_PAYLOAD (a captured ping payload)"]
 async fn ansible_payload_over_ssh() {
     let payload = std::fs::read(std::env::var("ANSIBLE_WARM_PAYLOAD").unwrap()).unwrap();
-    let mut agent = connect(false).await;
+    let mut agent = connect_plain().await;
     let python = agent.hello.executable.clone();
     let mut modes = Vec::new();
     for _ in 0..3 {
