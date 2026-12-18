@@ -63,6 +63,26 @@ def build_payload(value, rc=0, extra=""):
     return (WRAPPER % base64.b64encode(buf.getvalue()).decode()).encode()
 
 
+def build_custom(module, files=None):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("ansible/__init__.py", "")
+        z.writestr("ansible/module_utils/__init__.py", "")
+        z.writestr("ansible/module_utils/basic.py", "VALUE = 'v1'\n")
+        z.writestr("ansible/modules/__init__.py", "")
+        z.writestr("ansible/modules/probe.py", module)
+        for name, data in (files or {}).items():
+            z.writestr(name, data)
+    return (WRAPPER % base64.b64encode(buf.getvalue()).decode()).encode()
+
+
+FAILING = """import sys
+def boom():
+    raise RuntimeError("marker-error")
+boom()
+"""
+
+
 def vanilla(payload):
     proc = subprocess.run([sys.executable], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return proc.returncode, proc.stdout
@@ -128,6 +148,14 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(a["ansible/modules/probe.py"], b["ansible/modules/probe.py"])
         self.assertNotEqual(a["ansible/module_utils/basic.py"], b["ansible/module_utils/basic.py"])
         self.assertEqual(set(agent_mod.entry_digests(one, {"ansible/__init__.py"})), {"ansible/__init__.py"})
+
+    def test_uncaught_exceptions_end_like_the_interpreter(self):
+        payload = build_custom(FAILING)
+        self.run_payload(build_payload("v1"))
+        rc, out, err, mode = self.run_payload(payload)
+        self.assertEqual(mode, "warm")
+        self.assertEqual(rc, vanilla(payload)[0])
+        self.assertIn("RuntimeError: marker-error", err.decode())
 
     def test_module_state_does_not_leak_between_runs(self):
         payload = build_payload("v1")

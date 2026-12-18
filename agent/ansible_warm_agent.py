@@ -522,6 +522,9 @@ class Agent:
                     else:
                         sys.stderr.write("%s\n" % (e.code,))
                         status = 1
+                except BaseException:
+                    sys.excepthook(*sys.exc_info())
+                    status = 1
                 sys.stdout.flush()
                 sys.stderr.flush()
             except BaseException:
