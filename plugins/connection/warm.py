@@ -113,6 +113,7 @@ class HubClient:
             self.sock.close()
             raise
         self.file = self.sock.makefile("rwb")
+        self.broken = False
         self.next_id = 1
         self.data_limit = 1024 * 1024
         self._send(HELLO, 0, self._json({"proto": PROTO, "client": "ansible-warm-plugin", "version": VERSION}))
@@ -149,15 +150,32 @@ class HubClient:
         return kind, request, body
 
     def call(self, header, stdin=None):
+        if self.broken:
+            raise HubError("unavailable", "the hub connection is no longer usable")
         request = self.next_id
         self.next_id += 1
-        self._send(REQUEST, request, self._json(header))
-        if stdin is not None:
-            view = memoryview(stdin)
-            for start in range(0, len(view), self.data_limit):
-                self._send(STDIN, request, bytes(view[start:start + self.data_limit]))
-            self._send(STDIN_END, request)
-        self.file.flush()
+        try:
+            self._send(REQUEST, request, self._json(header))
+            if stdin is not None:
+                view = memoryview(stdin)
+                for start in range(0, len(view), self.data_limit):
+                    self._send(STDIN, request, bytes(view[start:start + self.data_limit]))
+                self._send(STDIN_END, request)
+            self.file.flush()
+        except OSError as e:
+            self.broken = True
+            raise HubError("unavailable", "cannot send to the hub: %s" % e)
+        try:
+            kind, body, out, err = self._answer(request)
+        except (OSError, ValueError, HubError) as e:
+            self.broken = True
+            code = "lost" if header.get("op") == "exec" else "unavailable"
+            raise HubError(code, "the hub connection broke during the request: %s" % e)
+        if kind == ERROR:
+            raise HubError(body.get("code", "protocol"), body.get("message", ""))
+        return body, out, err
+
+    def _answer(self, request):
         out, err = [], []
         while True:
             kind, req, body = self._recv()
@@ -167,17 +185,16 @@ class HubClient:
                 out.append(body)
             elif kind == STDERR:
                 err.append(body)
-            elif kind == RESULT:
-                return self._load(body), b"".join(out), b"".join(err)
-            elif kind == ERROR:
-                e = self._load(body)
-                raise HubError(e.get("code", "protocol"), e.get("message", ""))
+            elif kind in (RESULT, ERROR):
+                return kind, self._load(body), b"".join(out), b"".join(err)
             else:
                 raise HubError("protocol", "unexpected frame type %d" % kind)
 
     def close(self):
         try:
             self.file.close()
+        except OSError:
+            pass
         finally:
             self.sock.close()
 
@@ -259,6 +276,10 @@ class Connection(ConnectionBase):
         return os.path.abspath(base), int(run)
 
     def _warm_client(self):
+        if self._warm_hub is not None and self._warm_hub.broken:
+            self._warm_hub.close()
+            self._warm_hub = None
+            self._warm_hub_failed = True
         if self._warm_hub is not None or self._warm_hub_failed:
             return self._warm_hub
         directory, run = self._warm_socket_path()
@@ -439,6 +460,10 @@ class Connection(ConnectionBase):
             raise AnsibleError("Incorrect %s password" % self.become.name)
         if e.code == "become_missing":
             raise AnsibleError("Missing %s password" % self.become.name)
+        if e.code == "lost":
+            raise AnsibleConnectionFailure(
+                "ansible-warm: lost the hub while a command was running on %s; it may have run, so it is not "
+                "retried: %s" % (self._warm_host(), e))
         if e.code == "agent_lost":
             raise AnsibleConnectionFailure("ansible-warm: lost the agent on %s: %s" % (self._warm_host(), e))
         if e.code == "bootstrap_failed":
