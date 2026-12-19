@@ -9,6 +9,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::agent::{self, Agent, AgentError, AgentOptions, Become};
+use crate::log::one_line;
 use crate::messages::ErrorCode;
 use crate::{log_debug, log_info};
 
@@ -111,7 +112,7 @@ impl Reply {
     fn failed(code: ErrorCode, message: impl Into<String>) -> Self {
         Self::Failed {
             code,
-            message: message.into(),
+            message: crate::log::one_line(&message.into()),
         }
     }
 }
@@ -632,11 +633,11 @@ fn settle(
 fn launch_result(agent: &Agent, reused: bool) -> Value {
     json!({
         "reused": reused,
-        "user": agent.hello.user,
+        "user": one_line(&agent.hello.user),
         "uid": agent.hello.uid,
-        "python": agent.hello.python,
-        "executable": agent.hello.executable,
-        "agent_version": agent.hello.agent_version,
+        "python": one_line(&agent.hello.python),
+        "executable": one_line(&agent.hello.executable),
+        "agent_version": one_line(&agent.hello.agent_version),
     })
 }
 
@@ -1083,6 +1084,23 @@ mod tests {
             );
             let busy = hub.handle(exec("busy"), b"").await;
             assert_eq!(gone(busy), !lifetime.is_zero(), "{idle:?} {lifetime:?}");
+        }
+    }
+
+    #[test]
+    fn messages_from_the_target_reach_the_client_on_one_escaped_line() {
+        let remote = AgentError::Remote {
+            code: "failed".into(),
+            message: "x\u{1b}]0;owned\u{7}\n[WARNING]: forged".into(),
+        };
+        match Reply::failed(ErrorCode::Failed, remote.to_string()) {
+            Reply::Failed { message, .. } => {
+                assert_eq!(
+                    message,
+                    "agent error failed: x\\u{1b}]0;owned\\u{7}\\n[WARNING]: forged"
+                );
+            }
+            Reply::Done { .. } => unreachable!(),
         }
     }
 
