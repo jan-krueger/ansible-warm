@@ -39,7 +39,8 @@ def read_frame(conn):
 
 
 class FakeHub:
-    def __init__(self, behaviour):
+    def __init__(self, behaviour, limits=None):
+        self.limits = limits or {"data": 65536}
         self.dir = tempfile.mkdtemp()
         self.path = os.path.join(self.dir, "hub.sock")
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -53,7 +54,7 @@ class FakeHub:
         conn, _ = self.server.accept()
         with conn:
             read_frame(conn)
-            conn.sendall(frame(warm.HELLO, 0, json.dumps({"proto": warm.PROTO, "limits": {"data": 65536}}).encode()))
+            conn.sendall(frame(warm.HELLO, 0, json.dumps({"proto": warm.PROTO, "limits": self.limits}).encode()))
             kind, request, _ = read_frame(conn)
             while True:
                 f = read_frame(conn)
@@ -113,6 +114,24 @@ class HubClientTests(unittest.TestCase):
         e, client = self.call(answer_error, {"op": "exec", "cmd": "true"})
         self.assertEqual(e.code, "need_launch")
         self.assertFalse(client.broken)
+
+    def test_requests_over_the_hub_limits_are_not_sent_and_keep_the_client(self):
+        hub = FakeHub(answer_error, {"data": 65536, "json": 1024, "stdin": 4096})
+        try:
+            client = warm.HubClient(hub.path)
+            try:
+                for header, stdin in (({"op": "exec", "cmd": "x" * 2000}, b""), ({"op": "put"}, b"x" * 5000)):
+                    with self.assertRaises(warm.HubError) as caught:
+                        client.call(header, stdin)
+                    self.assertEqual(caught.exception.code, "too_large")
+                    self.assertFalse(client.broken)
+                with self.assertRaises(warm.HubError) as caught:
+                    client.call({"op": "exec", "cmd": "true"}, b"x" * 4096)
+                self.assertEqual(caught.exception.code, "need_launch")
+            finally:
+                client.close()
+        finally:
+            hub.close()
 
     def test_broken_client_refuses_further_calls(self):
         _, client = self.call(hang_up, {"op": "exec", "cmd": "true"})

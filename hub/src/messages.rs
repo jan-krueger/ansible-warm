@@ -25,6 +25,7 @@ pub struct HubHello {
 pub struct WireLimits {
     pub json: u32,
     pub data: u32,
+    pub stdin: usize,
 }
 
 impl HubHello {
@@ -36,6 +37,7 @@ impl HubHello {
             limits: WireLimits {
                 json: limits.json,
                 data: limits.data,
+                stdin: crate::router::MAX_STDIN,
             },
         }
     }

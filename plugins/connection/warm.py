@@ -175,7 +175,10 @@ class HubClient:
         hello = self._load(body)
         if hello.get("proto") != PROTO:
             raise HubError("unsupported", "hub speaks protocol %r" % hello.get("proto"))
-        self.data_limit = int(hello.get("limits", {}).get("data", self.data_limit))
+        limits = hello.get("limits", {})
+        self.data_limit = int(limits.get("data", self.data_limit))
+        self.json_limit = int(limits.get("json", 64 * 1024))
+        self.stdin_limit = int(limits.get("stdin", 64 * 1024 * 1024))
         self.become_salt = hello.get("become_salt")
 
     @staticmethod
@@ -202,10 +205,13 @@ class HubClient:
     def call(self, header, stdin=None):
         if self.broken:
             raise HubError("unavailable", "the hub connection is no longer usable")
+        body = self._json(header)
+        if len(body) > self.json_limit or len(stdin or b"") > self.stdin_limit:
+            raise HubError("too_large", "the request exceeds the hub's limits")
         request = self.next_id
         self.next_id += 1
         try:
-            self._send(REQUEST, request, self._json(header))
+            self._send(REQUEST, request, body)
             if stdin is not None:
                 view = memoryview(stdin)
                 for start in range(0, len(view), self.data_limit):
