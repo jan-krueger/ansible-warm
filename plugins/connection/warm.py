@@ -589,7 +589,8 @@ class Connection(ConnectionBase):
                 "prompt": b.prompt or None,
                 "fail": [gettext.dgettext(b.name, m) for m in b.fail],
                 "missing": [gettext.dgettext(b.name, m) for m in b.missing],
-                "password": (b.get_option("become_pass") or None) if b.prompt else None,
+                "password": (to_text(b.get_option("become_pass")) if b.get_option("become_pass") not in (None, "")
+                             else None) if b.prompt else None,
             }
             request["expected_user"] = target["become_user"]
         started = time.monotonic()

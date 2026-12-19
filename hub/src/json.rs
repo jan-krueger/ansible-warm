@@ -15,7 +15,20 @@ impl fmt::Display for JsonError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooDeep => write!(f, "JSON nesting deeper than {MAX_DEPTH}"),
-            Self::Invalid(e) => write!(f, "invalid JSON: {e}"),
+            Self::Invalid(e) => {
+                let kind = match e.classify() {
+                    serde_json::error::Category::Io => "read error",
+                    serde_json::error::Category::Syntax => "syntax error",
+                    serde_json::error::Category::Data => "unexpected type or field",
+                    serde_json::error::Category::Eof => "truncated input",
+                };
+                write!(
+                    f,
+                    "invalid JSON: {kind} at line {} column {}",
+                    e.line(),
+                    e.column()
+                )
+            }
         }
     }
 }
@@ -65,6 +78,26 @@ pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, JsonError> {
 mod tests {
     use super::*;
     use serde::Deserialize;
+
+    #[test]
+    fn errors_never_quote_the_offending_value() {
+        #[derive(Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct Request {
+            password: String,
+        }
+        for body in [
+            &br#"{"password": 987654321}"#[..],
+            br#"{"password": 98765.4321}"#,
+            br#"{"password": ["secret-in-list"]}"#,
+            br#"{"password": "unterminated-secret"#,
+        ] {
+            let text = parse::<Request>(body).unwrap_err().to_string();
+            for secret in ["987654321", "98765", "secret"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+    }
 
     fn nested(n: usize) -> String {
         "[".repeat(n) + &"]".repeat(n)
