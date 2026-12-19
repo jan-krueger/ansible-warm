@@ -477,19 +477,28 @@ impl Agent {
             return Err(AgentError::Broken);
         }
         self.broken = true;
-        match tokio::time::timeout(Duration::ZERO, self.reader.fill_buf()).await {
-            Err(_) => {}
-            Ok(Ok([])) | Ok(Err(_)) => return Err(AgentError::Gone),
-            Ok(Ok(_)) => {
-                return Err(AgentError::Protocol(
+        if !self.reader.buffer().is_empty() || self.readable_while_idle() {
+            return match self.reader.fill_buf().await {
+                Ok([]) | Err(_) => Err(AgentError::Gone),
+                Ok(_) => Err(AgentError::Protocol(
                     "the agent sent frames nobody asked for".into(),
-                ));
-            }
+                )),
+            };
         }
         let result = self.call_inner(header, stdin).await;
         self.broken = matches!(&result, Err(e) if !matches!(e, AgentError::Remote { .. }));
         self.used = std::time::Instant::now();
         result
+    }
+
+    fn readable_while_idle(&self) -> bool {
+        let fd = self.reader.get_ref();
+        let mut fds = [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
+        let now = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        matches!(rustix::event::poll(&mut fds, Some(&now)), Ok(n) if n > 0)
     }
 
     pub fn last_used(&self) -> std::time::Instant {
