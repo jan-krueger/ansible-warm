@@ -364,7 +364,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let launch = br#"{"op":"launch","target":{"control_path":"/tmp/cp","host":"h","become_user":null,"become_key":null},"command":"python3","become":null,"expected_user":null,"timeout":10,"audit":false}"#;
+            let launch = br#"{"op":"launch","target":{"control_path":"/tmp/cp","host":"h","become_user":null,"become_key":null,"audit":false},"command":"python3","become":null,"expected_user":null,"timeout":10}"#;
             frame::write_frame(&mut client_w, FrameType::Request, 1, launch, &limits)
                 .await
                 .unwrap();

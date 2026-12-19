@@ -296,7 +296,8 @@ class ControlPathTests(unittest.TestCase):
                    "ssh_executable": "tools/ssh"}
         options.update(extra)
         delegate = types.SimpleNamespace(get_option=options.get)
-        stub = types.SimpleNamespace(_warm_target_cache=None, _warm_delegate=delegate, _warm_host=lambda: "web1")
+        stub = types.SimpleNamespace(_warm_target_cache=None, _warm_delegate=delegate, _warm_host=lambda: "web1",
+                                     get_option={"warm_audit": True}.get)
         stub._warm_ssh_args = lambda: warm.Connection._warm_ssh_args(stub)
         stub._warm_resolve = lambda client, args: warm.Connection._warm_resolve(stub, client, args)
         stub._warm_ssh_executable = lambda: warm.Connection._warm_ssh_executable(stub)
@@ -308,6 +309,7 @@ class ControlPathTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["op"], "resolve")
         self.assertEqual(calls[0]["args"][-2:], ["-o", "ControlPath=%s/%%h-%%r" % base])
+        self.assertIs(target["audit"], True)
         self.assertEqual(calls[0]["ssh"], os.path.abspath("tools/ssh"))
         self.assertEqual(target["control_path"], os.path.join(base, "web1-ops"))
 

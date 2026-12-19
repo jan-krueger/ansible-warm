@@ -517,7 +517,8 @@ class Connection(ConnectionBase):
         if not cp or not os.path.exists(cp):
             self._warm_why = "no ssh master yet"
             return None
-        return {"control_path": cp, "host": self._warm_host(), "become_user": become_user, "become_key": become_key}
+        return {"control_path": cp, "host": self._warm_host(), "become_user": become_user, "become_key": become_key,
+                "audit": bool(self.get_option("warm_audit"))}
 
     def _warm_resolve(self, client, args):
         return client.call({
@@ -601,7 +602,6 @@ class Connection(ConnectionBase):
             "become": None,
             "expected_user": None,
             "timeout": int(self._warm_delegate.get_option("timeout") or 10) + 20,
-            "audit": bool(self.get_option("warm_audit")),
             "ssh": self._warm_ssh_executable(),
         }
         if target["become_user"] is not None:

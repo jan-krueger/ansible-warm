@@ -31,6 +31,8 @@ pub struct Target {
     pub host: String,
     pub become_user: Option<String>,
     pub become_key: Option<String>,
+    #[serde(default)]
+    pub audit: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -46,7 +48,6 @@ pub enum ClientRequest {
         become_: Option<Become>,
         expected_user: Option<String>,
         timeout: Option<u64>,
-        audit: Option<bool>,
         #[serde(default)]
         ssh: Option<String>,
     },
@@ -299,12 +300,11 @@ impl Hub {
                 become_,
                 expected_user,
                 timeout,
-                audit,
                 ssh,
             } => {
                 let opts = AgentOptions {
                     expected_user,
-                    audit: audit.unwrap_or(false),
+                    audit: target.audit,
                     hello_timeout: Duration::from_secs(
                         timeout
                             .unwrap_or(DEFAULT_LAUNCH_TIMEOUT)
@@ -875,6 +875,7 @@ mod tests {
             host: "web1".into(),
             become_user: None,
             become_key: None,
+            audit: false,
         }
     }
 
@@ -899,9 +900,9 @@ mod tests {
         );
         assert!(serde_json::from_str::<ClientRequest>(r#"{"op":"shell","cmd":"id"}"#).is_err());
         let launch: ClientRequest = serde_json::from_str(
-            r#"{"op":"launch","target":{"control_path":"/c","host":"h","become_user":"root"},
+            r#"{"op":"launch","target":{"control_path":"/c","host":"h","become_user":"root","audit":false},
                 "command":"sudo x","become":{"success":"S","prompt":"P","fail":[],"missing":[],"password":"pw"},
-                "expected_user":"root","timeout":10,"audit":false}"#,
+                "expected_user":"root","timeout":10}"#,
         )
         .unwrap();
         assert!(!format!("{launch:?}").contains("\"pw\""));
@@ -1121,7 +1122,6 @@ mod tests {
             become_: None,
             expected_user: None,
             timeout: None,
-            audit: None,
             ssh: Some(ssh.into()),
         };
         let reply = hub.handle(launch(&ours), b"").await;
@@ -1205,6 +1205,29 @@ mod tests {
             ErrorCode::ResolveFailed
         );
         assert_eq!(runs_so_far(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_agent_is_not_reused_when_audit_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::with_ssh(local_ssh(dir.path()));
+        let stage0 = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
+        let opts = AgentOptions::default();
+        let audited = Target {
+            audit: true,
+            ..target()
+        };
+        for (t, reused) in [
+            (target(), false),
+            (target(), true),
+            (audited.clone(), false),
+            (audited, true),
+        ] {
+            match hub.launch(&t, &stage0, None, &opts).await {
+                Reply::Done { result, .. } => assert_eq!(result["reused"], reused, "{t:?}"),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

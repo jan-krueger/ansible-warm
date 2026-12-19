@@ -13,12 +13,12 @@ fn launch(n: usize, command: &str) -> ClientRequest {
             host: format!("host{n}"),
             become_user: None,
             become_key: None,
+            audit: false,
         },
         command: command.into(),
         become_: None,
         expected_user: None,
         timeout: None,
-        audit: None,
         ssh: None,
     }
 }
