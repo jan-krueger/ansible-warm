@@ -673,6 +673,7 @@ class Agent:
         if pid == 0:
             status = 70
             try:
+                reseed_random()
                 if env:
                     os.environ.update(env)
                 os.close(out_r)
@@ -811,6 +812,12 @@ def venv_config(python):
         if os.path.isfile(path):
             return os.path.realpath(path)
     return None
+
+
+def reseed_random():
+    module = sys.modules.get("random")
+    if module is not None and not hasattr(os, "register_at_fork"):
+        module.seed()
 
 
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")

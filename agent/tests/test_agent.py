@@ -160,6 +160,16 @@ class PayloadTests(unittest.TestCase):
             self.assertIn(b"http_proxy " + (b"http://proxy:3128" if "http_proxy" in env else b"None"), out)
             self.assertNotIn("ODD", os.environ)
 
+    def test_every_module_run_gets_its_own_random_state(self):
+        self.run_payload(build_payload("v1"))
+        payload = build_custom("import random\nprint(random.random(), random.getrandbits(64))\n")
+        outputs = set()
+        for _ in range(3):
+            rc, out, err, mode = self.run_payload(payload)
+            self.assertEqual((rc, mode), (0, "warm"), err)
+            outputs.add(out)
+        self.assertEqual(len(outputs), 3)
+
     def test_invalid_environment_is_refused(self):
         for env in ({"1A": "x"}, {"A-B": "x"}, {"A": "x\0y"}, {"A": 1}, ["A=x"]):
             with self.assertRaises(agent_mod.OpError):
