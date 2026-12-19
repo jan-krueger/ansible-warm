@@ -581,8 +581,8 @@ impl Hub {
                 self.remember_failure(target, ErrorCode::BecomeMissing);
                 Reply::failed(ErrorCode::BecomeMissing, "missing become password")
             }
-            Err(e @ AgentError::Spawn(_)) => {
-                log_info!("agent for {} not started here: {e}", target.host);
+            Err(e @ (AgentError::Spawn(_) | AgentError::TimedOut(_))) => {
+                log_info!("agent for {} not started this time: {e}", target.host);
                 Reply::failed(ErrorCode::BootstrapFailed, e.to_string())
             }
             Err(e) => {
@@ -1108,6 +1108,61 @@ mod tests {
                 other => panic!("{bad:?}: {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_launch_that_timed_out_is_tried_again_but_a_failed_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::with_ssh(local_ssh(dir.path()));
+        let quick = AgentOptions {
+            hello_timeout: Duration::from_millis(300),
+            ..AgentOptions::default()
+        };
+        let good = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
+        let slow = hub.launch(&target(), "sleep 5", None, &quick).await;
+        assert!(
+            matches!(
+                slow,
+                Reply::Failed {
+                    code: ErrorCode::BootstrapFailed,
+                    ..
+                }
+            ),
+            "{slow:?}"
+        );
+        let retried = hub
+            .launch(&target(), &good, None, &AgentOptions::default())
+            .await;
+        assert!(matches!(retried, Reply::Done { .. }), "{retried:?}");
+
+        let other = Target {
+            host: "other".into(),
+            ..target()
+        };
+        let missing = hub.launch(&other, "exit 127", None, &quick).await;
+        assert!(
+            matches!(
+                missing,
+                Reply::Failed {
+                    code: ErrorCode::BootstrapFailed,
+                    ..
+                }
+            ),
+            "{missing:?}"
+        );
+        let refused = hub
+            .launch(&other, &good, None, &AgentOptions::default())
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Reply::Failed {
+                    code: ErrorCode::BootstrapFailed,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]

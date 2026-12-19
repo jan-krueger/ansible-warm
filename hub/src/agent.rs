@@ -69,6 +69,7 @@ pub fn stage0(interpreter: &str, source: &[u8]) -> Result<String, AgentError> {
 pub enum AgentError {
     Spawn(io::Error),
     Bootstrap(String),
+    TimedOut(String),
     Handshake(String),
     Protocol(String),
     Frame(FrameError),
@@ -85,6 +86,7 @@ impl fmt::Display for AgentError {
         match self {
             Self::Spawn(e) => write!(f, "cannot start agent: {e}"),
             Self::Bootstrap(m) => write!(f, "agent bootstrap failed: {m}"),
+            Self::TimedOut(m) => write!(f, "agent bootstrap failed: {m}"),
             Self::Handshake(m) => write!(f, "agent handshake failed: {m}"),
             Self::Protocol(m) => write!(f, "agent protocol error: {m}"),
             Self::Frame(e) => write!(f, "agent protocol error: {e}"),
@@ -305,7 +307,7 @@ impl Agent {
                 Ok(agent)
             }
             Ok(Err(e)) => Err(agent.explain(e).await),
-            Err(_) => Err(AgentError::Bootstrap(format!(
+            Err(_) => Err(AgentError::TimedOut(format!(
                 "no answer within {}s{}",
                 opts.hello_timeout.as_secs(),
                 agent.stderr_suffix()
