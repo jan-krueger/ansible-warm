@@ -40,7 +40,7 @@ impl Activity {
 
     fn idle_longer_than(&self, limit: Duration) -> bool {
         let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        s.0 == 0 && s.1.elapsed() >= limit
+        !limit.is_zero() && s.0 == 0 && s.1.elapsed() >= limit
     }
 }
 
@@ -564,6 +564,13 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn an_idle_timeout_of_zero_never_stops_the_hub() {
+        let activity = Activity::new();
+        assert!(!activity.idle_longer_than(Duration::ZERO));
+        assert!(activity.idle_longer_than(Duration::from_nanos(1)));
     }
 
     #[test]
