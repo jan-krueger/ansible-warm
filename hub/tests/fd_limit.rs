@@ -21,6 +21,7 @@ fn launch(n: usize, command: &str) -> ClientRequest {
         expected_user: None,
         timeout: None,
         ssh: None,
+        python: None,
     }
 }
 

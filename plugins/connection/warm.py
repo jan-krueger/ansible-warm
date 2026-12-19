@@ -644,6 +644,7 @@ class Connection(ConnectionBase):
             "expected_user": None,
             "timeout": int(self._warm_delegate.get_option("timeout") or 10) + 20,
             "ssh": self._warm_ssh_executable(),
+            "python": python,
         }
         if target["become_user"] is not None:
             b = self._warm_fresh_become()

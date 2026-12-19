@@ -370,6 +370,27 @@ class AgentPythonTests(unittest.TestCase):
         self.assertEqual(self.python("/usr/libexec/platform-python", "/usr/bin/python3.12"), "/usr/bin/python3.12")
 
 
+class LaunchTests(unittest.TestCase):
+    def test_the_launch_names_its_interpreter_so_the_hub_can_remember_a_failure(self):
+        calls = []
+
+        class Client:
+            def call(self, request, stdin=None):
+                calls.append(dict(request))
+                if request["op"] == "stage0":
+                    return {"stage0": "stage0 for " + request["python"]}, b"", b""
+                return {"user": "ops", "python": "3.12"}, b"", b""
+
+        stub = types.SimpleNamespace(get_option={"warm_agent_python": "auto"}.get, _warm_host=lambda: "web1",
+                                     _warm_delegate=types.SimpleNamespace(get_option={"timeout": 10}.get),
+                                     _warm_ssh_executable=lambda: None)
+        stub._warm_agent_python = lambda payload: warm.Connection._warm_agent_python(stub, payload)
+        warm.Connection._warm_launch(stub, Client(), {"become_user": None}, "/usr/bin/python3")
+        self.assertEqual([c["op"] for c in calls], ["stage0", "launch"])
+        self.assertEqual(calls[1]["python"], "/usr/bin/python3")
+        self.assertEqual(calls[1]["command"], "stage0 for /usr/bin/python3")
+
+
 class SplitEnvTests(unittest.TestCase):
     def setUp(self):
         from ansible.plugins.loader import shell_loader

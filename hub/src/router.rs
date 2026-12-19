@@ -52,6 +52,8 @@ pub enum ClientRequest {
         timeout: Option<u64>,
         #[serde(default)]
         ssh: Option<String>,
+        #[serde(default)]
+        python: Option<String>,
     },
     Exec {
         target: Target,
@@ -86,6 +88,12 @@ impl ClientRequest {
     pub fn takes_stdin(&self) -> bool {
         matches!(self, Self::Exec { .. } | Self::Put { .. })
     }
+}
+
+struct Launch<'a> {
+    command: &'a str,
+    failure_key: &'a str,
+    become_: Option<&'a Become>,
 }
 
 #[derive(Debug)]
@@ -272,20 +280,20 @@ impl Hub {
             .retain(|t, _| t.control_path != became.control_path || t.host != became.host);
     }
 
-    fn launch_failed_before(&self, target: &Target, command: &str) -> bool {
+    fn launch_failed_before(&self, target: &Target, key: &str) -> bool {
         let failed = self
             .failed_launches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        failed.contains(&(target.clone(), command.to_string()))
+        failed.contains(&(target.clone(), key.to_string()))
     }
 
-    fn remember_launch_failure(&self, target: &Target, command: &str) {
+    fn remember_launch_failure(&self, target: &Target, key: &str) {
         let mut failed = self
             .failed_launches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        failed.insert((target.clone(), command.to_string()));
+        failed.insert((target.clone(), key.to_string()));
     }
 
     pub async fn handle(&self, request: ClientRequest, stdin: &[u8]) -> Reply {
@@ -322,6 +330,7 @@ impl Hub {
                 expected_user,
                 timeout,
                 ssh,
+                python,
             } => {
                 let opts = AgentOptions {
                     expected_user,
@@ -335,7 +344,12 @@ impl Hub {
                 if let Err(message) = ssh.as_deref().map_or(Ok(()), check_ssh) {
                     return Reply::failed(ErrorCode::InvalidRequest, message);
                 }
-                self.launch_via(ssh.as_deref(), &target, &command, become_.as_ref(), &opts)
+                let launch = Launch {
+                    command: &command,
+                    failure_key: python.as_deref().unwrap_or(&command),
+                    become_: become_.as_ref(),
+                };
+                self.launch_via(ssh.as_deref(), &target, &launch, &opts)
                     .await
             }
             ClientRequest::Exec {
@@ -515,15 +529,19 @@ impl Hub {
         become_: Option<&Become>,
         opts: &AgentOptions,
     ) -> Reply {
-        self.launch_via(None, target, command, become_, opts).await
+        let launch = Launch {
+            command,
+            failure_key: command,
+            become_,
+        };
+        self.launch_via(None, target, &launch, opts).await
     }
 
     async fn launch_via(
         &self,
         ssh: Option<&str>,
         target: &Target,
-        command: &str,
-        become_: Option<&Become>,
+        launch: &Launch<'_>,
         opts: &AgentOptions,
     ) -> Reply {
         if let Err(message) = check_target(target) {
@@ -539,7 +557,7 @@ impl Hub {
         if let Some(code) = self.remembered_failure(target) {
             return remembered(code);
         }
-        if self.launch_failed_before(target, command) {
+        if self.launch_failed_before(target, launch.failure_key) {
             return Reply::failed(
                 ErrorCode::LaunchFailedEarlier,
                 "the agent could not be started earlier with this command",
@@ -569,10 +587,10 @@ impl Hub {
             "-T".into(),
             "--".into(),
             target.host.clone().into(),
-            command.into(),
+            launch.command.into(),
         ]);
         log_debug!("launching agent for {}", target.host);
-        match Agent::spawn(&argv, opts, become_).await {
+        match Agent::spawn(&argv, opts, launch.become_).await {
             Ok(agent) => {
                 if target.become_user.is_some() {
                     self.forget_become_failures(target);
@@ -596,7 +614,7 @@ impl Hub {
             }
             Err(e) => {
                 log_info!("agent for {} not started: {e}", target.host);
-                self.remember_launch_failure(target, command);
+                self.remember_launch_failure(target, launch.failure_key);
                 Reply::failed(ErrorCode::BootstrapFailed, e.to_string())
             }
         }
@@ -1286,6 +1304,7 @@ mod tests {
             expected_user: None,
             timeout: None,
             ssh: Some(ssh.into()),
+            python: None,
         };
         let reply = hub.handle(launch(&ours), b"").await;
         assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
@@ -1609,6 +1628,36 @@ mod tests {
                 ),
                 "{reply:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_launch_is_remembered_by_its_python_not_its_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::with_ssh(local_ssh(dir.path()));
+        let launch = |command: &str, python: &str| ClientRequest::Launch {
+            target: root('a'),
+            command: command.into(),
+            become_: None,
+            expected_user: None,
+            timeout: None,
+            ssh: None,
+            python: Some(python.into()),
+        };
+        let codes = [
+            ("exit 127 # first", "python3", ErrorCode::BootstrapFailed),
+            (
+                "exit 127 # second",
+                "python3",
+                ErrorCode::LaunchFailedEarlier,
+            ),
+            ("exit 127 # third", "python3.12", ErrorCode::BootstrapFailed),
+        ];
+        for (command, python, expected) in codes {
+            match hub.handle(launch(command, python), b"").await {
+                Reply::Failed { code, .. } => assert_eq!(code, expected, "{command}"),
+                other => panic!("{command}: {other:?}"),
+            }
         }
     }
 
