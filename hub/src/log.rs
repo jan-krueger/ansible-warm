@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,7 +38,8 @@ pub fn one_line(text: &str) -> String {
 #[doc(hidden)]
 pub fn emit(level: Level, args: std::fmt::Arguments<'_>) {
     if enabled(level) {
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr().lock(),
             "ansible-warm-hub[{}] {level:?}: {}",
             std::process::id(),
             one_line(&args.to_string())
