@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-import yaml
+import json
 
 from ansible import constants as C
 from ansible.plugins.loader import connection_loader
@@ -22,7 +22,7 @@ def _plain(value):
 def _ssh_options_doc():
     connection_loader.get("ssh", class_only=True)
     defs = C.config.get_configuration_definitions("connection", "ssh")
-    return yaml.safe_dump({"options": _plain(dict(defs))})
+    return json.dumps({"options": _plain(dict(defs))}, ensure_ascii=False, sort_keys=True)
 
 
 class ModuleDocFragment:
