@@ -1,6 +1,7 @@
 use std::io;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use rustix::io::Errno;
 use rustix::process::Pid;
 
@@ -35,12 +36,13 @@ pub async fn parent_exit(pid: u32) -> io::Result<()> {
         Err(_) => {}
     }
 
-    loop {
-        match rustix::process::test_kill_process(pid) {
-            Ok(()) | Err(Errno::PERM) => {}
-            Err(_) => return Ok(()),
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+    poll_until_gone(pid, Duration::from_secs(1)).await;
+    Ok(())
+}
+
+async fn poll_until_gone(pid: Pid, every: Duration) {
+    while rustix::process::test_kill_process(pid).is_ok() {
+        tokio::time::sleep(every).await;
     }
 }
 
@@ -68,6 +70,30 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn polling_treats_a_pid_owned_by_another_user_as_gone() {
+        if rustix::process::getuid().is_root() {
+            return;
+        }
+        let init = Pid::from_raw(1).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            poll_until_gone(init, Duration::from_millis(10)),
+        )
+        .await
+        .unwrap();
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let alive = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        let waited = tokio::time::timeout(
+            Duration::from_millis(300),
+            poll_until_gone(alive, Duration::from_millis(10)),
+        )
+        .await;
+        assert!(waited.is_err());
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[tokio::test]
