@@ -622,6 +622,14 @@ fn settle(
             Reply::failed(ErrorCode::AgentRetired, message)
         }
         Err(AgentError::Remote { message, .. }) => Reply::failed(ErrorCode::Failed, message),
+        Err(AgentError::Gone) => {
+            log_info!("agent for {} had exited before the request", target.host);
+            **guard = None;
+            Reply::failed(
+                ErrorCode::NeedLaunch,
+                "the agent had exited; start a new one",
+            )
+        }
         Err(e) => {
             log_info!("agent for {} lost: {e}", target.host);
             **guard = None;

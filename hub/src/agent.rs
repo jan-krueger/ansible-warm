@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
@@ -77,6 +77,7 @@ pub enum AgentError {
     BecomeIncorrect,
     BecomeMissing,
     Broken,
+    Gone,
 }
 
 impl fmt::Display for AgentError {
@@ -92,6 +93,7 @@ impl fmt::Display for AgentError {
             Self::BecomeIncorrect => write!(f, "incorrect become password"),
             Self::BecomeMissing => write!(f, "missing become password"),
             Self::Broken => write!(f, "agent channel is no longer usable"),
+            Self::Gone => write!(f, "the agent had already exited"),
         }
     }
 }
@@ -461,6 +463,15 @@ impl Agent {
             return Err(AgentError::Broken);
         }
         self.broken = true;
+        match tokio::time::timeout(Duration::ZERO, self.reader.fill_buf()).await {
+            Err(_) => {}
+            Ok(Ok([])) | Ok(Err(_)) => return Err(AgentError::Gone),
+            Ok(Ok(_)) => {
+                return Err(AgentError::Protocol(
+                    "the agent sent frames nobody asked for".into(),
+                ));
+            }
+        }
         let result = self.call_inner(header, stdin).await;
         self.broken = matches!(&result, Err(e) if !matches!(e, AgentError::Remote { .. }));
         self.used = std::time::Instant::now();
@@ -530,6 +541,9 @@ impl Agent {
                     } else {
                         &mut out.stderr
                     };
+                    target.try_reserve(f.body.len()).map_err(|_| {
+                        AgentError::Protocol("not enough memory for the output".into())
+                    })?;
                     target.extend_from_slice(&f.body);
                 }
                 FrameType::Result => {
@@ -565,6 +579,27 @@ impl Agent {
     }
 
     pub async fn exec(
+        &mut self,
+        cmd: &str,
+        python: Option<&str>,
+        executable: Option<&str>,
+        env: Option<&BTreeMap<String, String>>,
+        tty: Option<Option<&str>>,
+        stdin: &[u8],
+    ) -> Result<Output, AgentError> {
+        let out = self
+            .exec_unchecked(cmd, python, executable, env, tty, stdin)
+            .await?;
+        if !out.result.rc.is_some_and(|rc| (-255..=255).contains(&rc)) {
+            self.broken = true;
+            return Err(AgentError::Protocol(
+                "exec result without a valid rc".into(),
+            ));
+        }
+        Ok(out)
+    }
+
+    async fn exec_unchecked(
         &mut self,
         cmd: &str,
         python: Option<&str>,
@@ -839,6 +874,66 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    async fn start_modified(from: &str, to: &str) -> Agent {
+        let source = String::from_utf8(AGENT_SOURCE.to_vec()).unwrap();
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        let source = source.replace(from, to).into_bytes();
+        Agent::spawn_with_source(
+            &local("python3", &source),
+            &source,
+            &AgentOptions::default(),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn frames_sent_before_the_request_are_a_protocol_error() {
+        let mut agent = start_modified(
+            "        self.ch.send_json(RESULT, request, result)\n",
+            "        self.ch.send_json(RESULT, request, result)\n        self.ch.send(STDOUT, request + 1, b\"forged\\n\")\n",
+        )
+        .await;
+        assert!(
+            agent
+                .exec("true", None, None, None, None, b"")
+                .await
+                .is_ok()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        match agent.exec("true", None, None, None, None, b"").await {
+            Err(AgentError::Protocol(m)) => assert!(m.contains("nobody asked"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exec_result_without_rc_is_a_protocol_error() {
+        let mut agent = start_modified(
+            "result = {\"rc\": rc, \"mode\": mode, \"timing\": timing}",
+            "result = {\"rc\": None, \"mode\": mode, \"timing\": timing}",
+        )
+        .await;
+        match agent.exec("true", None, None, None, None, b"").await {
+            Err(AgentError::Protocol(m)) => assert!(m.contains("valid rc"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(agent.is_broken());
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_died_while_idle_is_gone_before_anything_is_sent() {
+        let mut agent = start().await;
+        let pid = rustix::process::Pid::from_raw(i32::try_from(agent.hello.pid).unwrap()).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(matches!(
+            agent.exec("true", None, None, None, None, b"").await,
+            Err(AgentError::Gone)
+        ));
     }
 
     #[test]
