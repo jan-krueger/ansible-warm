@@ -55,6 +55,7 @@ pub enum ErrorCode {
     BecomeMissing,
     AgentLost,
     AgentRetired,
+    Busy,
     Failed,
     Protocol,
 }

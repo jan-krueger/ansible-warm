@@ -258,7 +258,7 @@ impl Hub {
                 {
                     return Reply::failed(ErrorCode::InvalidRequest, "invalid executable");
                 }
-                let mut guard = match self.agent(&target).await {
+                let mut guard = match self.agent(&target) {
                     Ok(g) => g,
                     Err(r) => return r,
                 };
@@ -310,7 +310,7 @@ impl Hub {
                 if mode.is_some_and(|m| m > 0o777) {
                     return Reply::failed(ErrorCode::InvalidRequest, "mode must be at most 0o777");
                 }
-                let mut guard = match self.agent(&target).await {
+                let mut guard = match self.agent(&target) {
                     Ok(g) => g,
                     Err(r) => return r,
                 };
@@ -337,7 +337,7 @@ impl Hub {
                 if let Err(r) = check_remote_path(&path) {
                     return r;
                 }
-                let mut guard = match self.agent(&target).await {
+                let mut guard = match self.agent(&target) {
                     Ok(g) => g,
                     Err(r) => return r,
                 };
@@ -428,11 +428,16 @@ impl Hub {
         Reply::ok(json!({ "dropped": dropped }))
     }
 
-    async fn agent(&self, target: &Target) -> Result<OwnedMutexGuard<Option<Agent>>, Reply> {
+    fn agent(&self, target: &Target) -> Result<OwnedMutexGuard<Option<Agent>>, Reply> {
         if let Some(code) = self.remembered_failure(target) {
             return Err(remembered(code));
         }
-        Ok(self.slot(target).lock_owned().await)
+        self.slot(target).try_lock_owned().map_err(|_| {
+            Reply::failed(
+                ErrorCode::Busy,
+                "the agent for this target is running another request",
+            )
+        })
     }
 
     async fn launch(
@@ -936,6 +941,51 @@ mod tests {
                 "{h}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_busy_agent_answers_busy_instead_of_queueing() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::with_ssh(local_ssh(dir.path()));
+        let command = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
+        let reply = hub
+            .launch(&target(), &command, None, &AgentOptions::default())
+            .await;
+        assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+        let held = hub.slot(&target()).lock_owned().await;
+        let requests = [
+            ClientRequest::Exec {
+                target: target(),
+                cmd: "true".into(),
+                python: None,
+                executable: None,
+                env: None,
+                tty: false,
+                term: None,
+            },
+            ClientRequest::Put {
+                target: target(),
+                path: dir.path().join("f").to_str().unwrap().into(),
+                mode: None,
+            },
+        ];
+        for req in requests {
+            match hub.handle(req, b"x").await {
+                Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::Busy),
+                other => panic!("{other:?}"),
+            }
+        }
+        drop(held);
+        let req = ClientRequest::Exec {
+            target: target(),
+            cmd: "true".into(),
+            python: None,
+            executable: None,
+            env: None,
+            tty: false,
+            term: None,
+        };
+        assert!(matches!(hub.handle(req, b"").await, Reply::Done { .. }));
     }
 
     #[test]
