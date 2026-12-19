@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use crate::agent::{self, Agent, AgentError, AgentOptions, Become, OutputSink};
+use crate::agent::{self, Agent, AgentError, AgentOptions, Become, OutputSink, elapsed_ms};
 use crate::log::one_line;
 use crate::messages::ErrorCode;
 use crate::{log_debug, log_info};
@@ -150,15 +150,17 @@ impl Hub {
         }
     }
 
+    fn snapshot_slots(&self, except: Option<&Target>) -> Vec<(Target, Slot)> {
+        let agents = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
+        agents
+            .iter()
+            .filter(|(t, _)| Some(*t) != except)
+            .map(|(t, s)| (t.clone(), Arc::clone(s)))
+            .collect()
+    }
+
     pub fn close_expired_agents(&self) {
-        let slots: Vec<(Target, Slot)> = {
-            let agents = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
-            agents
-                .iter()
-                .map(|(t, s)| (t.clone(), Arc::clone(s)))
-                .collect()
-        };
-        for (target, slot) in slots {
+        for (target, slot) in self.snapshot_slots(None) {
             let Ok(mut guard) = slot.try_lock_owned() else {
                 continue;
             };
@@ -185,17 +187,9 @@ impl Hub {
         if self.max_agents == 0 {
             return;
         }
-        let slots: Vec<(Target, Slot)> = {
-            let agents = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
-            agents
-                .iter()
-                .filter(|(t, _)| *t != keep)
-                .map(|(t, s)| (t.clone(), Arc::clone(s)))
-                .collect()
-        };
         let mut count: usize = 0;
         let mut idle = Vec::new();
-        for (target, slot) in slots {
+        for (target, slot) in self.snapshot_slots(Some(keep)) {
             match slot.try_lock_owned() {
                 Ok(guard) => {
                     if let Some(agent) = guard.as_ref() {
@@ -326,23 +320,20 @@ impl Hub {
                 tty,
                 term,
             } => {
-                if let Err(r) = check_env(env.as_ref(), python.is_some()) {
+                if let Err(r) = check_exec(
+                    env.as_ref(),
+                    python.is_some(),
+                    tty,
+                    term.as_deref(),
+                    executable.as_deref(),
+                ) {
                     return r;
                 }
-                if let Err(r) = check_tty(tty, term.as_deref(), python.is_some()) {
-                    return r;
-                }
-                if executable
-                    .as_deref()
-                    .is_some_and(|e| !agent::valid_interpreter(e) || !e.starts_with('/'))
-                {
-                    return Reply::failed(ErrorCode::InvalidRequest, "invalid executable");
-                }
-                let mut guard = match self.agent(&target) {
+                let mut guard = match self.checkout(&target) {
                     Ok(g) => g,
                     Err(r) => return r,
                 };
-                let Some(agent) = live(&mut guard, self.agent_lifetime) else {
+                let Some(agent) = guard.as_mut() else {
                     return need_launch();
                 };
                 let started = Instant::now();
@@ -361,20 +352,7 @@ impl Hub {
                 settle(
                     &mut guard,
                     &target,
-                    result.map(|out| Reply::Done {
-                        result: json!({
-                            "rc": out.result.rc,
-                            "mode": out.result.mode,
-                            "reason": out.result.reason,
-                            "timing": out.result.timing,
-                            "hub_ms": hub_ms,
-                            "sent": out.sent,
-                            "received": out.received,
-                            "encode_ms": out.encode_ms,
-                        }),
-                        stdout: out.stdout,
-                        stderr: out.stderr,
-                    }),
+                    result.map(|out| exec_reply(out, hub_ms)),
                 )
             }
             ClientRequest::Resolve { args, host, ssh } => self.resolve(ssh, args, host).await,
@@ -386,11 +364,11 @@ impl Hub {
                 if mode.is_some_and(|m| m > 0o777) {
                     return Reply::failed(ErrorCode::InvalidRequest, "mode must be at most 0o777");
                 }
-                let mut guard = match self.agent(&target) {
+                let mut guard = match self.checkout(&target) {
                     Ok(g) => g,
                     Err(r) => return r,
                 };
-                let Some(agent) = live(&mut guard, self.agent_lifetime) else {
+                let Some(agent) = guard.as_mut() else {
                     return need_launch();
                 };
                 let started = Instant::now();
@@ -490,6 +468,14 @@ impl Hub {
                 "the agent for this target is running another request",
             )
         })
+    }
+
+    fn checkout(&self, target: &Target) -> Result<OwnedMutexGuard<Option<Agent>>, Reply> {
+        let mut guard = self.agent(target)?;
+        if live(&mut guard, self.agent_lifetime).is_none() {
+            return Err(need_launch());
+        }
+        Ok(guard)
     }
 
     #[cfg(test)]
@@ -623,7 +609,7 @@ fn random_salt() -> Option<String> {
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
         .ok()?;
-    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Some(agent::hex(&bytes))
 }
 
 fn live(guard: &mut OwnedMutexGuard<Option<Agent>>, lifetime: Duration) -> Option<&mut Agent> {
@@ -634,6 +620,41 @@ fn live(guard: &mut OwnedMutexGuard<Option<Agent>>, lifetime: Duration) -> Optio
         **guard = None;
     }
     guard.as_mut()
+}
+
+fn check_exec(
+    env: Option<&BTreeMap<String, String>>,
+    python: bool,
+    tty: bool,
+    term: Option<&str>,
+    executable: Option<&str>,
+) -> Result<(), Reply> {
+    check_env(env, python)?;
+    check_tty(tty, term, python)?;
+    if executable.is_some_and(|e| !agent::valid_interpreter(e) || !e.starts_with('/')) {
+        return Err(Reply::failed(
+            ErrorCode::InvalidRequest,
+            "invalid executable",
+        ));
+    }
+    Ok(())
+}
+
+fn exec_reply(out: agent::Output, hub_ms: f64) -> Reply {
+    Reply::Done {
+        result: json!({
+            "rc": out.result.rc,
+            "mode": out.result.mode,
+            "reason": out.result.reason,
+            "timing": out.result.timing,
+            "hub_ms": hub_ms,
+            "sent": out.sent,
+            "received": out.received,
+            "encode_ms": out.encode_ms,
+        }),
+        stdout: out.stdout,
+        stderr: out.stderr,
+    }
 }
 
 fn need_launch() -> Reply {
@@ -858,10 +879,6 @@ fn check_remote_path(path: &str) -> Result<(), Reply> {
             "path must be absolute",
         ))
     }
-}
-
-fn elapsed_ms(started: Instant) -> f64 {
-    (started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0
 }
 
 #[cfg(test)]

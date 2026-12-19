@@ -29,11 +29,21 @@ const BECOME_OUTPUT: usize = 64 * 1024;
 const WRITE_BUFFER: usize = 2 * 1024 * 1024;
 const KNOWN_CAPABILITIES: &[&str] = &["exec", "put", "dedup"];
 
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex(&Sha256::digest(data))
+}
+
+pub fn elapsed_ms(started: std::time::Instant) -> f64 {
+    (started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0
 }
 
 pub fn agent_sha256() -> &'static str {
@@ -709,7 +719,7 @@ impl Agent {
             let budget = dedup::STORE_LIMIT.saturating_sub(self.known_bytes);
             let started = std::time::Instant::now();
             let encoded = dedup::encode(stdin, &self.known, budget);
-            let encode_ms = (started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0;
+            let encode_ms = elapsed_ms(started);
             if let Some(enc) = encoded {
                 if let Some(h) = header.as_object_mut() {
                     h.insert("dedup".into(), enc.spec);
