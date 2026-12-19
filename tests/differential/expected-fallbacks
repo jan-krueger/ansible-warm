@@ -3,3 +3,6 @@
 ^(module|raw) with a missing shell executable: exec via plain ssh \(failed\)$
 ^env with a startup variable in the task environment: module ran in the shell at vanilla speed: LANG needs a fresh interpreter$
 ^fetch: fetch via plain ssh \(fetch is not offloaded\)$
+^command after a connection reset: exec via plain ssh \(no ssh master yet\)$
+^copy above the warm put limit: put via plain ssh \(larger than warm_put_max\)$
+^delegated command: (exec|put) via plain ssh \(busy\)$

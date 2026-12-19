@@ -225,6 +225,43 @@
           async: 20
           poll: 1
 
+        - name: command as root with other become flags
+          ansible.builtin.shell: echo "home=$HOME user=$USER sudo_user=${SUDO_USER-unset}"; id -un
+          become: true
+          become_flags: "-S -n"
+
+        - name: command within its timeout
+          ansible.builtin.command: sh -c 'sleep 1; echo in-time'
+          timeout: 20
+
+        - name: command past its timeout
+          ansible.builtin.command: sh -c 'sleep 8; echo late'
+          timeout: 2
+
+        - name: command after a timeout
+          ansible.builtin.command: echo still-usable
+
+        - name: delegated command
+          ansible.builtin.command: hostname
+          delegate_to: target-a
+
+        - name: copy above the warm put limit
+          ansible.builtin.copy:
+            content: "{{ 'x' * 3000 }}"
+            dest: "{{ work }}/large.txt"
+          vars:
+            ansible_warm_put_max: 1000
+
+        - name: reset the connection
+          ansible.builtin.meta: reset_connection
+
+        - name: command after a connection reset
+          ansible.builtin.command: echo after-reset
+
+        - name: command as root after a connection reset
+          ansible.builtin.command: id -un
+          become: true
+
         - name: missing file
           ansible.builtin.command: cat {{ work }}/does-not-exist
 
