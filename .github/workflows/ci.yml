@@ -79,3 +79,12 @@ jobs:
           ANSIBLES: ${{ matrix.where }}
       - if: failure()
         run: tail -n 60 lab/.state/diff/*.diff || true
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: differential-${{ matrix.name }}
+          path: |
+            lab/.state/diff/*.log
+            lab/.state/diff/*.diff
+            lab/.state/diff/*.fallbacks
+          retention-days: 7

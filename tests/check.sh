@@ -10,10 +10,15 @@ ansibles=(${ANSIBLES:-2.12 2.16 lab devel})
 failed=()
 
 step() {
-  local name=$1
+  local name=$1 log
   shift
   echo "-- $name"
-  "$@" || failed+=("$name")
+  log=$(mktemp)
+  if ! "$@" > "$log" 2>&1; then
+    tail -n 80 "$log" | sed 's/^/   /'
+    failed+=("$name")
+  fi
+  rm -f "$log"
 }
 
 static() {
@@ -32,7 +37,7 @@ agent() {
     local image=python:$py-slim
     [[ $py == *-* ]] && image=python:$py
     step "agent tests on python $py" docker run --rm -e LANG=C -v "$root/agent:/agent:ro" "$image" \
-      sh -c 'cd / && python3 -m unittest discover -s /agent/tests 2>&1 | tail -1 | grep -qx OK'
+      sh -c 'cd / && python3 -m unittest discover -s /agent/tests'
   done
 }
 
@@ -40,7 +45,7 @@ plugin() {
   local version
   for version in "${ansibles[@]}"; do
     step "plugin tests on ansible-core $version" tests/with-ansible.sh "$version" \
-      sh -c 'cd /src && python -m unittest discover -s tests/unit/plugins/connection 2>&1 | tail -1 | grep -qx OK'
+      sh -c 'cd /src && python -m unittest discover -s tests/unit/plugins/connection'
   done
 }
 
@@ -50,12 +55,16 @@ differential() {
   for version in "${ansibles[@]}"; do
     [ "$version" = lab ] && versions+=(2.19) || versions+=("$version")
   done
-  step "differential suite" tests/differential/matrix.sh "${versions[@]}"
+  echo "-- differential suite"
+  tests/differential/matrix.sh "${versions[@]}" || failed+=("differential suite")
 }
 
 for stage in "${stages[@]}"; do
   echo "== $stage"
-  "$stage"
+  case $stage in
+    static | hub | agent | plugin | differential) "$stage" ;;
+    *) echo "unknown stage; stages are: static hub agent plugin differential"; failed+=("$stage") ;;
+  esac
 done
 if [ ${#failed[@]} -gt 0 ]; then
   printf 'FAILED: %s\n' "${failed[@]}"
