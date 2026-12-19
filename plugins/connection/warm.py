@@ -166,9 +166,9 @@ def _private_dir_problem(path):
     return None
 
 
-def _peer_uid(sock):
+def _peer_uid(sock, path):
     if not hasattr(socket, "SO_PEERCRED"):
-        return None
+        return os.stat(path).st_uid
     data = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
     return struct.unpack("iII", data)[1]
 
@@ -203,11 +203,11 @@ class HubClient:
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self.sock.connect(path)
-            peer = _peer_uid(self.sock)
+            peer = _peer_uid(self.sock, path)
         except OSError:
             self.sock.close()
             raise
-        if peer is not None and peer != os.getuid():
+        if peer != os.getuid():
             self.sock.close()
             raise HubError("untrusted", "the hub socket %s belongs to uid %d" % (path, peer))
         self.file = self.sock.makefile("rwb")

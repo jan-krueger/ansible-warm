@@ -56,8 +56,14 @@ class FakeHub:
         conn, _ = self.server.accept()
         with conn:
             read_frame(conn)
-            conn.sendall(frame(warm.HELLO, 0, json.dumps({"proto": warm.PROTO, "limits": self.limits}).encode()))
-            kind, request, _ = read_frame(conn)
+            try:
+                conn.sendall(frame(warm.HELLO, 0, json.dumps({"proto": warm.PROTO, "limits": self.limits}).encode()))
+            except BrokenPipeError:
+                return
+            received = read_frame(conn)
+            if received is None:
+                return
+            request = received[1]
             while True:
                 f = read_frame(conn)
                 if f is None or f[0] in (warm.STDIN_END, warm.REQUEST):
@@ -194,7 +200,7 @@ class SocketTrustTests(unittest.TestCase):
     def test_hub_run_by_another_user_is_not_trusted(self):
         hub = FakeHub(answer_error)
         saved = warm._peer_uid
-        warm._peer_uid = lambda sock: os.getuid() + 1
+        warm._peer_uid = lambda sock, path: os.getuid() + 1
         try:
             with self.assertRaises(warm.HubError) as caught:
                 warm.HubClient(hub.path)
@@ -209,7 +215,20 @@ class SocketTrustTests(unittest.TestCase):
             self.skipTest("no SO_PEERCRED")
         a, b = socket.socketpair()
         with a, b:
-            self.assertEqual(warm._peer_uid(a), os.getuid())
+            self.assertEqual(warm._peer_uid(a, "/nonexistent"), os.getuid())
+
+    def test_without_peer_credentials_the_socket_owner_is_checked(self):
+        saved = socket.SO_PEERCRED
+        del socket.SO_PEERCRED
+        try:
+            hub = FakeHub(answer_error)
+            try:
+                self.assertEqual(warm._peer_uid(None, hub.path), os.getuid())
+                warm.HubClient(hub.path).close()
+            finally:
+                hub.close()
+        finally:
+            socket.SO_PEERCRED = saved
 
     def test_open_socket_directory_starts_no_hub_and_falls_back(self):
         os.chmod(self.dir, 0o777)
