@@ -199,6 +199,7 @@ class HubError(Exception):
 
 
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+SCRIPT_NAME = re.compile(r"/[^\0]*/AnsiballZ_[A-Za-z0-9_.-]+\.py\Z")
 
 
 def _split_env(shell, cmd):
@@ -215,6 +216,28 @@ def _split_env(shell, cmd):
     if not env or "=" in words[-1] or shell.env_prefix(**env) + " " + words[-1] != cmd:
         return None, cmd
     return env, words[-1]
+
+
+def _split_script(shell, cmd):
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        return None
+    if len(words) < 2:
+        return None
+    python, script = words[-2:]
+    env = {}
+    for word in words[:-2]:
+        name, sep, value = word.partition("=")
+        if not sep or not ENV_NAME.match(name) or name in env:
+            return None
+        env[name] = value
+    command = "%s %s" % (python, script)
+    if "=" in python or not SCRIPT_NAME.match(script) or shlex.quote(script) != script:
+        return None
+    if (shell.env_prefix(**env) + " " + command if env else command) != cmd:
+        return None
+    return env or None, python, script
 
 
 class HubClient:
@@ -729,8 +752,15 @@ class Connection(ConnectionBase):
             target = self._warm_target(client, become_user, become_key)
             if target is None:
                 return None
-            env, command = _split_env(self._shell, inner) if in_data is not None else (None, inner)
-            payload_is_python = in_data is not None and self._warm_agent_python(command) == command
+            env, command, script = None, inner, None
+            if in_data is not None:
+                env, command = _split_env(self._shell, inner)
+            else:
+                split = _split_script(self._shell, inner)
+                if split is not None and self._warm_agent_python(split[1]) == split[1]:
+                    env, command, script = split
+            payload_is_python = (in_data is not None or script is not None) and \
+                self._warm_agent_python(command) == command
             python = command if payload_is_python else None
             request = {
                 "op": "exec",
@@ -741,6 +771,8 @@ class Connection(ConnectionBase):
             }
             if env and python:
                 request["env"] = env
+            if script:
+                request["script"] = script
             note = b""
             if not in_data and sudoable and self._warm_delegate.get_option("use_tty"):
                 note = self._warm_tty_note(client)

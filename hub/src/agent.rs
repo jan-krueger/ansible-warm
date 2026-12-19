@@ -28,7 +28,7 @@ const STDERR_TAIL: usize = 4096;
 const STDERR_BUDGET: usize = 1 << 20;
 const BECOME_OUTPUT: usize = 64 * 1024;
 const WRITE_BUFFER: usize = 2 * 1024 * 1024;
-const KNOWN_CAPABILITIES: &[&str] = &["exec", "put", "dedup"];
+const KNOWN_CAPABILITIES: &[&str] = &["exec", "put", "dedup", "script"];
 
 pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -679,9 +679,24 @@ impl Agent {
         tty: Option<Option<&str>>,
         stdin: &[u8],
     ) -> Result<Output, AgentError> {
+        self.exec_script(cmd, python, None, executable, env, tty, stdin)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec_script(
+        &mut self,
+        cmd: &str,
+        python: Option<&str>,
+        script: Option<&str>,
+        executable: Option<&str>,
+        env: Option<&BTreeMap<String, String>>,
+        tty: Option<Option<&str>>,
+        stdin: &[u8],
+    ) -> Result<Output, AgentError> {
         self.tty_lead = tty.is_some() && self.prompted;
         let out = self
-            .exec_unchecked(cmd, python, executable, env, tty, stdin)
+            .exec_unchecked(cmd, python, script, executable, env, tty, stdin)
             .await;
         self.output = None;
         self.tty_lead = false;
@@ -695,15 +710,23 @@ impl Agent {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn exec_unchecked(
         &mut self,
         cmd: &str,
         python: Option<&str>,
+        script: Option<&str>,
         executable: Option<&str>,
         env: Option<&BTreeMap<String, String>>,
         tty: Option<Option<&str>>,
         stdin: &[u8],
     ) -> Result<Output, AgentError> {
+        let (python, script, env) =
+            if script.is_some() && !self.hello.capabilities.iter().any(|c| c == "script") {
+                (None, None, None)
+            } else {
+                (python, script, env)
+            };
         let mut header = serde_json::json!({
             "op": "exec",
             "cmd": cmd,
@@ -714,7 +737,13 @@ impl Agent {
             "term": tty.flatten(),
             "become": self.became,
         });
-        if python.is_some() && self.hello.capabilities.iter().any(|c| c == "dedup") {
+        if let (Some(script), Some(h)) = (script, header.as_object_mut()) {
+            h.insert("script".into(), script.into());
+        }
+        if python.is_some()
+            && script.is_none()
+            && self.hello.capabilities.iter().any(|c| c == "dedup")
+        {
             let budget = dedup::STORE_LIMIT.saturating_sub(self.known_bytes);
             let started = std::time::Instant::now();
             let encoded = dedup::encode(stdin, &self.known, budget);

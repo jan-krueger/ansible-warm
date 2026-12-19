@@ -59,6 +59,8 @@ pub enum ClientRequest {
         target: Target,
         cmd: String,
         python: Option<String>,
+        #[serde(default)]
+        script: Option<String>,
         executable: Option<String>,
         #[serde(default)]
         env: Option<BTreeMap<String, String>>,
@@ -356,6 +358,7 @@ impl Hub {
                 target,
                 cmd,
                 python,
+                script,
                 executable,
                 env,
                 tty,
@@ -364,10 +367,14 @@ impl Hub {
                 if let Err(r) = check_exec(
                     env.as_ref(),
                     python.is_some(),
+                    script.is_some(),
                     tty,
                     term.as_deref(),
                     executable.as_deref(),
                 ) {
+                    return r;
+                }
+                if let Err(r) = check_script(script.as_deref(), python.is_some(), stdin) {
                     return r;
                 }
                 let mut guard = match self.checkout(&target) {
@@ -380,9 +387,10 @@ impl Hub {
                 let started = Instant::now();
                 agent.stream_output(output);
                 let result = agent
-                    .exec(
+                    .exec_script(
                         &cmd,
                         python.as_deref(),
+                        script.as_deref(),
                         executable.as_deref(),
                         env.as_ref(),
                         tty.then_some(term.as_deref()),
@@ -693,12 +701,13 @@ fn live(guard: &mut OwnedMutexGuard<Option<Agent>>, lifetime: Duration) -> Optio
 fn check_exec(
     env: Option<&BTreeMap<String, String>>,
     python: bool,
+    script: bool,
     tty: bool,
     term: Option<&str>,
     executable: Option<&str>,
 ) -> Result<(), Reply> {
     check_env(env, python)?;
-    check_tty(tty, term, python)?;
+    check_tty(tty, term, python && !script)?;
     if executable.is_some_and(|e| !agent::valid_interpreter(e) || !e.starts_with('/')) {
         return Err(Reply::failed(
             ErrorCode::InvalidRequest,
@@ -1020,6 +1029,20 @@ fn check_tty(tty: bool, term: Option<&str>, python: bool) -> Result<(), Reply> {
     Ok(())
 }
 
+fn check_script(script: Option<&str>, python: bool, stdin: &[u8]) -> Result<(), Reply> {
+    let Some(script) = script else {
+        return Ok(());
+    };
+    check_remote_path(script)?;
+    if !python || !stdin.is_empty() {
+        return Err(Reply::failed(
+            ErrorCode::InvalidRequest,
+            "a script needs python and no stdin",
+        ));
+    }
+    Ok(())
+}
+
 fn check_remote_path(path: &str) -> Result<(), Reply> {
     if path.starts_with('/') && path.len() <= MAX_PATH && !path.contains('\0') {
         Ok(())
@@ -1087,6 +1110,18 @@ mod tests {
         )
         .unwrap();
         assert!(!format!("{launch:?}").contains("\"pw\""));
+    }
+
+    #[test]
+    fn a_script_needs_python_an_absolute_path_and_no_stdin() {
+        assert!(check_script(None, false, b"x").is_ok());
+        assert!(check_script(Some("/t/AnsiballZ_ping.py"), true, b"").is_ok());
+        assert!(check_script(Some("/t/AnsiballZ_ping.py"), false, b"").is_err());
+        assert!(check_script(Some("/t/AnsiballZ_ping.py"), true, b"x").is_err());
+        assert!(check_script(Some("t/AnsiballZ_ping.py"), true, b"").is_err());
+        assert!(check_script(Some("/t/a\0b"), true, b"").is_err());
+        assert!(check_exec(None, true, true, true, Some("xterm"), None).is_ok());
+        assert!(check_exec(None, true, false, true, Some("xterm"), None).is_err());
     }
 
     #[test]
@@ -1158,6 +1193,7 @@ mod tests {
             target: target(),
             cmd: "true".into(),
             python: None,
+            script: None,
             executable: None,
             env: None,
             tty: false,
@@ -1191,6 +1227,7 @@ mod tests {
                 target: target(),
                 cmd: "true".into(),
                 python: python.map(String::from),
+                script: None,
                 executable: None,
                 env,
                 tty: false,
@@ -1205,6 +1242,7 @@ mod tests {
             target: target(),
             cmd: "true".into(),
             python: Some("python3".into()),
+            script: None,
             executable: None,
             env: env(&[("http_proxy", "http://p:3128"), ("_A1", "it's")]),
             tty: false,
@@ -1674,6 +1712,7 @@ mod tests {
             target: target(),
             cmd: "head -c 3000000 /dev/zero; echo done >&2".into(),
             python: None,
+            script: None,
             executable: None,
             env: None,
             tty: false,
@@ -1718,6 +1757,7 @@ mod tests {
             target: host(h),
             cmd: "true".into(),
             python: None,
+            script: None,
             executable: None,
             env: None,
             tty: false,
@@ -1768,6 +1808,7 @@ mod tests {
             target: t,
             cmd: "true".into(),
             python: None,
+            script: None,
             executable: None,
             env: None,
             tty: false,
@@ -1812,6 +1853,7 @@ mod tests {
                 target: target(),
                 cmd: "true".into(),
                 python: None,
+                script: None,
                 executable: None,
                 env: None,
                 tty: false,
@@ -1834,6 +1876,7 @@ mod tests {
             target: target(),
             cmd: "true".into(),
             python: None,
+            script: None,
             executable: None,
             env: None,
             tty: false,
@@ -1854,6 +1897,7 @@ mod tests {
             target: host(h),
             cmd: "true".into(),
             python: None,
+            script: None,
             executable: None,
             env: None,
             tty: false,
@@ -1911,6 +1955,7 @@ mod tests {
             target: target(),
             cmd: format!("touch {}; sleep 5", started.display()),
             python: None,
+            script: None,
             executable: None,
             env: None,
             tty: false,

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import base64
 import hashlib
+import importlib.machinery
 import io
 import json
 import os
@@ -19,7 +20,7 @@ import zipimport
 
 PROTO = 1
 VERSION = "0.1.0"
-CAPABILITIES = ["exec", "put", "dedup"]
+CAPABILITIES = ["exec", "put", "dedup", "script"]
 
 HELLO, REQUEST, STDIN, STDIN_END, STDOUT, STDERR, RESULT, ERROR = range(1, 9)
 PING, PONG = 10, 11
@@ -166,12 +167,13 @@ def wait_status(status, executable="/bin/sh", python=None):
     return 255, b""
 
 
-def shell_execs(executable, cmd, python):
+def shell_execs(executable, cmd, python, script=None):
     suffix = " && sleep 0"
     base = cmd[:-len(suffix)] if cmd.endswith(suffix) else cmd
-    if not python or not base.endswith(python):
+    program = python if script is None else "%s %s" % (python, script)
+    if not python or not base.endswith(program):
         return False
-    probe = base[:-len(python)] + "/bin/sh -c 'echo $$'" + cmd[len(base):]
+    probe = base[:-len(program)] + "/bin/sh -c 'echo $$'" + cmd[len(base):]
     try:
         proc = subprocess.Popen([executable, "-c", probe], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, close_fds=True, preexec_fn=default_exec_signals)
@@ -687,6 +689,10 @@ class Agent:
         term = header.get("term")
         if term is not None and not (tty and isinstance(term, str) and term and "\0" not in term):
             raise OpError("invalid term")
+        script = header.get("script")
+        if script is not None and not (isinstance(script, str) and script.startswith("/") and "\0" not in script
+                                       and isinstance(python, str) and not stdin and header.get("dedup") is None):
+            raise OpError("invalid script")
         spec = header.get("dedup")
         timing = {}
         if request_started is not None:
@@ -707,28 +713,34 @@ class Agent:
         if not runnable(executable):
             raise OpError("cannot run %s" % executable)
         reason = None
+        payload = stdin
+        if script is not None:
+            payload = read_script(script)
         if not isinstance(python, str):
             raw = None
         elif not same_interpreter(python, sys.executable):
             raw, reason = None, "interpreter %s, the agent runs %s" % (python, sys.executable)
         elif startup_env(env):
             raw, reason = None, "%s needs a fresh interpreter" % startup_env(env)[0]
-        elif not stdin.startswith(b"#!"):
+        elif payload is None:
+            raw, reason = None, "cannot read %s" % script
+        elif not payload.startswith(b"#!"):
             raw, reason = None, "not an AnsiballZ payload"
         elif raw is None or not valid_zip(raw):
-            raw = extract_zip(stdin)
+            raw = extract_zip(payload)
             if raw is None:
                 reason = "not an AnsiballZ payload"
         if raw is not None:
             try:
-                rc, out, err, mode = self.run_payload(stdin, raw, timing, executable, python, env, cmd,
-                                                      header.get("become") is True)
+                rc, out, err, mode = self.run_payload(payload, raw, timing, executable, python, env, cmd,
+                                                      header.get("become") is True, script,
+                                                      (term,) if script is not None and tty else None)
             except NotStarted as e:
                 raw, reason = None, "warm setup failed: %s" % e
                 self.log("exec %s" % reason)
             else:
                 if self.audit:
-                    self.log("exec mode=%s module=%s rc=%d" % (mode, module_name(stdin) or "?", rc))
+                    self.log("exec mode=%s module=%s rc=%d" % (mode, module_name(payload) or "?", rc))
         if raw is None:
             started = time.monotonic()
             if tty:
@@ -794,7 +806,8 @@ class Agent:
             raise DedupMismatch("payload hash mismatch")
         return payload, raw
 
-    def run_payload(self, payload, raw, timing, executable="/bin/sh", python=None, env=None, cmd=None, become=False):
+    def run_payload(self, payload, raw, timing, executable="/bin/sh", python=None, env=None, cmd=None, become=False,
+                    script=None, tty=None):
         started = time.monotonic()
         fds = []
         try:
@@ -802,12 +815,19 @@ class Agent:
             if not self.watching_modules:
                 self.host.watch(module_dirs())
                 self.watching_modules = True
-            code = compile(payload, "<stdin>", "exec")
+            code = compile(payload, script or "<stdin>", "exec")
             timing["setup"] = elapsed_ms(started)
             started = time.monotonic()
-            for _ in range(3):
-                fds.extend(os.pipe())
-            out_r, out_w, err_r, err_w, mode_r, mode_w = fds
+            if tty is None:
+                for _ in range(2):
+                    fds.extend(os.pipe())
+            else:
+                master, slave = os.openpty()
+                fds.extend((master, slave, -1, -1))
+                tty_name = os.ttyname(slave)
+            fds.extend(os.pipe())
+            fds.extend(os.pipe() if tty is not None else (-1, -1))
+            out_r, out_w, err_r, err_w, mode_r, mode_w, status_r, status_w = fds
             sys.stdout.flush()
             sys.stderr.flush()
             mask = block_stop_signals()
@@ -818,7 +838,8 @@ class Agent:
                 raise
         except Exception as e:
             for fd in fds:
-                os.close(fd)
+                if fd >= 0:
+                    os.close(fd)
             raise NotStarted("%s: %s" % (type(e).__name__, e))
         if pid == 0:
             status = 70
@@ -829,24 +850,43 @@ class Agent:
                 if env:
                     os.environ.update(env)
                 os.close(out_r)
-                os.close(err_r)
                 os.close(mode_r)
-                empty, writer = os.pipe()
-                os.close(writer)
-                os.dup2(empty, 0)
-                os.dup2(out_w, 1)
-                os.dup2(err_w, 2)
-                os.close(empty)
-                os.close(out_w)
-                os.close(err_w)
+                if tty is None:
+                    os.close(err_r)
+                    empty, writer = os.pipe()
+                    os.close(writer)
+                    os.dup2(empty, 0)
+                    os.dup2(out_w, 1)
+                    os.dup2(err_w, 2)
+                    os.close(empty)
+                    os.close(out_w)
+                    os.close(err_w)
+                else:
+                    if "SSH_CONNECTION" in os.environ:
+                        os.environ.setdefault("SSH_TTY", tty_name)
+                    if tty[0]:
+                        os.environ["TERM"] = tty[0]
+                    os.setsid()
+                    fd = os.open(tty_name, os.O_RDWR)
+                    for target in (0, 1, 2):
+                        os.dup2(fd, target)
+                    for extra in set((fd, out_w)) - set((0, 1, 2)):
+                        os.close(extra)
+                    os.close(status_r)
+                    if os.fork():
+                        os.close(mode_w)
+                        _, inner = os.waitpid(-1, 0)
+                        os.write(status_w, struct.pack("<i", inner))
+                        os._exit(0)
+                    os.close(status_w)
                 streams = child_stdio()
                 sys.stdin, sys.stdout, sys.stderr = streams
                 sys.__stdin__, sys.__stdout__, sys.__stderr__ = streams
                 mode = self.cache.prepare_child(zip_path)
                 os.write(mode_w, ("%s %.1f" % (mode, elapsed_ms(started))).encode())
                 os.close(mode_w)
-                sys.argv = [""]
-                main = stdin_main()
+                sys.argv = [script or ""]
+                main = stdin_main() if script is None else script_main(script)
                 sys.modules["__main__"] = main
                 status = 0
                 interrupted = False
@@ -882,20 +922,30 @@ class Agent:
             os._exit(status & 0xFF)
         set_signal_mask(mask)
         os.close(out_w)
-        os.close(err_w)
         os.close(mode_w)
-        out, err, mode = drain([out_r, err_r, mode_r])
-        _, status = os.waitpid(pid, 0)
+        if tty is None:
+            os.close(err_w)
+            out, err, mode = drain([out_r, err_r, mode_r])
+            _, status = os.waitpid(pid, 0)
+        else:
+            os.close(status_w)
+            out, status = drain_tty(out_r, pid)
+            err, mode = b"", drain([mode_r])[0]
+            inner = drain([status_r])[0]
+            if len(inner) == 4:
+                status = struct.unpack("<i", inner)[0]
         timing["run"] = elapsed_ms(started)
         mode, _, prepared = mode.decode().partition(" ")
         try:
             timing["child_prepare"] = float(prepared)
         except ValueError:
             pass
-        if os.WIFSIGNALED(status) and cmd is not None and not become and shell_execs(executable, cmd, python):
+        if os.WIFSIGNALED(status) and cmd is not None and not become and shell_execs(executable, cmd, python, script):
             rc, note = SSH_SESSION_KILLED, b""
         else:
             rc, note = wait_status(status, executable, python)
+        if tty is not None:
+            return rc, out + note.replace(b"\n", b"\r\n"), err, mode or "failed"
         return rc, out, err + note, mode or "failed"
 
     def retire_if_changed(self, request=None):
@@ -995,7 +1045,7 @@ def child_stdio():
         mode = "r" if fd == 0 else "w"
         buffer = io.open(fd, mode + "b", buffering=0 if unbuffered else -1, closefd=False)
         (buffer if unbuffered else buffer.raw).name = name
-        line_buffering = fd and (os.isatty(fd) or (fd == 2 and sys.version_info >= (3, 9)))
+        line_buffering = os.isatty(fd) or (fd == 2 and sys.version_info >= (3, 9))
         stream = io.TextIOWrapper(buffer, encoding=getattr(model, "encoding", None) or "utf-8",
                                   errors=getattr(model, "errors", None) or "strict", newline="\n",
                                   line_buffering=bool(line_buffering), write_through=bool(unbuffered))
@@ -1015,6 +1065,24 @@ def stdin_main():
     main.__file__ = "<stdin>"
     main.__cached__ = None
     return main
+
+
+def script_main(script):
+    main = stdin_main()
+    main.__file__ = script
+    main.__loader__ = importlib.machinery.SourceFileLoader("__main__", script)
+    if sys.path and sys.path[0] == "":
+        sys.path[0] = os.path.dirname(os.path.realpath(script))
+    return main
+
+
+def read_script(path):
+    try:
+        with open(path, "rb") as f:
+            data = f.read(MAX_STDIN + 1)
+    except (OSError, ValueError):
+        return None
+    return data if len(data) <= MAX_STDIN else None
 
 
 def finish_child():
@@ -1186,6 +1254,12 @@ def run_tty(executable, cmd, term, env=None):
         os._exit(127)
     set_signal_mask(mask)
     os.close(slave)
+    out, status = drain_tty(master, pid)
+    rc = SSH_SESSION_KILLED if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
+    return rc, out, b""
+
+
+def drain_tty(master, pid):
     out = []
     status = None
     try:
@@ -1209,8 +1283,7 @@ def run_tty(executable, cmd, term, env=None):
         os.close(master)
     if status is None:
         _, status = os.waitpid(pid, 0)
-    rc = SSH_SESSION_KILLED if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
-    return rc, b"".join(out), b""
+    return b"".join(out), status
 
 
 def remove_quietly(path):

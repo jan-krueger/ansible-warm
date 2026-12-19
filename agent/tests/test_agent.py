@@ -540,6 +540,94 @@ class PayloadTests(unittest.TestCase):
         self.assertNotIn("ansible.modules.probe", sys.modules)
 
 
+    def script_payload(self, extra=""):
+        self.addCleanup(sys.path.__setitem__, 0, sys.path[0])
+        sys.path[0] = ""
+        payload = build_payload("v1").replace(b"import sys\n", (
+            "import sys\n"
+            "import __main__, json, os\n"
+            "pid = os.getpid()\n"
+            "sys.stderr.write(json.dumps([__main__.__file__, sys.argv, sys.path[0], type(__loader__).__name__,\n"
+            "                             os.isatty(1), os.environ.get('TERM'), os.getsid(0) == pid,\n"
+            "                             os.getpgid(0) == pid, os.getpgid(0) == os.getpgid(os.getppid()),\n"
+            "                             sys.stdin.line_buffering]) + '\\n')\n"
+            "sys.stderr.flush()\n" + extra).encode(), 1)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "AnsiballZ_probe.py")
+        with open(path, "wb") as f:
+            f.write(payload)
+        return path
+
+    def script_header(self, path, **extra):
+        header = {"cmd": "%s %s" % (sys.executable, path), "python": sys.executable, "executable": "/bin/sh",
+                  "script": path}
+        header.update(extra)
+        return header
+
+    def test_a_module_file_runs_warm_and_sees_what_python_gives_a_script(self):
+        self.run_payload(build_payload("v1"))
+        path = self.script_payload()
+        proc = subprocess.run([sys.executable, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=agent_mod.launch_environ())
+        result, out, err = self.exec_op(self.script_header(path), b"")
+        self.assertEqual(result["mode"], "warm", err)
+        self.assertEqual((result["rc"], out, err), (proc.returncode, proc.stdout, proc.stderr))
+
+    def test_a_module_file_with_a_tty_gives_the_output_ssh_tt_gives(self):
+        self.run_payload(build_payload("v1"))
+        path = self.script_payload()
+        cmd = "%s %s && sleep 0" % (sys.executable, path)
+        expected = agent_mod.run_tty("/bin/sh", cmd, "xterm", agent_mod.launch_environ())
+        result, out, err = self.exec_op(self.script_header(path, tty=True, term="xterm"), b"")
+        self.assertEqual(result["mode"], "warm", out)
+        self.assertEqual((result["rc"], out, err), expected)
+        self.assertIn(b"\r\n", out)
+
+    def test_a_module_file_killed_under_a_tty_reports_like_the_shell_on_the_tty(self):
+        self.run_payload(build_payload("v1"))
+        for sig in (signal.SIGTERM, signal.SIGABRT):
+            path = self.script_payload(extra="import os, signal\nos.kill(os.getpid(), %d)\n" % sig)
+            cmd = "%s %s && sleep 0" % (sys.executable, path)
+            expected = agent_mod.run_tty("/bin/sh", cmd, "xterm", agent_mod.launch_environ())
+            result, out, err = self.exec_op(self.script_header(path, cmd=cmd, tty=True, term="xterm"), b"")
+            self.assertEqual((result["mode"], result["rc"]), ("warm", 128 + sig), out)
+            self.assertEqual((result["rc"], out, err), expected)
+
+    @unittest.skipUnless(os.path.exists("/bin/bash"), "needs bash")
+    def test_a_module_file_bash_would_exec_ends_the_session_when_killed(self):
+        self.run_payload(build_payload("v1"))
+        path = self.script_payload(extra="import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n")
+        header = self.script_header(path, executable="/bin/bash", tty=True, term="xterm")
+        result, out, err = self.exec_op(header, b"")
+        self.assertEqual((result["mode"], result["rc"]), ("warm", agent_mod.SSH_SESSION_KILLED), out)
+        self.assertNotIn(b"Terminated", out + err)
+
+    def test_a_module_file_that_cannot_be_read_runs_in_the_shell(self):
+        self.run_payload(build_payload("v1"))
+        path = os.path.join(tempfile.mkdtemp(), "AnsiballZ_missing.py")
+        result, out, err = self.exec_op(self.script_header(path), b"")
+        expected = agent_mod.run_shell("/bin/sh", "%s %s" % (sys.executable, path), b"")
+        self.assertEqual((result["mode"], result["rc"], out, err), ("shell",) + expected)
+        self.assertIn("cannot read", result["reason"])
+
+    def test_a_script_that_is_not_ansiballz_runs_in_the_shell(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "AnsiballZ_plain.py")
+        with open(path, "w") as f:
+            f.write("print('plain')\n")
+        result, out, err = self.exec_op(self.script_header(path), b"")
+        self.assertEqual((result["mode"], result["rc"], out), ("shell", 0, b"plain\n"))
+
+    def test_a_script_request_must_name_an_absolute_path_and_bring_no_stdin(self):
+        for header, stdin in ((self.script_header("relative.py"), b""),
+                              (self.script_header("/x/AnsiballZ_a.py"), b"data"),
+                              (self.script_header("/x/AnsiballZ_a.py", python=None), b"")):
+            with self.assertRaises(agent_mod.OpError):
+                self.agent.ch = agent_mod.Channel(io.BytesIO(), io.BytesIO())
+                self.agent.op_exec(1, header, stdin)
+
 class InterpreterTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()

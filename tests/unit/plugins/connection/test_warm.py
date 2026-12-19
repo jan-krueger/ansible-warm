@@ -444,6 +444,27 @@ class SplitEnvTests(unittest.TestCase):
             self.assertEqual(warm._split_env(self.shell, cmd), (None, cmd), cmd)
 
 
+class SplitScriptTests(unittest.TestCase):
+    def setUp(self):
+        from ansible.plugins.loader import shell_loader
+        self.shell = shell_loader.get("sh")
+        self.path = "/home/ops/.ansible/tmp/ansible-tmp-1797718327.09-50921-2651/AnsiballZ_ping.py"
+
+    def test_the_command_ansible_builds_for_a_module_file_is_recognised(self):
+        for env in ({}, {"http_proxy": "http://p:3128", "ODD": "it's $HOME"}):
+            cmd = self.shell.build_module_command(self.shell.env_prefix(**env) if env else "", "#!/usr/bin/python3",
+                                                  self.path).strip()
+            self.assertEqual(warm._split_script(self.shell, cmd), (env or None, "/usr/bin/python3", self.path), cmd)
+
+    def test_anything_else_is_not_a_module_file(self):
+        for cmd in ("/usr/bin/python3", "/usr/bin/python3 " + self.path + " /tmp/args",
+                    "/usr/bin/python3 relative/AnsiballZ_ping.py", "/usr/bin/python3 /tmp/ping.py",
+                    "/usr/bin/python3 /tmp/AnsiballZ_ping.py; rm -rf /tmp/x", "A=1  /usr/bin/python3 " + self.path,
+                    "A=$(id) /usr/bin/python3 " + self.path, "A=1 A=2 /usr/bin/python3 " + self.path,
+                    "/usr/bin/python3 '/tmp/a b/AnsiballZ_ping.py'", "X=1 " + self.path,
+                    "/usr/bin/python3 -u " + self.path):
+            self.assertIsNone(warm._split_script(self.shell, cmd), cmd)
+
 class TtyNoteTests(unittest.TestCase):
     def note(self, info):
         class Client:

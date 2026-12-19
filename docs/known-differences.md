@@ -55,9 +55,10 @@ reason`.
 
 ## Speed
 
-- **Pipelining.** Modules run in a warm interpreter only with pipelining on.
-  Without it, the module file is copied to the host first, and warm saves
-  the ssh session per command but starts a fresh interpreter, like vanilla.
+- **Pipelining.** Without it, Ansible copies each module to the host and
+  runs extra commands for its temporary directory. Warm runs those over the
+  agent and the module in a warm interpreter, but the extra round trips
+  remain, so pipelining is still faster.
 - **Interpreter startup variables** (`PYTHON*`, `LANG`, `LC_*`, `HOME`,
   `TZ`, `OPENSSL_*`, `TZDIR`) in a task's `environment` need a fresh
   interpreter, so such modules run at vanilla speed.

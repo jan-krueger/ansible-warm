@@ -103,7 +103,7 @@ Nothing is installed on the host. Hub and agents exit with `ansible-playbook`.
 | Controller | Linux, macOS |
 | Managed hosts | Linux with Python 3; tested 3.7 to 3.13 |
 | Falls back to `ansible.builtin.ssh` | Windows hosts, become methods other than `sudo`, anything not recognised exactly |
-| Pipelining | Needed for most of the gain |
+| Pipelining | Recommended. Without it modules still run warm, but Ansible's extra commands per task remain |
 
 A differential test suite runs the same tasks both ways and compares the
 results. Remaining differences: [docs/known-differences.md](docs/known-differences.md).
