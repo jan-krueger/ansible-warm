@@ -142,6 +142,14 @@ def _timing(result, size):
                      if isinstance(k, str) and k.replace("_", "").isalpha() and k.islower() and _number(v))
     return " ".join(parts)
 
+def _mark_hub_failed(directory, run):
+    try:
+        os.close(os.open(os.path.join(directory, "hub-%d.failed" % run),
+                         os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600))
+    except OSError:
+        pass
+
+
 def _private_dir_problem(path):
     try:
         st = os.lstat(path)
@@ -459,6 +467,7 @@ class Connection(ConnectionBase):
             )
         except OSError as e:
             display.warning("ansible-warm: cannot start the hub %r (%s); using plain ssh" % (hub, e))
+            _mark_hub_failed(directory, run)
             return None
         finally:
             os.close(log)
@@ -475,11 +484,7 @@ class Connection(ConnectionBase):
         detail = "".join(c if c.isprintable() else "?" for c in lines[-1]) if lines else ""
         display.warning("ansible-warm: not using the hub for this run, %s%s; see %s; using plain ssh" % (
             why, ": " + detail if detail else "", log))
-        try:
-            os.close(os.open(os.path.join(directory, "hub-%d.failed" % run),
-                             os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600))
-        except OSError:
-            pass
+        _mark_hub_failed(directory, run)
 
     def _warm_host(self):
         return self._warm_delegate.get_option("host")

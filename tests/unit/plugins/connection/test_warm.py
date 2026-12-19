@@ -218,6 +218,29 @@ class SocketTrustTests(unittest.TestCase):
         self.assertEqual(started, [])
 
 
+    def test_a_hub_that_cannot_be_executed_is_not_tried_again_in_the_run(self):
+        options = {"warm_hub": os.path.join(self.dir, "missing-hub")}
+        warnings = []
+        saved = warm.display.warning
+        warm.display.warning = warnings.append
+        try:
+            for _ in range(3):
+                stub = types.SimpleNamespace(
+                    _warm_hub=None,
+                    _warm_hub_failed=False,
+                    _warm_socket_path=lambda: (self.dir, 4242),
+                    _warm_host=lambda: "web1",
+                    get_option=options.get,
+                )
+                stub._warm_start_hub = lambda directory, run, stub=stub: warm.Connection._warm_start_hub(
+                    stub, directory, run)
+                self.assertIsNone(warm.Connection._warm_client(stub))
+        finally:
+            warm.display.warning = saved
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("cannot start the hub", warnings[0])
+
+
 class RunIdTests(unittest.TestCase):
     def path(self, run):
         stub = types.SimpleNamespace(_warm_run=run, get_option=lambda name: "/tmp/warm-sockets")
