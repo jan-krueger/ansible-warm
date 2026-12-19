@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import zipfile
 import zipimport
 
@@ -713,7 +714,7 @@ class Agent:
         fds = []
         try:
             zip_path = self.cache.prepare(raw)
-            code = compile(payload, "/tmp/ansiballz.py", "exec")
+            code = compile(payload, "<stdin>", "exec")
             timing["setup"] = elapsed_ms(started)
             started = time.monotonic()
             for _ in range(3):
@@ -742,16 +743,18 @@ class Agent:
                 os.close(null)
                 os.close(out_w)
                 os.close(err_w)
-                sys.stdin = io.TextIOWrapper(io.FileIO(0, "r", closefd=False))
-                sys.stdout = io.TextIOWrapper(io.FileIO(1, "w", closefd=False), write_through=True)
-                sys.stderr = io.TextIOWrapper(io.FileIO(2, "w", closefd=False), write_through=True)
+                streams = child_stdio()
+                sys.stdin, sys.stdout, sys.stderr = streams
+                sys.__stdin__, sys.__stdout__, sys.__stderr__ = streams
                 mode = self.cache.prepare_child(zip_path)
                 os.write(mode_w, ("%s %.1f" % (mode, elapsed_ms(started))).encode())
                 os.close(mode_w)
-                sys.argv = ["/tmp/ansiballz.py"]
+                sys.argv = [""]
+                main = stdin_main()
+                sys.modules["__main__"] = main
                 status = 0
                 try:
-                    exec(code, {"__name__": "__main__", "__file__": "/tmp/ansiballz.py", "__builtins__": __builtins__})
+                    exec(code, main.__dict__)
                 except SystemExit as e:
                     if e.code is None:
                         status = 0
@@ -761,7 +764,9 @@ class Agent:
                         sys.stderr.write("%s\n" % (e.code,))
                         status = 1
                 except BaseException:
-                    sys.excepthook(*sys.exc_info())
+                    kind, value, tb = sys.exc_info()
+                    tb = tb.tb_next or tb
+                    sys.excepthook(kind, value.with_traceback(tb), tb)
                     status = 1
                 finish_child()
             except BaseException:
@@ -903,6 +908,37 @@ def same_interpreter(a, b):
         return os.path.realpath(a) == os.path.realpath(b) and venv_config(a) == venv_config(b)
     except Exception:
         return False
+
+
+def child_stdio():
+    streams = []
+    for fd, model in ((0, sys.__stdin__), (1, sys.__stdout__), (2, sys.__stderr__)):
+        unbuffered = fd and getattr(model, "write_through", False)
+        raw = io.FileIO(fd, "r" if fd == 0 else "w", closefd=False)
+        if unbuffered:
+            buffer = raw
+        elif fd == 0:
+            buffer = io.BufferedReader(raw)
+        else:
+            buffer = io.BufferedWriter(raw)
+        line_buffering = fd and (os.isatty(fd) or (fd == 2 and sys.version_info >= (3, 9)))
+        streams.append(io.TextIOWrapper(buffer, encoding=getattr(model, "encoding", None) or "utf-8",
+                                        errors=getattr(model, "errors", None) or "strict", newline="\n",
+                                        line_buffering=bool(line_buffering), write_through=bool(unbuffered)))
+    return streams
+
+
+def stdin_main():
+    main = types.ModuleType("__main__")
+    agent_main = getattr(sys.modules.get("__main__"), "__dict__", {})
+    for name in ("__loader__", "__builtins__"):
+        if name in agent_main:
+            setattr(main, name, agent_main[name])
+    if "__annotations__" in agent_main:
+        main.__annotations__ = {}
+    main.__file__ = "<stdin>"
+    main.__cached__ = None
+    return main
 
 
 def finish_child():

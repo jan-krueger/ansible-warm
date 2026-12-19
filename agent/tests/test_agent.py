@@ -160,6 +160,42 @@ class PayloadTests(unittest.TestCase):
             self.assertEqual(seen_by_shell, "unset", line)
         self.assertEqual(len(list(filter(None, out))), 2)
 
+    def test_module_stdio_and_main_match_vanilla(self):
+        module = (
+            "import json, os, sys\n"
+            "sys.__stdout__.write('via-dunder\\n')\n"
+            "print('via-print')\n"
+            "os.write(1, b'via-fd\\n')\n"
+            "sys.stderr.write('err-line\\n')\n"
+            "os.write(2, b'err-fd\\n')\n"
+            "print(json.dumps([os.environ['PROBE_MAIN'], sys.stdout.encoding, sys.stdout.errors, sys.stdin.errors,\n"
+            "                  sys.stdout.line_buffering, sys.stderr.line_buffering, sys.stdout is sys.__stdout__,\n"
+            "                  type(sys.stdout.buffer).__name__]))\n"
+        )
+        payload = build_custom(module).replace(
+            b"        sys.path.insert(0, p)\n",
+            b"        import __main__\n"
+            b"        os.environ['PROBE_MAIN'] = repr((sys.argv, getattr(__main__, '__file__', None),\n"
+            b"            sys._getframe(1).f_code.co_filename, __main__.__spec__, __main__.__cached__))\n"
+            b"        sys.path.insert(0, p)\n",
+        )
+        result, out, err = self.exec_op({"cmd": sys.executable, "python": sys.executable}, payload)
+        self.assertEqual(result["mode"], "warm")
+        proc = subprocess.run([sys.executable], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual((result["rc"], out, err), (proc.returncode, proc.stdout, proc.stderr))
+
+    def test_module_tracebacks_match_vanilla(self):
+        payload = build_custom(FAILING)
+        result, out, err = self.exec_op({"cmd": sys.executable, "python": sys.executable}, payload)
+        self.assertEqual(result["mode"], "warm")
+        proc = subprocess.run([sys.executable], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        zips = re.compile(rb"/\S+?\.zip/")
+
+        def frames(text):
+            return [zips.sub(b"<zip>/", line) for line in text.splitlines() if not line.startswith(b"    ")]
+
+        self.assertEqual((result["rc"], out, frames(err)), (proc.returncode, proc.stdout, frames(proc.stderr)))
+
     def test_audit_lines_never_contain_the_command_text(self):
         logged = []
         self.agent.audit = True
