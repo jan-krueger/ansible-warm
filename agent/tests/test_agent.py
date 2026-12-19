@@ -76,6 +76,16 @@ def build_custom(module, files=None):
     return (WRAPPER % base64.b64encode(buf.getvalue()).decode()).encode()
 
 
+INSPECT = """import json, pkgutil, sys
+from ansible.module_utils import helper
+print(json.dumps({
+    "loader": type(__loader__).__name__,
+    "file": __file__.split(".zip/", 1)[1],
+    "helper": helper.WHO,
+    "data": pkgutil.get_data("ansible.module_utils", "data.txt").decode(),
+}))
+"""
+
 FAILING = """import sys
 def boom():
     raise RuntimeError("marker-error")
@@ -149,6 +159,19 @@ class PayloadTests(unittest.TestCase):
         self.assertNotEqual(a["ansible/module_utils/basic.py"], b["ansible/module_utils/basic.py"])
         self.assertEqual(set(agent_mod.entry_digests(one, {"ansible/__init__.py"})), {"ansible/__init__.py"})
 
+    def test_cached_code_behaves_like_the_zip_importer(self):
+        files = {"ansible/module_utils/helper.py": "WHO = 'helper'\n", "ansible/module_utils/data.txt": "payload data"}
+        payload = build_custom(INSPECT, files)
+        for _ in range(2):
+            rc, out, err, mode = self.run_payload(payload)
+            self.assertEqual((rc, mode), (0, "warm"), err)
+        warm = json.loads(out.decode())
+        cold = json.loads(vanilla(payload)[1].decode())
+        expected = "CachedZipImporter" if sys.version_info >= (3, 8) else cold["loader"]
+        self.assertEqual(warm.pop("loader"), expected)
+        cold.pop("loader")
+        self.assertEqual(warm, cold)
+
     def test_uncaught_exceptions_end_like_the_interpreter(self):
         payload = build_custom(FAILING)
         self.run_payload(build_payload("v1"))
@@ -156,6 +179,26 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(mode, "warm")
         self.assertEqual(rc, vanilla(payload)[0])
         self.assertIn("RuntimeError: marker-error", err.decode())
+
+    def test_tracebacks_point_at_the_module_source(self):
+        payload = build_custom(FAILING)
+        self.run_payload(build_payload("v1"))
+        rc, out, err, mode = self.run_payload(payload)
+        self.assertEqual(mode, "warm")
+        proc = subprocess.run([sys.executable], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(rc, proc.returncode)
+        text = err.decode()
+        self.assertIn("RuntimeError: marker-error", text)
+        self.assertIn('.zip/ansible/modules/probe.py", line 3, in boom', text)
+        source_line = 'raise RuntimeError("marker-error")'
+        if source_line in proc.stderr.decode():
+            self.assertIn(source_line, text)
+
+    def test_syntax_errors_fail_like_vanilla(self):
+        payload = build_custom("def broken(:\n")
+        rc, out, err, mode = self.run_payload(payload)
+        self.assertEqual(rc, vanilla(payload)[0])
+        self.assertIn("SyntaxError", err.decode())
 
     def test_module_state_does_not_leak_between_runs(self):
         payload = build_payload("v1")

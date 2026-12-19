@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import zipfile
+import zipimport
 
 PROTO = 1
 VERSION = "0.1.0"
@@ -202,6 +203,48 @@ def entry_digests(raw, names=None):
     return digests
 
 
+def compile_zip(raw, archive, skip):
+    codes = {}
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        names = z.namelist()
+        if any(n.endswith(".pyc") for n in names):
+            return codes
+        for name in names:
+            if not name.endswith(".py") or name in skip:
+                continue
+            pathname = archive + "/" + name
+            try:
+                source = z.read(name).replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                codes[name[:-3]] = (compile(source, pathname, "exec", dont_inherit=True), pathname)
+            except Exception:
+                continue
+    return codes
+
+
+if sys.version_info >= (3, 8):
+    class CachedZipImporter(zipimport.zipimporter):
+        def __init__(self, path, codes):
+            super().__init__(path)
+            self.warm_codes = codes
+
+        def warm_entry(self, fullname):
+            base = self.prefix + fullname.rpartition(".")[2]
+            for key in (base + "/__init__", base):
+                if key in self.warm_codes:
+                    return self.warm_codes[key]
+            return None
+
+        def get_code(self, fullname):
+            entry = self.warm_entry(fullname)
+            return entry[0] if entry else super().get_code(fullname)
+
+        def get_filename(self, fullname):
+            entry = self.warm_entry(fullname)
+            return entry[1] if entry else super().get_filename(fullname)
+else:
+    CachedZipImporter = None
+
+
 class ModuleCache:
     def __init__(self, workdir, keep=ZIP_FILES):
         self.workdir = workdir
@@ -210,6 +253,7 @@ class ModuleCache:
         self.preloaded = {}
         self.verdicts = {}
         self.files = []
+        self.codes = {}
         self.keep = keep
 
     def ensure(self, raw):
@@ -275,7 +319,11 @@ class ModuleCache:
                 f.write(raw)
             os.rename(tmp, path)
             while len(self.files) >= self.keep:
-                remove_quietly(self.files.pop(0))
+                old = self.files.pop(0)
+                self.codes.pop(old, None)
+                remove_quietly(old)
+            skip = set(r for r in self.preloaded.values() if r)
+            self.codes[path] = compile_zip(raw, path, skip)
         self.files.append(path)
         return path
 
@@ -295,6 +343,15 @@ class ModuleCache:
         for name, module in loaded:
             if hasattr(module, "__path__"):
                 module.__path__ = [zip_path + "/" + name.replace(".", "/")]
+        codes = self.codes.get(zip_path)
+        if codes and CachedZipImporter is not None:
+            def hook(path, base=zip_path + "/", codes=codes):
+                if not path.startswith(base):
+                    raise ImportError("not a warm path")
+                return CachedZipImporter(path, codes)
+            sys.path_hooks.insert(0, hook)
+            for key in [k for k in sys.path_importer_cache if k.startswith(zip_path + "/")]:
+                del sys.path_importer_cache[key]
         return "warm"
 
 
