@@ -450,13 +450,14 @@ impl Agent {
         if self.broken {
             return Err(AgentError::Broken);
         }
+        self.broken = true;
         let result = self.call_inner(header, stdin).await;
-        if let Err(e) = &result {
-            if !matches!(e, AgentError::Remote { .. }) {
-                self.broken = true;
-            }
-        }
+        self.broken = matches!(&result, Err(e) if !matches!(e, AgentError::Remote { .. }));
         result
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.broken
     }
 
     async fn call_inner(
@@ -931,6 +932,22 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_call_leaves_the_agent_broken() {
+        let mut agent = start().await;
+        let call = agent.exec("sleep 5", None, None, b"");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), call)
+                .await
+                .is_err()
+        );
+        assert!(agent.is_broken());
+        assert!(matches!(
+            agent.exec("true", None, None, b"").await,
+            Err(AgentError::Broken)
+        ));
     }
 
     #[tokio::test]

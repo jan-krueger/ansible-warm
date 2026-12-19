@@ -200,7 +200,7 @@ impl Hub {
                     Ok(g) => g,
                     Err(r) => return r,
                 };
-                let Some(agent) = guard.as_mut() else {
+                let Some(agent) = live(&mut guard) else {
                     return need_launch();
                 };
                 let started = Instant::now();
@@ -241,7 +241,7 @@ impl Hub {
                     Ok(g) => g,
                     Err(r) => return r,
                 };
-                let Some(agent) = guard.as_mut() else {
+                let Some(agent) = live(&mut guard) else {
                     return need_launch();
                 };
                 let started = Instant::now();
@@ -268,7 +268,7 @@ impl Hub {
                     Ok(g) => g,
                     Err(r) => return r,
                 };
-                let Some(agent) = guard.as_mut() else {
+                let Some(agent) = live(&mut guard) else {
                     return need_launch();
                 };
                 let result = agent.fetch(&path).await;
@@ -375,9 +375,8 @@ impl Hub {
         if let Some(code) = self.remembered_failure(target) {
             return remembered(code);
         }
-        let slot = self.slot(target);
-        let mut guard = slot.lock().await;
-        if let Some(agent) = guard.as_ref() {
+        let mut guard = self.slot(target).lock_owned().await;
+        if let Some(agent) = live(&mut guard) {
             return Reply::ok(launch_result(agent, true));
         }
         if let Some(code) = self.remembered_failure(target) {
@@ -458,6 +457,13 @@ fn random_salt() -> Option<String> {
         .and_then(|mut f| f.read_exact(&mut bytes))
         .ok()?;
     Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn live(guard: &mut OwnedMutexGuard<Option<Agent>>) -> Option<&mut Agent> {
+    if guard.as_ref().is_some_and(Agent::is_broken) {
+        **guard = None;
+    }
+    guard.as_mut()
 }
 
 fn need_launch() -> Reply {

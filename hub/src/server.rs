@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::frame::{self, FrameError, FrameType, Limits};
@@ -220,7 +220,13 @@ where
                 } else {
                     Zeroizing::new(Vec::new())
                 };
-                let reply = hub.handle(request, &stdin).await;
+                let reply = tokio::select! {
+                    reply = hub.handle(request, &stdin) => reply,
+                    gone = client_gone(reader) => {
+                        log_debug!("client left during request {}", f.request);
+                        return gone;
+                    }
+                };
                 drop(stdin);
                 send_reply(writer, f.request, reply, limits).await?;
             }
@@ -238,6 +244,15 @@ where
         }
     }
     Ok(())
+}
+
+async fn client_gone<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(), ConnError> {
+    let mut byte = [0u8; 1];
+    match reader.read(&mut byte).await {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(ConnError::Protocol("frame sent during a running request")),
+        Err(e) => Err(ConnError::Frame(FrameError::from(e))),
+    }
 }
 
 async fn collect_stdin<R: AsyncRead + Unpin>(
@@ -299,6 +314,51 @@ async fn send_reply<W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_client_leaving_mid_request_ends_the_request() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join("ssh");
+        std::fs::write(&ssh, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hub = Hub::with_ssh(ssh.into_os_string());
+        let cfg = Config {
+            limits: Limits::default(),
+            idle_timeout: Duration::from_secs(60),
+            uid: 0,
+        };
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (mut client_r, mut client_w) = tokio::io::split(client);
+        let (mut server_r, mut server_w) = tokio::io::split(server);
+        let limits = cfg.limits;
+        let session = async { session(&mut server_r, &mut server_w, &cfg, &hub).await };
+        let driver = async move {
+            let hello = br#"{"proto":1,"client":"test","version":"0"}"#;
+            frame::write_frame(&mut client_w, FrameType::Hello, 0, hello, &limits)
+                .await
+                .unwrap();
+            frame::read_frame(&mut client_r, &limits)
+                .await
+                .unwrap()
+                .unwrap();
+            let launch = br#"{"op":"launch","target":{"control_path":"/tmp/cp","host":"h","become_user":null,"become_key":null},"command":"python3","become":null,"expected_user":null,"timeout":10,"audit":false}"#;
+            frame::write_frame(&mut client_w, FrameType::Request, 1, launch, &limits)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(client_w);
+            drop(client_r);
+        };
+        let started = Instant::now();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(session, driver)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
 
     #[test]
     fn only_the_same_uid_is_authorized() {
