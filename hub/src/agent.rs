@@ -16,14 +16,15 @@ use zeroize::Zeroizing;
 use crate::dedup;
 use crate::frame::{self, FrameError, FrameType, Limits};
 use crate::json::{self, JsonError};
-use crate::log_debug;
 use crate::secret::Secret;
+use crate::{log_debug, log_info};
 
 pub const AGENT_SOURCE: &[u8] = include_bytes!("../../agent/ansible_warm_agent.py");
 pub const PROTO: u32 = 1;
 const EXIT_INTEGRITY: i32 = 97;
 const MAX_OUTPUT: usize = 512 * 1024 * 1024;
 const STDERR_TAIL: usize = 4096;
+const STDERR_BUDGET: usize = 1 << 20;
 const BECOME_OUTPUT: usize = 64 * 1024;
 const WRITE_BUFFER: usize = 2 * 1024 * 1024;
 const KNOWN_CAPABILITIES: &[&str] = &["exec", "put", "fetch", "dedup"];
@@ -227,6 +228,7 @@ pub struct Agent {
     reader: BufReader<ChildStdout>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_rx: Option<mpsc::Receiver<Vec<u8>>>,
+    flooded: Arc<std::sync::atomic::AtomicBool>,
     limits: Limits,
     next_request: u32,
     broken: bool,
@@ -279,7 +281,13 @@ impl Agent {
         };
         let stderr_tail = Arc::new(Mutex::new(Vec::new()));
         let (stderr_tx, stderr_rx) = mpsc::channel(64);
-        tokio::spawn(keep_tail(stderr, Arc::clone(&stderr_tail), stderr_tx));
+        let flooded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tokio::spawn(keep_tail(
+            stderr,
+            Arc::clone(&stderr_tail),
+            stderr_tx,
+            Arc::clone(&flooded),
+        ));
 
         let limits = Limits::default();
         let mut agent = Self {
@@ -288,6 +296,7 @@ impl Agent {
             reader: BufReader::new(stdout),
             stderr_tail,
             stderr_rx: Some(stderr_rx),
+            flooded,
             limits,
             next_request: 1,
             broken: false,
@@ -481,6 +490,11 @@ impl Agent {
             return Err(AgentError::Broken);
         }
         self.broken = true;
+        if self.flooded.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(AgentError::Protocol(format!(
+                "the agent wrote more than {STDERR_BUDGET} bytes to stderr"
+            )));
+        }
         if !self.reader.buffer().is_empty() || self.readable_while_idle() {
             return match self.reader.fill_buf().await {
                 Ok([]) | Err(_) => Err(AgentError::Gone),
@@ -514,7 +528,7 @@ impl Agent {
     }
 
     pub fn is_broken(&self) -> bool {
-        self.broken
+        self.broken || self.flooded.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     async fn deliver(
@@ -962,12 +976,20 @@ async fn keep_tail(
     mut stderr: tokio::process::ChildStderr,
     tail: Arc<Mutex<Vec<u8>>>,
     forward: mpsc::Sender<Vec<u8>>,
+    flooded: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; 8192];
+    let mut total = 0usize;
     while let Ok(n) = stderr.read(&mut buf).await {
         let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
             break;
         };
+        total += n;
+        if total > STDERR_BUDGET {
+            flooded.store(true, std::sync::atomic::Ordering::Relaxed);
+            log_info!("agent stderr exceeded {STDERR_BUDGET} bytes; dropping the agent");
+            break;
+        }
         let mut t = tail.lock().unwrap_or_else(PoisonError::into_inner);
         t.extend_from_slice(chunk);
         let excess = t.len().saturating_sub(STDERR_TAIL);
@@ -1511,6 +1533,25 @@ exit 1
                 .stdout,
             b"ok\n"
         );
+    }
+
+    #[tokio::test]
+    async fn an_agent_flooding_its_stderr_is_dropped() {
+        let mut agent = start_modified(
+            "    def serve(self):\n",
+            "    def serve(self):\n        import threading\n        threading.Thread(target=lambda: [os.write(2, b'x' * 65536) for _ in range(64)], daemon=True).start()\n",
+        )
+        .await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !agent.is_broken() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(agent.is_broken());
+        let e = agent
+            .exec("true", None, None, None, None, b"")
+            .await
+            .unwrap_err();
+        assert!(matches!(e, AgentError::Protocol(_)), "{e:?}");
     }
 
     #[tokio::test]
