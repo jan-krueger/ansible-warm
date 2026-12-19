@@ -367,6 +367,16 @@ class ModuleCache:
         self.files = []
         self.codes = {}
         self.keep = keep
+        self.written = {}
+        self.home = (stat_key(workdir) or ())[:2]
+
+    def changed(self):
+        if (stat_key(self.workdir) or ())[:2] != self.home:
+            return self.workdir
+        for path, key in self.written.items():
+            if stat_key(path) != key:
+                return path
+        return None
 
     def ensure(self, raw):
         if self.prefix is not None:
@@ -374,6 +384,7 @@ class ModuleCache:
         path = os.path.join(self.workdir, "cache.zip")
         with open(path, "wb") as f:
             f.write(raw)
+        self.written[path] = stat_key(path)
         self.digests = entry_digests(raw)
         sys.path.insert(0, path)
         try:
@@ -430,9 +441,11 @@ class ModuleCache:
             with os.fdopen(fd, "wb") as f:
                 f.write(raw)
             os.rename(tmp, path)
+            self.written[path] = stat_key(path)
             while len(self.files) >= self.keep:
                 old = self.files.pop(0)
                 self.codes.pop(old, None)
+                self.written.pop(old, None)
                 remove_quietly(old)
             skip = set(r for r in self.preloaded.values() if r)
             self.codes[path] = compile_zip(raw, path, skip)
@@ -576,7 +589,7 @@ class Agent:
         cmd = header.get("cmd")
         if not isinstance(cmd, str):
             raise OpError("exec needs cmd")
-        changed = self.host.changed()
+        changed = self.host.changed() or self.cache.changed()
         if changed is not None:
             self.log("agent retiring: %s changed" % changed)
             raise Stale("%s changed since the agent started" % changed)

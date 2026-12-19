@@ -211,6 +211,23 @@ class PayloadTests(unittest.TestCase):
             self.assertEqual(result["mode"], "shell")
             self.assertTrue(result["reason"].startswith(reason), result["reason"])
 
+    def test_a_changed_work_directory_retires_the_agent_before_anything_runs(self):
+        header = {"cmd": sys.executable, "python": sys.executable}
+        payload = build_custom("print('hi')\n")
+        result, out, err = self.exec_op(header, payload)
+        self.assertEqual((result["mode"], out), ("warm", b"hi\n"))
+        result, out, err = self.exec_op(header, payload)
+        self.assertEqual(result["mode"], "warm")
+        cached = [p for p in self.agent.cache.written if not p.endswith("cache.zip")][0]
+        shutil.copy(cached, cached + ".new")
+        os.rename(cached + ".new", cached)
+        with self.assertRaises(agent_mod.Stale):
+            self.exec_op(header, payload)
+        self.agent.cache.written.clear()
+        shutil.rmtree(self.workdir)
+        with self.assertRaises(agent_mod.Stale):
+            self.exec_op(header, payload)
+
     def test_invalid_environment_is_refused(self):
         for env in ({"1A": "x"}, {"A-B": "x"}, {"A": "x\0y"}, {"A": 1}, ["A=x"]):
             with self.assertRaises(agent_mod.OpError):
