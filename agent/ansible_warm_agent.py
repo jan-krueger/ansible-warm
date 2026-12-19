@@ -53,6 +53,10 @@ class Stale(OpError):
     code = "stale"
 
 
+class NotStarted(Exception):
+    pass
+
+
 class Channel:
     def __init__(self, reader, writer):
         self.reader = reader
@@ -527,7 +531,12 @@ class Agent:
                 continue
             if kind != REQUEST:
                 raise ProtocolError("unexpected frame type %d" % kind)
-            header = json.loads(body.decode())
+            try:
+                header = json.loads(body.decode())
+            except ValueError:
+                raise ProtocolError("request header is not JSON")
+            if not isinstance(header, dict):
+                raise ProtocolError("request header is not an object")
             op = header.get("op")
             try:
                 if op == "exec":
@@ -545,21 +554,23 @@ class Agent:
                 if isinstance(e, Stale):
                     return
 
-    def collect_stdin(self, request):
-        parts = []
+    def stdin_chunks(self, request):
         total = 0
         while True:
             kind, req, body = self.ch.recv()
             if req != request:
                 raise ProtocolError("frame for another request")
             if kind == STDIN_END:
-                return b"".join(parts)
+                return
             if kind != STDIN:
                 raise ProtocolError("expected STDIN")
             total += len(body)
             if total > MAX_STDIN:
                 raise ProtocolError("stdin too large")
-            parts.append(body)
+            yield body
+
+    def collect_stdin(self, request):
+        return b"".join(self.stdin_chunks(request))
 
     def op_exec(self, request, header, stdin, request_started=None):
         cmd = header.get("cmd")
@@ -604,10 +615,15 @@ class Agent:
             if raw is None:
                 reason = "not an AnsiballZ payload"
         if raw is not None:
-            rc, out, err, mode = self.run_payload(stdin, raw, timing, executable, python, env)
-            if self.audit:
-                self.log("exec mode=%s module=%s rc=%d" % (mode, module_name(stdin) or "?", rc))
-        else:
+            try:
+                rc, out, err, mode = self.run_payload(stdin, raw, timing, executable, python, env)
+            except NotStarted as e:
+                raw, reason = None, "warm setup failed: %s" % e
+                self.log("exec %s" % reason)
+            else:
+                if self.audit:
+                    self.log("exec mode=%s module=%s rc=%d" % (mode, module_name(stdin) or "?", rc))
+        if raw is None:
             started = time.monotonic()
             rc, out, err = run_shell(executable, cmd, stdin)
             timing["run"] = elapsed_ms(started)
@@ -671,16 +687,22 @@ class Agent:
 
     def run_payload(self, payload, raw, timing, executable="/bin/sh", python=None, env=None):
         started = time.monotonic()
-        zip_path = self.cache.prepare(raw)
-        code = compile(payload, "/tmp/ansiballz.py", "exec")
-        timing["setup"] = elapsed_ms(started)
-        started = time.monotonic()
-        out_r, out_w = os.pipe()
-        err_r, err_w = os.pipe()
-        mode_r, mode_w = os.pipe()
-        sys.stdout.flush()
-        sys.stderr.flush()
-        pid = os.fork()
+        fds = []
+        try:
+            zip_path = self.cache.prepare(raw)
+            code = compile(payload, "/tmp/ansiballz.py", "exec")
+            timing["setup"] = elapsed_ms(started)
+            started = time.monotonic()
+            for _ in range(3):
+                fds.extend(os.pipe())
+            out_r, out_w, err_r, err_w, mode_r, mode_w = fds
+            sys.stdout.flush()
+            sys.stderr.flush()
+            pid = os.fork()
+        except Exception as e:
+            for fd in fds:
+                os.close(fd)
+            raise NotStarted("%s: %s" % (type(e).__name__, e))
         if pid == 0:
             status = 70
             try:
@@ -762,16 +784,10 @@ class Agent:
         size = 0
         timing = {}
         started = time.monotonic()
+        chunks = self.stdin_chunks(request)
         try:
             with os.fdopen(fd, "wb") as f:
-                while True:
-                    kind, req, body = self.ch.recv()
-                    if req != request:
-                        raise ProtocolError("frame for another request")
-                    if kind == STDIN_END:
-                        break
-                    if kind != STDIN:
-                        raise ProtocolError("expected STDIN")
+                for body in chunks:
                     f.write(body)
                     digest.update(body)
                     size += len(body)
@@ -784,6 +800,8 @@ class Agent:
             os.rename(tmp, path)
         except OSError as e:
             remove_quietly(tmp)
+            for _ in chunks:
+                pass
             raise OpError("cannot write %s: %s" % (path, e.strerror))
         except BaseException:
             remove_quietly(tmp)

@@ -188,6 +188,29 @@ class PayloadTests(unittest.TestCase):
         result, out, err = self.exec_op({"cmd": "cat >/dev/null", "python": sys.executable}, b"#!/bin/sh\necho\n")
         self.assertEqual((result["mode"], result.get("reason")), ("shell", "not an AnsiballZ payload"))
 
+    def test_failed_warm_setup_runs_the_module_in_the_shell(self):
+        self.run_payload(build_payload("v1"))
+        good = build_custom("print('hi')\n")
+        broken = build_payload("v1") + b"def (:\n"
+
+        def full_disk(raw):
+            raise OSError(28, "No space left on device")
+
+        for payload, patch, reason in ((good, full_disk, "warm setup failed: OSError"),
+                                       (broken, None, "warm setup failed: SyntaxError")):
+            if patch:
+                self.agent.cache.prepare = patch
+            try:
+                header = {"cmd": sys.executable, "python": sys.executable}
+                result, out, err = self.exec_op(header, payload)
+            finally:
+                self.agent.cache.__dict__.pop("prepare", None)
+            expected = subprocess.run(["/bin/sh", "-c", sys.executable], input=payload, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE)
+            self.assertEqual((result["rc"], out, err), (expected.returncode, expected.stdout, expected.stderr))
+            self.assertEqual(result["mode"], "shell")
+            self.assertTrue(result["reason"].startswith(reason), result["reason"])
+
     def test_invalid_environment_is_refused(self):
         for env in ({"1A": "x"}, {"A-B": "x"}, {"A": "x\0y"}, {"A": 1}, ["A=x"]):
             with self.assertRaises(agent_mod.OpError):
@@ -499,6 +522,37 @@ class PutTests(unittest.TestCase):
                     self.assertEqual(f.read(), b"data")
         finally:
             os.umask(umask)
+
+    def test_a_failed_write_reads_the_rest_of_the_upload_and_the_agent_stays(self):
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        frames = io.BytesIO()
+        ch = agent_mod.Channel(io.BytesIO(), frames)
+        path = os.path.join(self.dir, "big")
+        ch.send(agent_mod.REQUEST, 1, json.dumps({"op": "put", "path": path}).encode())
+        for _ in range(4):
+            ch.send(agent_mod.STDIN, 1, b"x" * 65536)
+        ch.send(agent_mod.STDIN_END, 1, b"")
+        ch.send(agent_mod.PING, 0, b"")
+        sent = io.BytesIO()
+        agent = agent_mod.Agent(agent_mod.Channel(io.BytesIO(frames.getvalue()), sent), self.dir)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (100000, hard))
+        try:
+            agent.serve()
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        reader = agent_mod.Channel(io.BytesIO(sent.getvalue()), io.BytesIO())
+        self.assertEqual(reader.recv()[0], agent_mod.ERROR)
+        self.assertEqual(reader.recv()[0], agent_mod.PONG)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_a_request_header_that_is_not_a_json_object_is_a_protocol_error(self):
+        for body in (b"{not json", b"[1]", b"\xff"):
+            frames = io.BytesIO()
+            agent_mod.Channel(io.BytesIO(), frames).send(agent_mod.REQUEST, 1, body)
+            agent = agent_mod.Agent(agent_mod.Channel(io.BytesIO(frames.getvalue()), io.BytesIO()), self.dir)
+            with self.assertRaises(agent_mod.ProtocolError):
+                agent.serve()
 
     def test_invalid_modes_are_refused_and_nothing_is_written(self):
         for mode in (0o4755, -1, True, "0600"):
