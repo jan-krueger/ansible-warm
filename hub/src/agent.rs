@@ -235,6 +235,7 @@ pub struct Agent {
     output: Option<OutputSink>,
     prompted: bool,
     tty_lead: bool,
+    output_budget: usize,
     pub hello: AgentHello,
 }
 
@@ -292,6 +293,7 @@ impl Agent {
             output: None,
             prompted: false,
             tty_lead: false,
+            output_budget: MAX_OUTPUT,
             used: std::time::Instant::now(),
             born: std::time::Instant::now(),
             hello: placeholder_hello(),
@@ -515,7 +517,7 @@ impl Agent {
                 .map_err(|_| AgentError::Protocol("the client went away".into()));
         }
         let total = out.stdout.len() + out.stderr.len() + data.len();
-        if total > MAX_OUTPUT {
+        if total > self.output_budget {
             return Err(AgentError::Protocol("output exceeds the limit".into()));
         }
         let target = if kind == FrameType::Stdout {
@@ -559,6 +561,7 @@ impl Agent {
             sent: stdin.map_or(0, <[u8]>::len),
             ..Output::default()
         };
+        let mut delivered = false;
         loop {
             let f = frame::read_frame(&mut self.reader, &self.limits)
                 .await?
@@ -570,12 +573,14 @@ impl Agent {
                     f.kind, f.request
                 )));
             }
-            if std::mem::take(&mut self.tty_lead)
+            if self.tty_lead
                 && matches!(
                     f.kind,
                     FrameType::Stdout | FrameType::Stderr | FrameType::Result
                 )
             {
+                self.tty_lead = false;
+                delivered = true;
                 self.deliver(
                     &mut out,
                     FrameType::Stdout,
@@ -585,6 +590,7 @@ impl Agent {
             }
             match f.kind {
                 FrameType::Stdout | FrameType::Stderr => {
+                    delivered = true;
                     self.deliver(&mut out, f.kind, f.body).await?;
                 }
                 FrameType::Result => {
@@ -606,6 +612,11 @@ impl Agent {
                         .map(clean_timing)
                         .filter(|t| !t.is_empty());
                     return Ok(out);
+                }
+                FrameType::Error if delivered => {
+                    return Err(AgentError::Protocol(
+                        "the agent reported an error after sending output".into(),
+                    ));
                 }
                 FrameType::Error => {
                     let e: RemoteError = json::parse(&f.body)?;
@@ -711,7 +722,10 @@ impl Agent {
         mode: Option<u32>,
     ) -> Result<AgentResult, AgentError> {
         let header = serde_json::json!({ "op": "put", "path": path, "mode": mode });
-        let out = self.call(&header, Some(data)).await?;
+        self.output_budget = 0;
+        let out = self.call(&header, Some(data)).await;
+        self.output_budget = MAX_OUTPUT;
+        let out = out?;
         let expected = sha256_hex(data);
         if out.result.sha256.as_deref() != Some(expected.as_str())
             || out.result.size != Some(data.len() as u64)
@@ -1482,6 +1496,40 @@ exit 1
                 .unwrap()
                 .stdout,
             b"ok\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_after_output_means_the_command_ran_and_the_agent_is_lost() {
+        let mut agent = start_modified(
+            "        self.ch.send_data(STDERR, request, err)\n",
+            "        self.ch.send_data(STDERR, request, err)\n        raise OpError(\"late\")\n",
+        )
+        .await;
+        let e = agent
+            .exec("echo ran", None, None, None, None, b"")
+            .await
+            .unwrap_err();
+        assert!(matches!(e, AgentError::Protocol(_)), "{e:?}");
+        assert!(agent.is_broken());
+    }
+
+    #[tokio::test]
+    async fn output_in_reply_to_a_put_is_refused_without_buffering_it() {
+        let mut agent = start_modified(
+            "    def op_put(self, request, header):\n",
+            "    def op_put(self, request, header):\n        self.ch.send_data(STDOUT, request, b\"x\" * 4096)\n",
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let e = agent
+            .put(path.to_str().unwrap(), b"data", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, AgentError::Protocol(m) if m.contains("output exceeds")),
+            "{e:?}"
         );
     }
 
