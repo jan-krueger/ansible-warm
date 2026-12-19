@@ -378,9 +378,16 @@ class Connection(ConnectionBase):
         return self
 
     def _warm_ssh_args(self):
-        args = []
-        for name in ("ssh_args", "ssh_common_args", "ssh_extra_args"):
-            args += shlex.split(to_text(self._warm_delegate.get_option(name) or ""))
+        d = self._warm_delegate
+        args = shlex.split(to_text(d.get_option("ssh_args") or ""))
+        port = d.get_option("port")
+        if port is not None:
+            args += ["-o", "Port=%s" % port]
+        user = d.get_option("remote_user")
+        if user:
+            args += ["-o", 'User="%s"' % to_text(user)]
+        for name in ("ssh_common_args", "ssh_extra_args"):
+            args += shlex.split(to_text(d.get_option(name) or ""))
         return args
 
     def _warm_socket_path(self):
@@ -513,14 +520,10 @@ class Connection(ConnectionBase):
         return {"control_path": cp, "host": self._warm_host(), "become_user": become_user, "become_key": become_key}
 
     def _warm_resolve(self, client, args):
-        d = self._warm_delegate
-        port = d.get_option("port")
         return client.call({
             "op": "resolve",
             "args": args,
             "host": self._warm_host(),
-            "port": int(port) if port else None,
-            "user": d.get_option("remote_user") or None,
             "ssh": self._warm_ssh_executable(),
         })[0]
 

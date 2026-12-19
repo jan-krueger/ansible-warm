@@ -279,7 +279,7 @@ class RunIdTests(unittest.TestCase):
 
 
 class ControlPathTests(unittest.TestCase):
-    def target(self, control_path, ssh_args):
+    def target(self, control_path, ssh_args, **extra):
         calls = []
         base = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, base, True)
@@ -294,6 +294,7 @@ class ControlPathTests(unittest.TestCase):
         options = {"control_path": control_path, "control_path_dir": base, "port": None, "remote_user": "ops",
                    "ssh_args": ssh_args, "ssh_common_args": "", "ssh_extra_args": "", "host": "web1",
                    "ssh_executable": "tools/ssh"}
+        options.update(extra)
         delegate = types.SimpleNamespace(get_option=options.get)
         stub = types.SimpleNamespace(_warm_target_cache=None, _warm_delegate=delegate, _warm_host=lambda: "web1")
         stub._warm_ssh_args = lambda: warm.Connection._warm_ssh_args(stub)
@@ -309,6 +310,15 @@ class ControlPathTests(unittest.TestCase):
         self.assertEqual(calls[0]["args"][-2:], ["-o", "ControlPath=%s/%%h-%%r" % base])
         self.assertEqual(calls[0]["ssh"], os.path.abspath("tools/ssh"))
         self.assertEqual(target["control_path"], os.path.join(base, "web1-ops"))
+
+    def test_port_and_user_come_where_ansible_puts_them_so_ssh_resolves_the_same_path(self):
+        target, calls, base = self.target("%(directory)s/%%r@%%h:%%p", "-o ControlPersist=60s", port=2222,
+                                          ssh_common_args="-o User=other -p 22", ssh_extra_args="-o Port=23")
+        self.assertEqual(calls[0]["args"], ["-o", "ControlPersist=60s", "-o", "Port=2222", "-o", 'User="ops"',
+                                            "-o", "User=other", "-p", "22", "-o", "Port=23",
+                                            "-o", "ControlPath=%s/%%r@%%h:%%p" % base])
+        self.assertNotIn("port", calls[0])
+        self.assertNotIn("user", calls[0])
 
     def test_plain_control_path_needs_no_ssh(self):
         target, calls, base = self.target("%(directory)s/web1-ops", "-o ControlMaster=auto -o ControlPersist=60s")
@@ -401,6 +411,18 @@ class ErrorHandlingTests(unittest.TestCase):
     def test_lost_exec_fails_the_task_instead_of_running_it_again(self):
         with self.assertRaises(AnsibleConnectionFailure):
             warm.Connection._warm_handle_error(Stub(), warm.HubError("lost", "hub went away"))
+
+    def test_a_put_whose_control_path_cannot_be_resolved_uses_plain_ssh(self):
+        def resolve_fails(client, become_user, become_key=None):
+            raise warm.HubError("resolve_failed", "ssh -G failed")
+
+        options = {"warm_enabled": True, "warm_put_max": 1 << 20}
+        stub = types.SimpleNamespace(get_option=options.get, _warm_client=lambda: object(), _warm_target=resolve_fails,
+                                     _warm_why=None, _warm_host=lambda: "web1")
+        stub._warm_handle_error = lambda e: warm.Connection._warm_handle_error(stub, e)
+        with tempfile.NamedTemporaryFile() as f:
+            self.assertFalse(warm.Connection._warm_fast_put(stub, f.name, "/tmp/x"))
+        self.assertEqual(stub._warm_why, "resolve_failed")
 
     def test_unavailable_hub_falls_back_to_plain_ssh(self):
         self.assertIsNone(warm.Connection._warm_handle_error(Stub(), warm.HubError("unavailable", "x")))

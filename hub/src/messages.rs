@@ -57,6 +57,7 @@ pub enum ErrorCode {
     AgentRetired,
     Busy,
     Failed,
+    ResolveFailed,
     Protocol,
 }
 

@@ -65,8 +65,6 @@ pub enum ClientRequest {
     Resolve {
         args: Vec<String>,
         host: String,
-        port: Option<u16>,
-        user: Option<String>,
         #[serde(default)]
         ssh: Option<String>,
     },
@@ -123,7 +121,7 @@ type Slot = Arc<AsyncMutex<Option<Agent>>>;
 pub struct Hub {
     agents: Mutex<HashMap<Target, Slot>>,
     failed: Mutex<HashMap<Target, ErrorCode>>,
-    resolved: Mutex<HashMap<Vec<String>, Value>>,
+    resolved: Mutex<ResolveCache>,
     ssh: Option<OsString>,
     become_salt: Option<String>,
     max_agents: usize,
@@ -362,13 +360,7 @@ impl Hub {
                     }),
                 )
             }
-            ClientRequest::Resolve {
-                args,
-                host,
-                port,
-                user,
-                ssh,
-            } => self.resolve(ssh, args, host, port, user).await,
+            ClientRequest::Resolve { args, host, ssh } => self.resolve(ssh, args, host).await,
             ClientRequest::Reset { control_path, host } => self.reset(&control_path, &host),
             ClientRequest::Put { target, path, mode } => {
                 if let Err(r) = check_remote_path(&path) {
@@ -403,14 +395,7 @@ impl Hub {
         }
     }
 
-    async fn resolve(
-        &self,
-        ssh: Option<String>,
-        args: Vec<String>,
-        host: String,
-        port: Option<u16>,
-        user: Option<String>,
-    ) -> Reply {
+    async fn resolve(&self, ssh: Option<String>, args: Vec<String>, host: String) -> Reply {
         if args.len() > MAX_SSH_ARGS || args.iter().any(|a| a.len() > MAX_PATH || a.contains('\0'))
         {
             return Reply::failed(
@@ -418,25 +403,20 @@ impl Hub {
                 "too many or too long ssh arguments",
             );
         }
-        if let Err(message) = check_host(&host)
-            .and(user.as_deref().map_or(Ok(()), check_user))
-            .and(ssh.as_deref().map_or(Ok(()), check_ssh))
-        {
+        if let Err(message) = check_host(&host).and(ssh.as_deref().map_or(Ok(()), check_ssh)) {
             return Reply::failed(ErrorCode::InvalidRequest, message);
         }
         let program = self.ssh(ssh.as_deref());
         let mut argv = vec![program.to_string_lossy().into_owned(), "-G".to_string()];
         argv.extend(args);
-        if let Some(port) = port {
-            argv.extend(["-p".into(), port.to_string()]);
-        }
-        if let Some(user) = user {
-            argv.extend(["-l".into(), user]);
-        }
         argv.extend(["--".into(), host]);
+        let state = config_state(&argv);
         let cached = {
             let cache = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
-            cache.get(&argv).cloned()
+            cache
+                .get(&argv)
+                .filter(|(seen, _)| *seen == state)
+                .map(|(_, resolved)| resolved.clone())
         };
         let resolved = match cached {
             Some(resolved) => resolved,
@@ -448,19 +428,20 @@ impl Hub {
                     .kill_on_drop(true)
                     .output();
                 let resolved = match tokio::time::timeout(CHECK_TIMEOUT, output).await {
-                    Ok(Ok(out)) if out.status.success() => resolved_from_config(&out.stdout),
-                    Ok(Ok(_)) => return Reply::failed(ErrorCode::Failed, "ssh -G failed"),
-                    Ok(Err(e)) => {
-                        return Reply::failed(ErrorCode::Failed, format!("cannot run ssh: {e}"));
-                    }
-                    Err(_) => return Reply::failed(ErrorCode::Failed, "ssh -G timed out"),
+                    Ok(Ok(out)) if out.status.success() => Ok(resolved_from_config(&out.stdout)),
+                    Ok(Ok(_)) => Err("ssh -G failed".to_string()),
+                    Ok(Err(e)) => Err(format!("cannot run ssh: {e}")),
+                    Err(_) => Err("ssh -G timed out".to_string()),
                 };
                 let mut cache = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
-                cache.insert(argv, resolved.clone());
+                cache.insert(argv, (state, resolved.clone()));
                 resolved
             }
         };
-        Reply::ok(resolved)
+        match resolved {
+            Ok(resolved) => Reply::ok(resolved),
+            Err(message) => Reply::failed(ErrorCode::ResolveFailed, message),
+        }
     }
 
     fn reset(&self, control_path: &str, host: &str) -> Reply {
@@ -683,6 +664,51 @@ fn config_value(output: &str, key: &str) -> Option<String> {
         .map(str::trim)
         .filter(|v| !v.is_empty() && *v != "none" && v.len() <= MAX_PATH && printable(v))
         .map(str::to_owned)
+}
+
+type ConfigState = Vec<Option<(i64, i64, u64, u64)>>;
+type ResolveCache = HashMap<Vec<String>, (ConfigState, Result<Value, String>)>;
+
+const SSH_ARG_OPTIONS: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+
+fn config_state(argv: &[String]) -> ConfigState {
+    let mut files = Vec::new();
+    let mut args = argv.iter().skip(2);
+    while let Some(arg) = args.next() {
+        if arg == "--" || !arg.starts_with('-') {
+            break;
+        }
+        for (i, c) in arg.char_indices().skip(1) {
+            if SSH_ARG_OPTIONS.contains(c) {
+                let rest = &arg[i + c.len_utf8()..];
+                let value = if rest.is_empty() {
+                    args.next().cloned()
+                } else {
+                    Some(rest.to_string())
+                };
+                if c == 'F' {
+                    files.extend(value.map(std::path::PathBuf::from));
+                }
+                break;
+            }
+        }
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    if files.is_empty() {
+        files.extend(home.iter().map(|h| h.join(".ssh/config")));
+        files.push("/etc/ssh/ssh_config".into());
+    }
+    files.extend(home.iter().map(|h| h.join(".ssh")));
+    files.push("/etc/ssh/ssh_config.d".into());
+    files
+        .iter()
+        .map(|path| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(path)
+                .ok()
+                .map(|m| (m.mtime(), m.mtime_nsec(), m.ino(), m.size()))
+        })
+        .collect()
 }
 
 fn resolved_from_config(output: &[u8]) -> Value {
@@ -1054,8 +1080,6 @@ mod tests {
         let resolve = |ssh: Option<&str>| ClientRequest::Resolve {
             args: Vec::new(),
             host: "web1".into(),
-            port: None,
-            user: None,
             ssh: ssh.map(Into::into),
         };
         match hub.handle(resolve(Some(&ours)), b"").await {
@@ -1083,6 +1107,75 @@ mod tests {
                 other => panic!("{bad:?}: {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_passes_the_arguments_as_given_and_notices_config_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh, cfg, runs) = (
+            dir.path().join("ssh"),
+            dir.path().join("cfg"),
+            dir.path().join("runs"),
+        );
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\necho >> {runs}\nshift\necho \"controlpath $*\"\nv=$(cat {cfg})\n[ \"$v\" = fail ] && exit 255\necho \"hostname $v\"\n",
+                runs = runs.display(),
+                cfg = cfg.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hub = Hub::with_ssh(ssh.into_os_string());
+        let args = vec![
+            "-F".to_string(),
+            cfg.to_string_lossy().into_owned(),
+            "-o".into(),
+            "User=\"ops\"".into(),
+        ];
+        let resolve = || ClientRequest::Resolve {
+            args: args.clone(),
+            host: "web1".into(),
+            ssh: None,
+        };
+        let runs_so_far = || {
+            std::fs::read_to_string(&runs)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let answer = |reply: Reply| match reply {
+            Reply::Done { result, .. } => Ok(result),
+            Reply::Failed { code, .. } => Err(code),
+        };
+
+        std::fs::write(&cfg, "old.example").unwrap();
+        let first = answer(hub.handle(resolve(), b"").await).unwrap();
+        assert_eq!(first["hostname"], "old.example");
+        assert_eq!(
+            first["control_path"],
+            format!("-F {} -o User=\"ops\" -- web1", cfg.display())
+        );
+        answer(hub.handle(resolve(), b"").await).unwrap();
+        assert_eq!(runs_so_far(), 1);
+
+        std::fs::write(&cfg, "new.example.org").unwrap();
+        let changed = answer(hub.handle(resolve(), b"").await).unwrap();
+        assert_eq!(changed["hostname"], "new.example.org");
+        assert_eq!(runs_so_far(), 2);
+
+        std::fs::write(&cfg, "fail").unwrap();
+        assert_eq!(
+            answer(hub.handle(resolve(), b"").await).unwrap_err(),
+            ErrorCode::ResolveFailed
+        );
+        assert_eq!(
+            answer(hub.handle(resolve(), b"").await).unwrap_err(),
+            ErrorCode::ResolveFailed
+        );
+        assert_eq!(runs_so_far(), 3);
     }
 
     #[tokio::test]
