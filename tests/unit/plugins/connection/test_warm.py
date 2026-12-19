@@ -370,6 +370,12 @@ class AgentPythonTests(unittest.TestCase):
         self.assertEqual(self.python("/usr/libexec/platform-python", "/usr/bin/python3.12"), "/usr/bin/python3.12")
 
 
+class UnwrapTests(unittest.TestCase):
+    def test_a_command_shlex_cannot_split_is_left_to_plain_ssh(self):
+        for cmd in ("/bin/echo hi # don't", "/bin/sh -c 'unbalanced"):
+            self.assertEqual(warm.Connection._warm_unwrap(types.SimpleNamespace(), cmd), (None, cmd, False))
+
+
 class LaunchTests(unittest.TestCase):
     def test_the_launch_names_its_interpreter_so_the_hub_can_remember_a_failure(self):
         calls = []

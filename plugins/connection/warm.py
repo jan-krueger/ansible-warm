@@ -587,7 +587,10 @@ class Connection(ConnectionBase):
 
     def _warm_unwrap(self, cmd):
         executable, inner, sleep = None, cmd, False
-        parts = shlex.split(cmd) if cmd.startswith("/") else []
+        try:
+            parts = shlex.split(cmd) if cmd.startswith("/") else []
+        except ValueError:
+            parts = []
         if len(parts) == 3 and parts[1] == "-c" and "%s -c %s" % (parts[0], shlex.quote(parts[2])) == cmd:
             executable, inner = parts[0], parts[2]
         if executable and inner.endswith(" && sleep 0"):
