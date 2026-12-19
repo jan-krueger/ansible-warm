@@ -527,6 +527,29 @@ class HostStateTests(unittest.TestCase):
         self.assertRaises(EOFError, reply.recv)
         self.assertFalse(os.path.exists(self.missing))
 
+    def test_stale_agent_refuses_transfers_after_reading_the_upload(self):
+        target = os.path.join(self.dir, "put-target")
+        for header, data in (({"op": "put", "path": target}, b"x" * 100), ({"op": "fetch", "path": self.file}, None)):
+            frames = io.BytesIO()
+            ch = agent_mod.Channel(io.BytesIO(), frames)
+            ch.send(agent_mod.REQUEST, 1, json.dumps(header).encode())
+            if data is not None:
+                ch.send(agent_mod.STDIN, 1, data)
+                ch.send(agent_mod.STDIN_END, 1, b"")
+            consumed = len(frames.getvalue())
+            ch.send(agent_mod.PING, 0, b"")
+            sent = io.BytesIO()
+            incoming = io.BytesIO(frames.getvalue())
+            agent = agent_mod.Agent(agent_mod.Channel(incoming, sent), self.dir)
+            agent.host = agent_mod.HostState([self.file])
+            self.replace(self.file, header["op"])
+            agent.serve()
+            reply = agent_mod.Channel(io.BytesIO(sent.getvalue()), io.BytesIO())
+            kind, request, body = reply.recv()
+            self.assertEqual((kind, json.loads(body.decode())["code"]), (agent_mod.ERROR, "stale"), header)
+            self.assertEqual(incoming.tell(), consumed, header)
+        self.assertFalse(os.path.exists(target))
+
 
 class PutTests(unittest.TestCase):
     def setUp(self):

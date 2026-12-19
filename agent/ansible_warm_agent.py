@@ -594,10 +594,7 @@ class Agent:
         cmd = header.get("cmd")
         if not isinstance(cmd, str):
             raise OpError("exec needs cmd")
-        changed = self.host.changed() or self.cache.changed()
-        if changed is not None:
-            self.log("agent retiring: %s changed" % changed)
-            raise Stale("%s changed since the agent started" % changed)
+        self.retire_if_changed()
         python = header.get("python")
         env = header.get("env")
         if not valid_env(env):
@@ -788,7 +785,16 @@ class Agent:
         rc, note = wait_status(status, executable, python)
         return rc, out, err + note, mode or "failed"
 
+    def retire_if_changed(self, request=None):
+        changed = self.host.changed() or self.cache.changed()
+        if changed is not None:
+            if request is not None:
+                self.collect_stdin(request)
+            self.log("agent retiring: %s changed" % changed)
+            raise Stale("%s changed since the agent started" % changed)
+
     def op_put(self, request, header):
+        self.retire_if_changed(request)
         path = header.get("path")
         if not isinstance(path, str) or not os.path.isabs(path):
             self.collect_stdin(request)
@@ -835,6 +841,7 @@ class Agent:
         self.ch.send_json(RESULT, request, {"size": size, "sha256": digest.hexdigest(), "timing": timing})
 
     def op_fetch(self, request, header):
+        self.retire_if_changed()
         path = header.get("path")
         if not isinstance(path, str) or not os.path.isabs(path):
             raise OpError("fetch needs an absolute path")

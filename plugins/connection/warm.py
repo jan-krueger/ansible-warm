@@ -605,17 +605,7 @@ class Connection(ConnectionBase):
                 request["tty"] = True
                 if os.environ.get("TERM"):
                     request["term"] = os.environ["TERM"]
-            started = time.monotonic()
-            try:
-                result, out, err = client.call(request, in_data or b"")
-            except HubError as e:
-                if e.code not in ("need_launch", "agent_retired"):
-                    raise
-                if e.code == "agent_retired":
-                    display.vvv("ansible-warm: restarting the agent: %s" % e, host=self._warm_host())
-                self._warm_launch(client, target, python)
-                started = time.monotonic()
-                result, out, err = client.call(request, in_data or b"")
+            started, (result, out, err) = self._warm_call(client, target, python, request, in_data or b"")
             display.vvvv("ansible-warm: exec mode=%s rc=%s total=%s age=%s pre=%s %s" % (
                 result.get("mode"), result.get("rc"), _ms(started), _ms(self._warm_created, started),
                 _ms(self._warm_entered, started), _timing(result, len(in_data or b""))), host=self._warm_host())
@@ -625,6 +615,19 @@ class Connection(ConnectionBase):
             return result["rc"], out, err + note
         except HubError as e:
             return self._warm_handle_error(e)
+
+    def _warm_call(self, client, target, python, request, data):
+        started = time.monotonic()
+        try:
+            return started, client.call(request, data)
+        except HubError as e:
+            if e.code not in ("need_launch", "agent_retired"):
+                raise
+            if e.code == "agent_retired":
+                display.vvv("ansible-warm: restarting the agent: %s" % e, host=self._warm_host())
+        self._warm_launch(client, target, python)
+        started = time.monotonic()
+        return started, client.call(request, data)
 
     def _warm_handle_error(self, e):
         if e.code == "become_incorrect":
@@ -684,15 +687,7 @@ class Connection(ConnectionBase):
                 data = f.read()
                 mode = stat.S_IMODE(os.fstat(f.fileno()).st_mode)
             request = {"op": "put", "target": target, "path": out_path, "mode": mode}
-            started = time.monotonic()
-            try:
-                result = client.call(request, data)[0]
-            except HubError as e:
-                if e.code != "need_launch":
-                    raise
-                self._warm_launch(client, target, None)
-                started = time.monotonic()
-                result = client.call(request, data)[0]
+            started, (result, _, _) = self._warm_call(client, target, None, request, data)
             display.vvvv("ansible-warm: put %dB total=%s %s" % (
                 len(data), _ms(started), _timing(result, len(data))), host=self._warm_host())
             return True
