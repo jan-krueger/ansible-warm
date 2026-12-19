@@ -1,30 +1,43 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ansible_warm_hub::frame::Limits;
 use ansible_warm_hub::log;
+use ansible_warm_hub::router::{self, Hub};
 use ansible_warm_hub::rundir::{self, Claim};
 use ansible_warm_hub::server::{self, Config, Stop};
 use ansible_warm_hub::{lifetime, messages};
 use ansible_warm_hub::{log_error, log_info};
 use tokio::signal::unix::{SignalKind, signal};
 
-const USAGE: &str =
-    "usage: ansible-warm-hub --parent-pid PID --socket-dir DIR [--idle-timeout SECONDS]";
+const USAGE: &str = "usage: ansible-warm-hub --parent-pid PID --socket-dir DIR [--idle-timeout SECONDS] \
+     [--agent-idle SECONDS] [--agent-lifetime SECONDS]";
 
 #[derive(Debug)]
 struct Args {
     parent_pid: u32,
     socket_dir: PathBuf,
     idle_timeout: Duration,
+    agent_idle: Duration,
+    agent_lifetime: Duration,
+}
+
+fn seconds(v: &OsString, name: &str) -> Result<Duration, String> {
+    v.to_str()
+        .and_then(|s| s.parse().ok())
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("invalid {name}"))
 }
 
 fn parse_args(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
     let mut parent_pid = None;
     let mut socket_dir = None;
     let mut idle_timeout = Duration::from_secs(600);
+    let mut agent_idle = router::AGENT_IDLE;
+    let mut agent_lifetime = router::AGENT_LIFETIME;
     while let Some(arg) = it.next() {
         let arg = arg
             .into_string()
@@ -40,14 +53,9 @@ fn parse_args(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
                 );
             }
             "--socket-dir" => socket_dir = Some(PathBuf::from(value()?)),
-            "--idle-timeout" => {
-                let v = value()?;
-                let secs: u64 = v
-                    .to_str()
-                    .and_then(|s| s.parse().ok())
-                    .ok_or("invalid --idle-timeout")?;
-                idle_timeout = Duration::from_secs(secs);
-            }
+            "--idle-timeout" => idle_timeout = seconds(&value()?, "--idle-timeout")?,
+            "--agent-idle" => agent_idle = seconds(&value()?, "--agent-idle")?,
+            "--agent-lifetime" => agent_lifetime = seconds(&value()?, "--agent-lifetime")?,
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -59,6 +67,8 @@ fn parse_args(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
         parent_pid: parent_pid.ok_or("--parent-pid is required")?,
         socket_dir,
         idle_timeout,
+        agent_idle,
+        agent_lifetime,
     })
 }
 
@@ -146,7 +156,13 @@ fn main() -> ExitCode {
         let listener = run.bind()?;
         log_info!("listening on {}", run.socket_path().display());
         Ok::<Stop, std::io::Error>(
-            server::serve(listener, cfg, shutdown_signal(args.parent_pid)).await,
+            server::serve_with(
+                listener,
+                cfg,
+                Arc::new(Hub::new().with_agent_limits(args.agent_idle, args.agent_lifetime)),
+                shutdown_signal(args.parent_pid),
+            )
+            .await,
         )
     });
     let code = match stop {
@@ -184,6 +200,21 @@ mod tests {
         .unwrap();
         assert_eq!(a.parent_pid, 12);
         assert_eq!(a.idle_timeout, Duration::from_secs(5));
+        assert_eq!(a.agent_idle, router::AGENT_IDLE);
+        assert_eq!(a.agent_lifetime, router::AGENT_LIFETIME);
+        let a = args(&[
+            "--parent-pid",
+            "12",
+            "--socket-dir",
+            "/run/x",
+            "--agent-idle",
+            "7",
+            "--agent-lifetime",
+            "9",
+        ])
+        .unwrap();
+        assert_eq!(a.agent_idle, Duration::from_secs(7));
+        assert_eq!(a.agent_lifetime, Duration::from_secs(9));
     }
 
     #[test]
@@ -192,5 +223,16 @@ mod tests {
         assert!(args(&["--parent-pid", "x", "--socket-dir", "/run/x"]).is_err());
         assert!(args(&["--parent-pid", "1", "--socket-dir", "relative"]).is_err());
         assert!(args(&["--parent-pid", "1", "--socket-dir", "/run/x", "--bogus"]).is_err());
+        assert!(
+            args(&[
+                "--parent-pid",
+                "1",
+                "--socket-dir",
+                "/run/x",
+                "--agent-idle",
+                "-1"
+            ])
+            .is_err()
+        );
     }
 }

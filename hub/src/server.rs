@@ -50,6 +50,8 @@ pub enum Stop {
     Idle,
 }
 
+const AGENT_SWEEP: Duration = Duration::from_secs(10);
+
 pub fn authorized(peer_uid: u32, own_uid: u32) -> bool {
     peer_uid == own_uid
 }
@@ -71,6 +73,7 @@ pub async fn serve_with(
     let cfg = Arc::new(cfg);
     let activity = Arc::new(Activity::new());
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut swept = tokio::time::Instant::now();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -106,6 +109,10 @@ pub async fn serve_with(
                 }
             },
             _ = tick.tick() => {
+                if swept.elapsed() >= AGENT_SWEEP {
+                    hub.close_expired_agents();
+                    swept = tokio::time::Instant::now();
+                }
                 if activity.idle_longer_than(cfg.idle_timeout) {
                     return Stop::Idle;
                 }

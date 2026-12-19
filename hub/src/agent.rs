@@ -229,6 +229,7 @@ pub struct Agent {
     known: HashSet<String>,
     known_bytes: usize,
     used: std::time::Instant,
+    born: std::time::Instant,
     pub hello: AgentHello,
 }
 
@@ -280,6 +281,7 @@ impl Agent {
             known: HashSet::new(),
             known_bytes: 0,
             used: std::time::Instant::now(),
+            born: std::time::Instant::now(),
             hello: placeholder_hello(),
         };
         match tokio::time::timeout(opts.hello_timeout, agent.bootstrap(source, opts, become_)).await
@@ -467,6 +469,10 @@ impl Agent {
 
     pub fn last_used(&self) -> std::time::Instant {
         self.used
+    }
+
+    pub fn age(&self) -> std::time::Duration {
+        self.born.elapsed()
     }
 
     pub fn is_broken(&self) -> bool {

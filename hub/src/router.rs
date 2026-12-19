@@ -126,6 +126,8 @@ pub struct Hub {
     ssh: Option<OsString>,
     become_salt: Option<String>,
     max_agents: usize,
+    agent_idle: Duration,
+    agent_lifetime: Duration,
 }
 
 impl Hub {
@@ -133,7 +135,43 @@ impl Hub {
         Self {
             become_salt: random_salt(),
             max_agents: agent_cap(),
+            agent_idle: AGENT_IDLE,
+            agent_lifetime: AGENT_LIFETIME,
             ..Self::default()
+        }
+    }
+
+    pub fn with_agent_limits(self, agent_idle: Duration, agent_lifetime: Duration) -> Self {
+        Self {
+            agent_idle,
+            agent_lifetime,
+            ..self
+        }
+    }
+
+    pub fn close_expired_agents(&self) {
+        let slots: Vec<(Target, Slot)> = {
+            let agents = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
+            agents
+                .iter()
+                .map(|(t, s)| (t.clone(), Arc::clone(s)))
+                .collect()
+        };
+        for (target, slot) in slots {
+            let Ok(mut guard) = slot.try_lock_owned() else {
+                continue;
+            };
+            let expired = guard.as_ref().is_some_and(|a| {
+                (!self.agent_idle.is_zero() && a.last_used().elapsed() >= self.agent_idle)
+                    || (!self.agent_lifetime.is_zero() && a.age() >= self.agent_lifetime)
+            });
+            if expired {
+                log_info!(
+                    "closing the agent for {}: idle or at its maximum lifetime",
+                    target.host
+                );
+                *guard = None;
+            }
         }
     }
 
@@ -262,7 +300,7 @@ impl Hub {
                     Ok(g) => g,
                     Err(r) => return r,
                 };
-                let Some(agent) = live(&mut guard) else {
+                let Some(agent) = live(&mut guard, self.agent_lifetime) else {
                     return need_launch();
                 };
                 let started = Instant::now();
@@ -314,7 +352,7 @@ impl Hub {
                     Ok(g) => g,
                     Err(r) => return r,
                 };
-                let Some(agent) = live(&mut guard) else {
+                let Some(agent) = live(&mut guard, self.agent_lifetime) else {
                     return need_launch();
                 };
                 let started = Instant::now();
@@ -341,7 +379,7 @@ impl Hub {
                     Ok(g) => g,
                     Err(r) => return r,
                 };
-                let Some(agent) = live(&mut guard) else {
+                let Some(agent) = live(&mut guard, self.agent_lifetime) else {
                     return need_launch();
                 };
                 let result = agent.fetch(&path).await;
@@ -454,7 +492,7 @@ impl Hub {
             return remembered(code);
         }
         let mut guard = self.slot(target).lock_owned().await;
-        if let Some(agent) = live(&mut guard) {
+        if let Some(agent) = live(&mut guard, self.agent_lifetime) {
             return Reply::ok(launch_result(agent, true));
         }
         if let Some(code) = self.remembered_failure(target) {
@@ -524,6 +562,8 @@ impl Hub {
     }
 }
 
+pub const AGENT_IDLE: Duration = Duration::from_secs(600);
+pub const AGENT_LIFETIME: Duration = Duration::from_secs(3600);
 const FDS_PER_AGENT: u64 = 8;
 const RESERVED_FDS: u64 = 64;
 const MAX_AGENTS: u64 = 4096;
@@ -554,8 +594,11 @@ fn random_salt() -> Option<String> {
     Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn live(guard: &mut OwnedMutexGuard<Option<Agent>>) -> Option<&mut Agent> {
-    if guard.as_ref().is_some_and(Agent::is_broken) {
+fn live(guard: &mut OwnedMutexGuard<Option<Agent>>, lifetime: Duration) -> Option<&mut Agent> {
+    if guard
+        .as_ref()
+        .is_some_and(|a| a.is_broken() || (!lifetime.is_zero() && a.age() >= lifetime))
+    {
         **guard = None;
     }
     guard.as_mut()
@@ -986,6 +1029,61 @@ mod tests {
             term: None,
         };
         assert!(matches!(hub.handle(req, b"").await, Reply::Done { .. }));
+    }
+
+    #[tokio::test]
+    async fn agents_end_after_their_lifetime_or_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
+        let host = |h: &str| Target {
+            host: h.into(),
+            ..target()
+        };
+        let exec = |h: &str| ClientRequest::Exec {
+            target: host(h),
+            cmd: "true".into(),
+            python: None,
+            executable: None,
+            env: None,
+            tty: false,
+            term: None,
+        };
+        let short = Duration::from_millis(300);
+        let gone = |reply: Reply| {
+            matches!(
+                reply,
+                Reply::Failed {
+                    code: ErrorCode::NeedLaunch,
+                    ..
+                }
+            )
+        };
+        for (idle, lifetime) in [(Duration::ZERO, short), (short, Duration::ZERO)] {
+            let hub = Hub::with_ssh(local_ssh(dir.path())).with_agent_limits(idle, lifetime);
+            for h in ["old", "busy"] {
+                let reply = hub
+                    .launch(&host(h), &command, None, &AgentOptions::default())
+                    .await;
+                assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+            }
+            assert!(matches!(
+                hub.handle(exec("old"), b"").await,
+                Reply::Done { .. }
+            ));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(matches!(
+                hub.handle(exec("busy"), b"").await,
+                Reply::Done { .. }
+            ));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            hub.close_expired_agents();
+            assert!(
+                gone(hub.handle(exec("old"), b"").await),
+                "{idle:?} {lifetime:?}"
+            );
+            let busy = hub.handle(exec("busy"), b"").await;
+            assert_eq!(gone(busy), !lifetime.is_zero(), "{idle:?} {lifetime:?}");
+        }
     }
 
     #[test]
