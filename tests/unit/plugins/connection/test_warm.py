@@ -181,6 +181,36 @@ class SocketTrustTests(unittest.TestCase):
         self.assertEqual(started, [])
 
 
+class RunIdTests(unittest.TestCase):
+    def path(self, run):
+        stub = types.SimpleNamespace(_warm_run=run, get_option=lambda name: "/tmp/warm-sockets")
+        return warm.Connection._warm_socket_path(stub)
+
+    def test_workers_use_the_playbook_pid_they_are_given(self):
+        self.assertEqual(self.path("4242"), ("/tmp/warm-sockets", 4242))
+
+    def test_the_main_process_uses_its_own_pid(self):
+        self.assertEqual(self.path(None), ("/tmp/warm-sockets", os.getpid()))
+
+    def test_without_a_hub_the_client_can_stay_away_without_starting_one(self):
+        base = tempfile.mkdtemp()
+        try:
+            os.chmod(base, 0o700)
+            started = []
+            stub = types.SimpleNamespace(
+                _warm_hub=None,
+                _warm_hub_failed=False,
+                _warm_socket_path=lambda: (base, 4242),
+                _warm_start_hub=lambda directory, run: started.append(run) or True,
+                _warm_host=lambda: "web1",
+            )
+            self.assertIsNone(warm.Connection._warm_client(stub, start=False))
+            self.assertEqual(started, [])
+            self.assertFalse(stub._warm_hub_failed)
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+
 class Stub:
     def _warm_host(self):
         return "web1"

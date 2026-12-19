@@ -52,6 +52,7 @@ import gettext
 import hashlib
 import hmac
 import json
+import multiprocessing
 import os
 import shlex
 import socket
@@ -268,6 +269,7 @@ class Connection(ConnectionBase):
         self._warm_hub = None
         self._warm_hub_failed = False
         self._warm_target_cache = None
+        self._warm_run = kwargs.get("ansible_playbook_pid")
 
     def set_options(self, task_keys=None, var_options=None, direct=None):
         super().set_options(task_keys=task_keys, var_options=var_options, direct=direct)
@@ -301,10 +303,12 @@ class Connection(ConnectionBase):
                 home = os.path.expanduser("~/.ansible")
                 os.makedirs(home, mode=0o700, exist_ok=True)
                 base = os.path.join(home, "warm")
-        run = getattr(self, "_ansible_playbook_pid", None) or os.getppid()
+        run = self._warm_run
+        if not run:
+            run = os.getpid() if multiprocessing.parent_process() is None else os.getppid()
         return os.path.abspath(base), int(run)
 
-    def _warm_client(self):
+    def _warm_client(self, start=True):
         if self._warm_hub is not None and self._warm_hub.broken:
             self._warm_hub.close()
             self._warm_hub = None
@@ -326,6 +330,8 @@ class Connection(ConnectionBase):
                 if getattr(e, "code", None) == "untrusted":
                     display.warning("ansible-warm: not using the hub, %s; using plain ssh" % e)
                     break
+                if not start:
+                    return None
                 if deadline is None:
                     deadline = time.monotonic() + HUB_START_WAIT
                     if not self._warm_start_hub(directory, run):
@@ -595,7 +601,7 @@ class Connection(ConnectionBase):
             display.vvvv("ansible-warm: fetch via plain ssh total=%s" % _ms(started), host=self._warm_host())
 
     def reset(self):
-        client = self._warm_client()
+        client = self._warm_client(start=False) if self.get_option("warm_enabled") else None
         if client is not None:
             try:
                 target = self._warm_target(client, None)
