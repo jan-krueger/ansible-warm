@@ -33,6 +33,8 @@ pub struct Target {
     pub become_key: Option<String>,
     #[serde(default)]
     pub audit: bool,
+    #[serde(default)]
+    pub ssh_args: Vec<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -516,11 +518,15 @@ impl Hub {
                 "the agent could not be started earlier with this command",
             );
         }
+        let session_args = match session_args(&target.ssh_args) {
+            Ok(a) => a,
+            Err(message) => return Reply::failed(ErrorCode::InvalidRequest, message),
+        };
         if let Err(message) = self.check_master(ssh, target).await {
             return Reply::failed(ErrorCode::NoMaster, message);
         }
         self.make_room(target);
-        let argv: Vec<OsString> = vec![
+        let mut argv: Vec<OsString> = vec![
             self.ssh(ssh),
             "-S".into(),
             target.control_path.clone().into(),
@@ -530,11 +536,14 @@ impl Hub {
             "BatchMode=yes".into(),
             "-o".into(),
             "ProxyCommand=false".into(),
+        ];
+        argv.extend(session_args.into_iter().map(OsString::from));
+        argv.extend([
             "-T".into(),
             "--".into(),
             target.host.clone().into(),
             command.into(),
-        ];
+        ]);
         log_debug!("launching agent for {}", target.host);
         match Agent::spawn(&argv, opts, become_).await {
             Ok(agent) => {
@@ -717,6 +726,63 @@ type ResolveCache = HashMap<Vec<String>, (ConfigState, Result<Value, String>)>;
 
 const SSH_ARG_OPTIONS: &str = "BbcDEeFIiJLlmOoPpQRSWw";
 
+const SESSION_FLAGS_DROPPED: &str = "fGMNnsTtV";
+const SESSION_OPTIONS_DROPPED: &str = "JOQSW";
+const SESSION_CONFIG_DROPPED: &[&str] = &[
+    "controlmaster",
+    "controlpath",
+    "controlpersist",
+    "forkafterauthentication",
+    "proxycommand",
+    "proxyjump",
+    "remotecommand",
+    "requesttty",
+    "sessiontype",
+    "stdinnull",
+];
+
+fn session_args(args: &[String]) -> Result<Vec<String>, String> {
+    let mut kept = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if !arg.starts_with('-') || arg == "-" || arg == "--" {
+            return Err(format!("unexpected ssh argument {}", one_line(arg)));
+        }
+        for (i, c) in arg.char_indices().skip(1) {
+            if !SSH_ARG_OPTIONS.contains(c) {
+                if !SESSION_FLAGS_DROPPED.contains(c) {
+                    kept.push(format!("-{c}"));
+                }
+                continue;
+            }
+            let rest = &arg[i + c.len_utf8()..];
+            let value = if rest.is_empty() {
+                args.next()
+                    .cloned()
+                    .ok_or_else(|| format!("ssh option -{c} needs a value"))?
+            } else {
+                rest.to_string()
+            };
+            let dropped = SESSION_OPTIONS_DROPPED.contains(c)
+                || (c == 'o' && {
+                    let key = value
+                        .trim_start()
+                        .split(|ch: char| ch == '=' || ch.is_whitespace())
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    SESSION_CONFIG_DROPPED.contains(&key.as_str())
+                });
+            if !dropped {
+                kept.push(format!("-{c}"));
+                kept.push(value);
+            }
+            break;
+        }
+    }
+    Ok(kept)
+}
+
 fn config_state(argv: &[String]) -> ConfigState {
     let mut files = Vec::new();
     let mut args = argv.iter().skip(2);
@@ -806,6 +872,14 @@ pub fn check_target(target: &Target) -> Result<(), String> {
         return Err("control_path must be an absolute path of at most 107 bytes".into());
     }
     check_host(&target.host)?;
+    if target.ssh_args.len() > MAX_SSH_ARGS
+        || target
+            .ssh_args
+            .iter()
+            .any(|a| a.len() > MAX_PATH || a.contains('\0'))
+    {
+        return Err("too many or too long ssh arguments".into());
+    }
     if let Some(user) = &target.become_user {
         check_user(user)?;
     }
@@ -893,6 +967,7 @@ mod tests {
             become_user: None,
             become_key: None,
             audit: false,
+            ssh_args: Vec::new(),
         }
     }
 
@@ -1222,6 +1297,96 @@ mod tests {
             ErrorCode::ResolveFailed
         );
         assert_eq!(runs_so_far(), 3);
+    }
+
+    #[test]
+    fn session_args_keep_what_shapes_the_session_and_drop_what_the_hub_decides() {
+        let args: Vec<String> = [
+            "-C",
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            "ControlPersist=60s",
+            "-o",
+            "Port=22",
+            "-o",
+            "User=\"ops\"",
+            "-o",
+            "SetEnv=LC_X=1",
+            "-J",
+            "bastion",
+            "-o",
+            "ProxyJump bastion",
+            "-tt",
+            "-qA",
+            "-oSendEnv=LC_Y",
+            "-F",
+            "/cfg",
+            "-Sx",
+            "-o",
+            " RequestTTY=force",
+            "-o",
+            "RemoteCommand=id",
+            "-Nn",
+            "-W",
+            "h:22",
+            "-vT",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(
+            session_args(&args).unwrap(),
+            [
+                "-C",
+                "-o",
+                "Port=22",
+                "-o",
+                "User=\"ops\"",
+                "-o",
+                "SetEnv=LC_X=1",
+                "-q",
+                "-A",
+                "-o",
+                "SendEnv=LC_Y",
+                "-F",
+                "/cfg",
+                "-v",
+            ]
+        );
+        assert!(session_args(&["host".into()]).is_err());
+        assert!(session_args(&["-o".into()]).is_err());
+        assert!(session_args(&["--".into()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_agent_is_launched_with_the_session_args_and_keyed_on_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::with_ssh(local_ssh(dir.path()));
+        let stage0 = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
+        let opts = AgentOptions::default();
+        let with_env = Target {
+            ssh_args: vec!["-o".into(), "SetEnv=LC_X=1".into()],
+            ..target()
+        };
+        for (t, reused) in [
+            (target(), false),
+            (with_env.clone(), false),
+            (with_env.clone(), true),
+        ] {
+            match hub.launch(&t, &stage0, None, &opts).await {
+                Reply::Done { result, .. } => assert_eq!(result["reused"], reused, "{t:?}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        let bad = Target {
+            ssh_args: vec!["stray".into()],
+            ..target()
+        };
+        match hub.launch(&bad, &stage0, None, &opts).await {
+            Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

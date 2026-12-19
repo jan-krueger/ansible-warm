@@ -84,6 +84,17 @@
           ansible.builtin.shell: env | cut -d= -f1
           become: true
 
+        - name: ssh SetEnv from the task's ssh args
+          ansible.builtin.shell: echo "lc_warmprobe=${LC_WARMPROBE-unset}"
+          vars:
+            ansible_ssh_extra_args: "-o SetEnv=LC_WARMPROBE=from-task"
+
+        - name: ssh SetEnv from the task's ssh args as root
+          ansible.builtin.shell: echo "lc_warmprobe=${LC_WARMPROBE-unset}"
+          become: true
+          vars:
+            ansible_ssh_extra_args: "-o SetEnv=LC_WARMPROBE=from-task"
+
         - name: raw
           ansible.builtin.raw: echo raw; exit 4
 

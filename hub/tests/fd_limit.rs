@@ -14,6 +14,7 @@ fn launch(n: usize, command: &str) -> ClientRequest {
             become_user: None,
             become_key: None,
             audit: false,
+            ssh_args: Vec::new(),
         },
         command: command.into(),
         become_: None,

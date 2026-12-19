@@ -330,6 +330,7 @@ class ControlPathTests(unittest.TestCase):
         self.assertEqual(calls[0]["op"], "resolve")
         self.assertEqual(calls[0]["args"][-2:], ["-o", "ControlPath=%s/%%h-%%r" % base])
         self.assertIs(target["audit"], True)
+        self.assertEqual(target["ssh_args"], calls[0]["args"][:-2])
         self.assertEqual(calls[0]["ssh"], os.path.abspath("tools/ssh"))
         self.assertEqual(target["control_path"], os.path.join(base, "web1-ops"))
 

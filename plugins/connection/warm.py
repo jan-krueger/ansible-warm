@@ -537,7 +537,7 @@ class Connection(ConnectionBase):
             self._warm_why = "no ssh master yet"
             return None
         return {"control_path": cp, "host": self._warm_host(), "become_user": become_user, "become_key": become_key,
-                "audit": bool(self.get_option("warm_audit"))}
+                "audit": bool(self.get_option("warm_audit")), "ssh_args": self._warm_ssh_args()}
 
     def _warm_resolve(self, client, args):
         return client.call({
