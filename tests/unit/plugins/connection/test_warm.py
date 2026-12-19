@@ -121,6 +121,66 @@ class HubClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "unavailable")
 
 
+class SocketTrustTests(unittest.TestCase):
+    def setUp(self):
+        self.base = tempfile.mkdtemp()
+        self.dir = os.path.join(self.base, "sockets")
+        os.mkdir(self.dir, 0o700)
+        os.chmod(self.dir, 0o700)
+
+    def tearDown(self):
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def test_private_directory_is_accepted(self):
+        self.assertIsNone(warm._private_dir_problem(self.dir))
+        self.assertIsNone(warm._private_dir_problem(os.path.join(self.base, "missing")))
+
+    def test_open_symlinked_or_non_directories_are_refused(self):
+        os.chmod(self.dir, 0o755)
+        self.assertIn("other users", warm._private_dir_problem(self.dir))
+        os.chmod(self.dir, 0o700)
+        link = os.path.join(self.base, "link")
+        os.symlink(self.dir, link)
+        self.assertEqual(warm._private_dir_problem(link), "is not a directory")
+        plain = os.path.join(self.base, "file")
+        open(plain, "w").close()
+        self.assertEqual(warm._private_dir_problem(plain), "is not a directory")
+
+    def test_hub_run_by_another_user_is_not_trusted(self):
+        hub = FakeHub(answer_error)
+        saved = warm._peer_uid
+        warm._peer_uid = lambda sock: os.getuid() + 1
+        try:
+            with self.assertRaises(warm.HubError) as caught:
+                warm.HubClient(hub.path)
+            self.assertEqual(caught.exception.code, "untrusted")
+        finally:
+            warm._peer_uid = saved
+            socket.socket(socket.AF_UNIX).connect(hub.path)
+            hub.close()
+
+    def test_peer_uid_is_ours_for_our_own_socket(self):
+        if not hasattr(socket, "SO_PEERCRED"):
+            self.skipTest("no SO_PEERCRED")
+        a, b = socket.socketpair()
+        with a, b:
+            self.assertEqual(warm._peer_uid(a), os.getuid())
+
+    def test_open_socket_directory_starts_no_hub_and_falls_back(self):
+        os.chmod(self.dir, 0o777)
+        started = []
+        stub = types.SimpleNamespace(
+            _warm_hub=None,
+            _warm_hub_failed=False,
+            _warm_socket_path=lambda: (self.dir, 4242),
+            _warm_start_hub=lambda directory, run: started.append(run) or True,
+            _warm_host=lambda: "web1",
+        )
+        self.assertIsNone(warm.Connection._warm_client(stub))
+        self.assertTrue(stub._warm_hub_failed)
+        self.assertEqual(started, [])
+
+
 class Stub:
     def _warm_host(self):
         return "web1"

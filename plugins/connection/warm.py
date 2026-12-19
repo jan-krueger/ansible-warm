@@ -55,6 +55,7 @@ import json
 import os
 import shlex
 import socket
+import stat
 import struct
 import subprocess
 import time
@@ -100,6 +101,29 @@ def _timing(result, size):
                      if isinstance(k, str) and k.replace("_", "").isalpha() and k.islower() and _number(v))
     return " ".join(parts)
 
+def _private_dir_problem(path):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return str(e)
+    if not stat.S_ISDIR(st.st_mode):
+        return "is not a directory"
+    if st.st_uid != os.getuid():
+        return "is owned by another user"
+    if st.st_mode & 0o077:
+        return "is accessible by other users (mode must be 0700)"
+    return None
+
+
+def _peer_uid(sock):
+    if not hasattr(socket, "SO_PEERCRED"):
+        return None
+    data = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+    return struct.unpack("iII", data)[1]
+
+
 class HubError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
@@ -111,9 +135,13 @@ class HubClient:
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self.sock.connect(path)
+            peer = _peer_uid(self.sock)
         except OSError:
             self.sock.close()
             raise
+        if peer is not None and peer != os.getuid():
+            self.sock.close()
+            raise HubError("untrusted", "the hub socket %s belongs to uid %d" % (path, peer))
         self.file = self.sock.makefile("rwb")
         self.broken = False
         self.next_id = 1
@@ -287,10 +315,17 @@ class Connection(ConnectionBase):
         path = os.path.join(directory, "hub-%d.sock" % run)
         deadline = None
         while True:
+            problem = _private_dir_problem(directory)
+            if problem is not None:
+                display.warning("ansible-warm: not using the hub, %s %s; using plain ssh" % (directory, problem))
+                break
             try:
                 self._warm_hub = HubClient(path)
                 return self._warm_hub
             except (OSError, HubError) as e:
+                if getattr(e, "code", None) == "untrusted":
+                    display.warning("ansible-warm: not using the hub, %s; using plain ssh" % e)
+                    break
                 if deadline is None:
                     deadline = time.monotonic() + HUB_START_WAIT
                     if not self._warm_start_hub(directory, run):
