@@ -407,7 +407,7 @@ class Connection(ConnectionBase):
         self._warm_delegate.set_options(task_keys=task_keys, var_options=var_options, direct=direct)
         if self.get_option("warm_enabled") and not self._warm_delegate.get_option("control_path"):
             key = "\0".join(str(self._warm_delegate.get_option(n)) for n in ("host", "port", "remote_user"))
-            self._warm_delegate.set_option("control_path", "%(directory)s/warm-" + hashlib.sha256(key.encode()).hexdigest()[:20])
+            self._warm_delegate.set_option("control_path", "%(directory)s/" + hashlib.sha256(("warm\0" + key).encode()).hexdigest()[:10])
         self._warm_target_cache = None
 
     def set_become_plugin(self, plugin):

@@ -605,6 +605,13 @@ class RealPluginTests(unittest.TestCase):
         c.set_option("warm_put_max", 5)
         self.assertEqual(c.get_option("warm_put_max"), 5)
 
+    def test_the_default_control_path_is_no_longer_than_the_one_ssh_makes(self):
+        c = self.connection()
+        ours = c._warm_delegate.get_option("control_path")
+        theirs = warm.ssh_connection.Connection._create_control_path("target-a", None, None)
+        self.assertNotEqual(ours, theirs)
+        self.assertEqual(len(ours), len(theirs))
+
     def test_windows_shells_get_the_module_settings_of_ssh_and_no_fast_path(self):
         pc = PlayContext()
         pc.shell = "powershell"
