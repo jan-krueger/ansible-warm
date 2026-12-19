@@ -382,6 +382,182 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
+    fn local_hub(dir: &std::path::Path) -> Hub {
+        use std::os::unix::fs::PermissionsExt;
+        let ssh = dir.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nfor a; do [ \"$a\" = -O ] && exit 0; done\nfor a; do last=$a; done\nexec sh -c \"$last\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Hub::with_ssh(ssh.into_os_string())
+    }
+
+    fn test_config() -> Config {
+        Config {
+            limits: Limits::default(),
+            idle_timeout: Duration::from_secs(60),
+            uid: 0,
+        }
+    }
+
+    const TARGET: &str =
+        r#"{"control_path":"/tmp/cp","host":"h","become_user":null,"become_key":null}"#;
+
+    async fn hello<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(r: &mut R, w: &mut W) {
+        let limits = Limits::default();
+        let hello = br#"{"proto":1,"client":"test","version":"0"}"#;
+        frame::write_frame(w, FrameType::Hello, 0, hello, &limits)
+            .await
+            .unwrap();
+        frame::read_frame(r, &limits).await.unwrap().unwrap();
+    }
+
+    async fn request<W: AsyncWrite + Unpin>(w: &mut W, id: u32, body: &str, stdin: bool) {
+        let limits = Limits::default();
+        frame::write_frame(w, FrameType::Request, id, body.as_bytes(), &limits)
+            .await
+            .unwrap();
+        if stdin {
+            frame::write_frame(w, FrameType::StdinEnd, id, &[], &limits)
+                .await
+                .unwrap();
+        }
+    }
+
+    fn exec(cmd: &str) -> String {
+        format!(
+            r#"{{"op":"exec","target":{TARGET},"cmd":{}}}"#,
+            serde_json::json!(cmd)
+        )
+    }
+
+    #[tokio::test]
+    async fn exec_output_reaches_the_client_in_order_before_the_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = local_hub(dir.path());
+        let cfg = test_config();
+        let (client, server) = tokio::io::duplex(4096);
+        let (mut client_r, mut client_w) = tokio::io::split(client);
+        let (mut server_r, mut server_w) = tokio::io::split(server);
+        let session = async { session(&mut server_r, &mut server_w, &cfg, &hub).await };
+        let driver = async move {
+            let limits = Limits::default();
+            hello(&mut client_r, &mut client_w).await;
+            let stage0 = crate::agent::stage0("python3", crate::agent::AGENT_SOURCE).unwrap();
+            let launch = format!(
+                r#"{{"op":"launch","target":{TARGET},"command":{},"timeout":10}}"#,
+                serde_json::json!(stage0)
+            );
+            request(&mut client_w, 1, &launch, false).await;
+            let f = frame::read_frame(&mut client_r, &limits)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                f.kind,
+                FrameType::Result,
+                "{:?}",
+                String::from_utf8_lossy(&f.body)
+            );
+            request(
+                &mut client_w,
+                2,
+                &exec("head -c 3000000 /dev/zero; echo done >&2"),
+                true,
+            )
+            .await;
+            let (mut out, mut err) = (0usize, Vec::new());
+            loop {
+                tokio::time::sleep(Duration::from_micros(200)).await;
+                let f = frame::read_frame(&mut client_r, &limits)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(f.request, 2);
+                match f.kind {
+                    FrameType::Stdout => out += f.body.len(),
+                    FrameType::Stderr => err.extend_from_slice(&f.body),
+                    FrameType::Result => break,
+                    other => panic!("{other:?}: {}", String::from_utf8_lossy(&f.body)),
+                }
+            }
+            assert_eq!((out, err.as_slice()), (3_000_000, &b"done\n"[..]));
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(session, driver)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_client_leaving_while_output_streams_drops_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = local_hub(dir.path());
+        let cfg = test_config();
+        let limits = Limits::default();
+        {
+            let (client, server) = tokio::io::duplex(4096);
+            let (mut client_r, mut client_w) = tokio::io::split(client);
+            let (mut server_r, mut server_w) = tokio::io::split(server);
+            let session = async { session(&mut server_r, &mut server_w, &cfg, &hub).await };
+            let driver = async move {
+                hello(&mut client_r, &mut client_w).await;
+                let stage0 = crate::agent::stage0("python3", crate::agent::AGENT_SOURCE).unwrap();
+                let launch = format!(
+                    r#"{{"op":"launch","target":{TARGET},"command":{},"timeout":10}}"#,
+                    serde_json::json!(stage0)
+                );
+                request(&mut client_w, 1, &launch, false).await;
+                frame::read_frame(&mut client_r, &limits)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                request(&mut client_w, 2, &exec("head -c 30000000 /dev/zero"), true).await;
+                let f = frame::read_frame(&mut client_r, &limits)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(f.kind, FrameType::Stdout);
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::join!(session, driver)
+            })
+            .await
+            .unwrap();
+            assert!(result.is_ok(), "{result:?}");
+        }
+        let (client, server) = tokio::io::duplex(4096);
+        let (mut client_r, mut client_w) = tokio::io::split(client);
+        let (mut server_r, mut server_w) = tokio::io::split(server);
+        let session = async { session(&mut server_r, &mut server_w, &cfg, &hub).await };
+        let driver = async move {
+            hello(&mut client_r, &mut client_w).await;
+            request(&mut client_w, 3, &exec("echo again"), true).await;
+            let f = frame::read_frame(&mut client_r, &limits)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(f.kind, FrameType::Error);
+            assert!(
+                String::from_utf8_lossy(&f.body).contains("need_launch"),
+                "{:?}",
+                f.body
+            );
+        };
+        let (_result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::select! {
+                r = session => (r, ()),
+                () = driver => (Ok(()), ()),
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn only_the_same_uid_is_authorized() {
         assert!(authorized(1000, 1000));
