@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -274,6 +275,17 @@ class PayloadTests(unittest.TestCase):
         zips = [n for n in os.listdir(self.workdir) if n.endswith(".zip") and n != "cache.zip"]
         self.assertEqual(len(zips), 2)
         self.assertEqual(len(self.agent.cache.verdicts), 4)
+
+    def test_cached_files_are_private_even_with_a_loose_umask(self):
+        old = os.umask(0)
+        try:
+            self.run_payload(build_payload("v1"))
+        finally:
+            os.umask(old)
+        names = os.listdir(self.workdir)
+        self.assertIn("cache.zip", names)
+        for name in names:
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.workdir, name)).st_mode), 0o600, name)
 
     def test_changed_compressed_entry_is_detected(self):
         one = agent_mod.extract_zip(build_payload("v1"))

@@ -381,10 +381,7 @@ class ModuleCache:
     def ensure(self, raw):
         if self.prefix is not None:
             return
-        path = os.path.join(self.workdir, "cache.zip")
-        with open(path, "wb") as f:
-            f.write(raw)
-        self.written[path] = stat_key(path)
+        path = self.write(os.path.join(self.workdir, "cache.zip"), raw)
         self.digests = entry_digests(raw)
         sys.path.insert(0, path)
         try:
@@ -432,16 +429,24 @@ class ModuleCache:
                 return False
         return True
 
+    def write(self, path, raw):
+        fd, tmp = tempfile.mkstemp(dir=self.workdir, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            os.rename(tmp, path)
+        except BaseException:
+            remove_quietly(tmp)
+            raise
+        self.written[path] = stat_key(path)
+        return path
+
     def zip_path(self, raw, digest):
         path = os.path.join(self.workdir, "%s.zip" % digest.hex())
         if path in self.files:
             self.files.remove(path)
         else:
-            fd, tmp = tempfile.mkstemp(dir=self.workdir, suffix=".tmp")
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw)
-            os.rename(tmp, path)
-            self.written[path] = stat_key(path)
+            self.write(path, raw)
             while len(self.files) >= self.keep:
                 old = self.files.pop(0)
                 self.codes.pop(old, None)
