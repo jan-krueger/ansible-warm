@@ -86,6 +86,16 @@ print(json.dumps({
 }))
 """
 
+SHUTDOWN = """import atexit, sys, threading, time
+def late():
+    time.sleep(0.2)
+    print("from-thread")
+    sys.stdout.flush()
+atexit.register(lambda: print("from-atexit"))
+threading.Thread(target=late).start()
+print("from-module")
+"""
+
 FAILING = """import sys
 def boom():
     raise RuntimeError("marker-error")
@@ -171,6 +181,14 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(warm.pop("loader"), expected)
         cold.pop("loader")
         self.assertEqual(warm, cold)
+
+    def test_threads_and_exit_handlers_finish_like_the_interpreter(self):
+        payload = build_custom(SHUTDOWN)
+        self.run_payload(build_payload("v1"))
+        rc, out, err, mode = self.run_payload(payload)
+        self.assertEqual(mode, "warm", err)
+        self.assertEqual((rc, out), vanilla(payload))
+        self.assertEqual(out.decode().split(), ["from-module", "from-thread", "from-atexit"])
 
     def test_uncaught_exceptions_end_like_the_interpreter(self):
         payload = build_custom(FAILING)

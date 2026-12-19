@@ -678,8 +678,7 @@ class Agent:
                 except BaseException:
                     sys.excepthook(*sys.exc_info())
                     status = 1
-                sys.stdout.flush()
-                sys.stderr.flush()
+                finish_child()
             except BaseException:
                 try:
                     import traceback
@@ -784,6 +783,26 @@ def same_interpreter(a, b):
         return os.path.realpath(a) == os.path.realpath(b) and venv_config(a) == venv_config(b)
     except Exception:
         return False
+
+
+def finish_child():
+    threading = sys.modules.get("threading")
+    if threading is not None:
+        try:
+            threading._shutdown()
+        except BaseException:
+            pass
+    try:
+        import atexit
+        atexit._run_exitfuncs()
+    except BaseException:
+        pass
+    for stream in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+        try:
+            if stream is not None:
+                stream.flush()
+        except BaseException:
+            pass
 
 
 def run_shell(executable, cmd, stdin):
