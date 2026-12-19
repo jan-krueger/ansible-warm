@@ -220,11 +220,8 @@ pub fn encode(payload: &[u8], known: &HashSet<String>, mut budget: usize) -> Opt
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn python_payload(value: &str) -> Vec<u8> {
-        let script = r##"
+pub(crate) fn python_payload(value: &str) -> Vec<u8> {
+    let script = r##"
 import base64, hashlib, io, sys, zipfile
 buf = io.BytesIO()
 with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -234,13 +231,17 @@ with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
     z.writestr("ansible/modules/probe.py", noise(sys.argv[1]))
 sys.stdout.write("#!/usr/bin/python3\nprefix\n_ansiballz_main(\nzip_data='%s',\n)\n" % base64.b64encode(buf.getvalue()).decode())
 "##;
-        let out = std::process::Command::new("python3")
-            .args(["-c", script, value])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        out.stdout
-    }
+    let out = std::process::Command::new("python3")
+        .args(["-c", script, value])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    out.stdout
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn locate_needs_exactly_one_zip_line() {

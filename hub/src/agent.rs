@@ -719,6 +719,13 @@ impl Agent {
                 if let Some(h) = header.as_object_mut() {
                     h.insert("dedup".into(), enc.spec);
                 }
+                if !self.fits_json_frame(&header) {
+                    log_debug!("exec header too large with dedup, sending in full");
+                    if let Some(h) = header.as_object_mut() {
+                        h.remove("dedup");
+                    }
+                    return self.call(&header, Some(stdin)).await;
+                }
                 match self.call(&header, Some(&enc.stdin)).await {
                     Ok(mut out) => {
                         out.encode_ms = encode_ms;
@@ -746,6 +753,11 @@ impl Agent {
             }
         }
         self.call(&header, Some(stdin)).await
+    }
+
+    fn fits_json_frame(&self, header: &serde_json::Value) -> bool {
+        json::encode(header)
+            .is_ok_and(|body| u32::try_from(body.len()).is_ok_and(|len| len <= self.limits.json))
     }
 
     pub async fn put(
@@ -1276,6 +1288,31 @@ mod tests {
             .unwrap();
         assert_eq!(out.stdout, b"plain\n");
         assert_eq!(out.result.mode.as_deref(), Some("shell"));
+    }
+
+    #[tokio::test]
+    async fn dedup_is_dropped_when_it_would_overflow_the_exec_header() {
+        let mut agent = start().await;
+        let exe = agent.hello.executable.clone();
+        let payload = crate::dedup::python_payload("a");
+        let mut env = BTreeMap::from([("FILL".to_string(), String::new())]);
+        let header = |env: &BTreeMap<String, String>| {
+            serde_json::json!({
+                "op": "exec", "cmd": exe, "python": exe, "executable": null,
+                "env": env, "tty": false, "term": null, "become": false,
+            })
+        };
+        let base = json::encode(&header(&env)).unwrap().len();
+        let limit = usize::try_from(agent.limits.json).unwrap();
+        env.insert("FILL".into(), "x".repeat(limit - base - 16));
+        assert!(agent.fits_json_frame(&header(&env)));
+        let out = agent
+            .exec(&exe, Some(&exe), None, Some(&env), None, &payload)
+            .await
+            .unwrap();
+        assert_eq!(out.sent, payload.len());
+        assert!(agent.known.is_empty());
+        agent.ping().await.unwrap();
     }
 
     #[tokio::test]
