@@ -881,9 +881,6 @@ class Agent:
                     size += len(body)
                 f.flush()
                 timing["receive"] = elapsed_ms(started)
-                started = time.monotonic()
-                os.fsync(f.fileno())
-                timing["fsync"] = elapsed_ms(started)
         except OSError as e:
             for _ in chunks:
                 pass

@@ -1188,7 +1188,7 @@ mod tests {
         let r = agent.put(path_s, &data, Some(0o640)).await.unwrap();
         assert_eq!(r.size, Some(data.len() as u64));
         let timing = r.timing.unwrap();
-        assert!(timing.contains_key("receive") && timing.contains_key("fsync"));
+        assert!(timing.contains_key("receive"));
         assert_eq!(std::fs::read(&path).unwrap(), data);
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let umask = rustix::process::umask(rustix::fs::Mode::empty());
