@@ -1052,6 +1052,8 @@ def run_tty(executable, cmd, term, env=None):
     try:
         name = os.ttyname(slave)
         env = dict(os.environ if env is None else env)
+        if "SSH_CONNECTION" in env:
+            env.setdefault("SSH_TTY", name)
         if term:
             env["TERM"] = term
         pid = os.fork()

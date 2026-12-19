@@ -179,6 +179,20 @@ class PayloadTests(unittest.TestCase):
             self.assertEqual(seen_by_shell, "unset", line)
         self.assertEqual(len(list(filter(None, out))), 2)
 
+    def test_tty_commands_see_ssh_tty_like_an_ssh_session_with_a_tty(self):
+        script = 'echo "${SSH_TTY-unset}"; tty'
+        base = {"PATH": os.environ["PATH"]}
+        rc, out, _ = agent_mod.run_tty("/bin/sh", script, None, dict(base, SSH_CONNECTION="a 1 b 22"))
+        seen, tty = out.decode().split()
+        self.assertEqual((rc, seen), (0, tty))
+        self.assertTrue(tty.startswith("/dev/"), tty)
+        rc, out, _ = agent_mod.run_tty("/bin/sh", script, None, base)
+        self.assertEqual(out.decode().split()[0], "unset")
+        rc, out, _ = agent_mod.run_tty("/bin/sh", script, None, dict(base, SSH_CONNECTION="a", SSH_TTY="mine"))
+        self.assertEqual(out.decode().split()[0], "mine")
+        rc, out, _ = agent_mod.run_shell("/bin/sh", script, b"", dict(base, SSH_CONNECTION="a 1 b 22"))
+        self.assertEqual(out.decode().split()[0], "unset")
+
     def test_module_stdio_and_main_match_vanilla(self):
         module = (
             "import json, os, sys\n"
