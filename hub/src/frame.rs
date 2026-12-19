@@ -16,7 +16,6 @@ pub enum FrameType {
     Stderr,
     Result,
     Error,
-    Cancel,
     Ping,
     Pong,
 }
@@ -39,7 +38,6 @@ impl FrameType {
             6 => Self::Stderr,
             7 => Self::Result,
             8 => Self::Error,
-            9 => Self::Cancel,
             10 => Self::Ping,
             11 => Self::Pong,
             _ => return None,
@@ -56,7 +54,6 @@ impl FrameType {
             Self::Stderr => 6,
             Self::Result => 7,
             Self::Error => 8,
-            Self::Cancel => 9,
             Self::Ping => 10,
             Self::Pong => 11,
         }
@@ -66,7 +63,7 @@ impl FrameType {
         match self {
             Self::Hello | Self::Request | Self::Result | Self::Error => BodyKind::Json,
             Self::Stdin | Self::Stdout | Self::Stderr => BodyKind::Data,
-            Self::StdinEnd | Self::Cancel | Self::Ping | Self::Pong => BodyKind::Empty,
+            Self::StdinEnd | Self::Ping | Self::Pong => BodyKind::Empty,
         }
     }
 
@@ -287,7 +284,8 @@ mod tests {
     #[tokio::test]
     async fn roundtrip_every_type() {
         let limits = Limits::default();
-        for t in 1..=11u8 {
+        assert!(FrameType::from_u8(9).is_none());
+        for t in (1..=8u8).chain(10..=11) {
             let kind = FrameType::from_u8(t).unwrap();
             let request = if kind.is_connection_level() { 0 } else { 7 };
             let body: &[u8] = match kind.body_kind() {

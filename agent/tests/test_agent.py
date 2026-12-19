@@ -899,6 +899,8 @@ class ChannelTests(unittest.TestCase):
         self.assertRaises(agent_mod.ProtocolError, ch.recv)
         ch = agent_mod.Channel(io.BytesIO(b"\x00\x00\x00\x05\x0c\x00\x00\x00\x00"), io.BytesIO())
         self.assertRaises(agent_mod.ProtocolError, ch.recv)
+        ch = agent_mod.Channel(io.BytesIO(b"\x00\x00\x00\x05\x09\x00\x00\x00\x01"), io.BytesIO())
+        self.assertRaises(agent_mod.ProtocolError, ch.recv)
         ch = agent_mod.Channel(io.BytesIO(b"\x00\x00\x00\x06\x0a\x00\x00\x00\x00x"), io.BytesIO())
         self.assertRaises(agent_mod.ProtocolError, ch.recv)
         ch = agent_mod.Channel(io.BytesIO(b"\x00\x00\x00\x07\x02\x00\x00\x00\x00{}"), io.BytesIO())

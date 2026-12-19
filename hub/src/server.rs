@@ -251,7 +251,7 @@ where
                 send_reply(writer, f.request, reply, limits).await?;
             }
             FrameType::Hello => return Err(ConnError::Protocol("HELLO sent twice")),
-            FrameType::Stdin | FrameType::StdinEnd | FrameType::Cancel => {
+            FrameType::Stdin | FrameType::StdinEnd => {
                 return Err(ConnError::Protocol("frame for an unknown request"));
             }
             FrameType::Stdout

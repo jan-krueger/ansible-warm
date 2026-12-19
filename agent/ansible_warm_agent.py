@@ -21,10 +21,11 @@ PROTO = 1
 VERSION = "0.1.0"
 CAPABILITIES = ["exec", "put", "dedup"]
 
-HELLO, REQUEST, STDIN, STDIN_END, STDOUT, STDERR, RESULT, ERROR, CANCEL, PING, PONG = range(1, 12)
+HELLO, REQUEST, STDIN, STDIN_END, STDOUT, STDERR, RESULT, ERROR = range(1, 9)
+PING, PONG = 10, 11
 JSON_TYPES = (HELLO, REQUEST, RESULT, ERROR)
 DATA_TYPES = (STDIN, STDOUT, STDERR)
-EMPTY_TYPES = (STDIN_END, CANCEL, PING, PONG)
+EMPTY_TYPES = (STDIN_END, PING, PONG)
 CONNECTION_TYPES = (HELLO, PING, PONG)
 
 ZIP_FILES = 16
@@ -611,8 +612,6 @@ class Agent:
                 return
             if kind == PING:
                 self.ch.send(PONG, 0)
-                continue
-            if kind == CANCEL:
                 continue
             if kind != REQUEST:
                 raise ProtocolError("unexpected frame type %d" % kind)
