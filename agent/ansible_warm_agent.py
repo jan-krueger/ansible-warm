@@ -143,12 +143,35 @@ def close_inherited_fds():
                 pass
 
 
-def wait_status(status):
+def wait_status(status, executable="/bin/sh", python=None):
     if os.WIFEXITED(status):
-        return os.WEXITSTATUS(status)
+        return os.WEXITSTATUS(status), b""
     if os.WIFSIGNALED(status):
-        return -os.WTERMSIG(status)
-    return 255
+        sig = os.WTERMSIG(status)
+        return 128 + sig, shell_signal_note(executable, python or sys.executable, sig, os.WCOREDUMP(status))
+    return 255, b""
+
+
+SELF_KILL = """import os, resource, signal
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+try:
+    signal.signal(%d, signal.SIG_DFL)
+except Exception:
+    pass
+os.kill(os.getpid(), %d)
+"""
+
+
+def shell_signal_note(executable, python, sig, core):
+    try:
+        proc = subprocess.run([executable, "-c", "%s && sleep 0" % python], input=(SELF_KILL % (sig, sig)).encode(),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=5)
+    except Exception:
+        return b""
+    note = proc.stderr
+    if core and note.endswith(b"\n") and b"core dumped" not in note:
+        note = note[:-1] + b" (core dumped)\n"
+    return note
 
 
 def drain(fds):
@@ -570,7 +593,7 @@ class Agent:
         else:
             raw = None
         if raw is not None:
-            rc, out, err, mode = self.run_payload(stdin, raw, timing)
+            rc, out, err, mode = self.run_payload(stdin, raw, timing, executable, python)
             if self.audit:
                 self.log("exec mode=%s module=%s rc=%d" % (mode, module_name(stdin) or "?", rc))
         else:
@@ -632,7 +655,7 @@ class Agent:
             raise DedupMismatch("payload hash mismatch")
         return payload, raw
 
-    def run_payload(self, payload, raw, timing):
+    def run_payload(self, payload, raw, timing, executable="/bin/sh", python=None):
         started = time.monotonic()
         zip_path = self.cache.prepare(raw)
         code = compile(payload, "/tmp/ansiballz.py", "exec")
@@ -698,7 +721,8 @@ class Agent:
             timing["child_prepare"] = float(prepared)
         except ValueError:
             pass
-        return wait_status(status), out, err, mode or "failed"
+        rc, note = wait_status(status, executable, python)
+        return rc, out, err + note, mode or "failed"
 
     def op_put(self, request, header):
         path = header.get("path")

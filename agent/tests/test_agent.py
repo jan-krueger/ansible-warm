@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -120,11 +121,11 @@ class PayloadTests(unittest.TestCase):
         for name in [n for n in sys.modules if n == "ansible" or n.startswith("ansible.")]:
             del sys.modules[name]
 
-    def run_payload(self, payload):
+    def run_payload(self, payload, executable="/bin/sh"):
         raw = agent_mod.extract_zip(payload)
         self.assertIsNotNone(raw)
         self.timing = {}
-        return self.agent.run_payload(payload, raw, self.timing)
+        return self.agent.run_payload(payload, raw, self.timing, executable, sys.executable)
 
     def test_warm_run_matches_vanilla(self):
         payload = build_payload("v1")
@@ -189,6 +190,23 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(mode, "warm", err)
         self.assertEqual((rc, out), vanilla(payload))
         self.assertEqual(out.decode().split(), ["from-module", "from-thread", "from-atexit"])
+
+    def test_killed_modules_report_like_the_shell(self):
+        self.run_payload(build_payload("v1"))
+        shells = [sh for sh in ("/bin/sh", "/bin/bash") if os.path.exists(sh)]
+        for shell in shells:
+            for sig in (9, 15, 1, 2):
+                reset = "signal.signal(%d, signal.SIG_DFL)\n" % sig if sig in (1, 2) else ""
+                payload = build_custom("import os, signal\n%sos.kill(os.getpid(), %d)\n" % (reset, sig))
+                rc, out, err, mode = self.run_payload(payload, shell)
+                self.assertEqual(mode, "warm", err)
+                expected = subprocess.run([shell, "-c", "%s && sleep 0" % sys.executable], input=payload,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                pid = re.compile(rb"line 1: +\d+ ")
+                self.assertEqual((rc, out, pid.sub(b"line 1: N ", err)),
+                                 (expected.returncode, expected.stdout, pid.sub(b"line 1: N ", expected.stderr)),
+                                 (shell, sig))
+                self.assertEqual(rc, 128 + sig)
 
     def test_uncaught_exceptions_end_like_the_interpreter(self):
         payload = build_custom(FAILING)
