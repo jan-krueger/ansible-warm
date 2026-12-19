@@ -1095,7 +1095,6 @@ pub mod fuzz {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn local(interpreter: &str, source: &[u8]) -> Vec<OsString> {
         vec![
@@ -1331,16 +1330,17 @@ mod tests {
         let timing = r.timing.unwrap();
         assert!(timing.contains_key("receive"));
         assert_eq!(std::fs::read(&path).unwrap(), data);
-        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        let umask = rustix::process::umask(rustix::fs::Mode::empty());
+        use rustix::fs::Mode;
+        let mode = |p: &std::path::Path| Mode::from_raw_mode(rustix::fs::stat(p).unwrap().st_mode);
+        let umask = rustix::process::umask(Mode::empty());
         rustix::process::umask(umask);
-        assert_eq!(mode(&path), 0o640 & !umask.bits());
+        assert_eq!(mode(&path), Mode::from_raw_mode(0o640) & !umask);
         let other = dir.path().join("other");
         agent
             .put(other.to_str().unwrap(), b"x", None)
             .await
             .unwrap();
-        assert_eq!(mode(&other), 0o666 & !umask.bits());
+        assert_eq!(mode(&other), Mode::from_raw_mode(0o666) & !umask);
     }
 
     #[tokio::test]

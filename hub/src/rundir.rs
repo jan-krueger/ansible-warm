@@ -69,8 +69,8 @@ pub fn claim(dir: &Path, run: u32, uid: u32) -> io::Result<Claim> {
                 Ok(()) => break,
                 Err(Errno::WOULDBLOCK) => {
                     let opened = rustix::fs::fstat(&fd)?;
-                    let at_path = fs::symlink_metadata(&lock_path)
-                        .is_ok_and(|m| (m.dev(), m.ino()) == (opened.st_dev, opened.st_ino));
+                    let at_path = rustix::fs::lstat(&lock_path)
+                        .is_ok_and(|m| (m.st_dev, m.st_ino) == (opened.st_dev, opened.st_ino));
                     if !at_path {
                         continue 'attempts;
                     }
