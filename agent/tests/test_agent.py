@@ -189,7 +189,8 @@ class PayloadTests(unittest.TestCase):
             "os.write(2, b'err-fd\\n')\n"
             "print(json.dumps([os.environ['PROBE_MAIN'], sys.stdout.encoding, sys.stdout.errors, sys.stdin.errors,\n"
             "                  sys.stdout.line_buffering, sys.stderr.line_buffering, sys.stdout is sys.__stdout__,\n"
-            "                  type(sys.stdout.buffer).__name__]))\n"
+            "                  type(sys.stdout.buffer).__name__, __import__('stat').S_IFMT(os.fstat(0).st_mode),\n"
+            "                  sys.stdin.read()]))\n"
         )
         payload = build_custom(module).replace(
             b"        sys.path.insert(0, p)\n",
