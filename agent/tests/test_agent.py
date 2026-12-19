@@ -251,10 +251,13 @@ class PayloadTests(unittest.TestCase):
         agent_mod.stop_on_signals()
         self.addCleanup(agent_mod.restore_signals)
         payload = build_custom("import os, signal\nprint('before')\nos.kill(os.getpid(), signal.SIGTERM)\n")
-        result, out, _ = self.exec_op({"cmd": sys.executable, "python": sys.executable}, payload)
-        self.assertEqual(result["mode"], "warm")
-        proc = subprocess.run(["/bin/sh", "-c", sys.executable], input=payload, stdout=subprocess.PIPE)
-        self.assertEqual((result["rc"], out), (proc.returncode, proc.stdout))
+        for shell in [sh for sh in ("/bin/sh", "/bin/bash") if os.path.exists(sh)]:
+            result, out, _ = self.exec_op({"cmd": sys.executable, "python": sys.executable, "executable": shell},
+                                          payload)
+            self.assertEqual(result["mode"], "warm")
+            proc = subprocess.run([shell, "-c", "%s && sleep 0" % sys.executable], input=payload,
+                                  stdout=subprocess.PIPE)
+            self.assertEqual((result["rc"], out), (proc.returncode, proc.stdout), shell)
 
     def test_module_tracebacks_match_vanilla(self):
         payload = build_custom(FAILING)
