@@ -540,6 +540,7 @@ impl Agent {
         cmd: &str,
         python: Option<&str>,
         executable: Option<&str>,
+        env: Option<&BTreeMap<String, String>>,
         stdin: &[u8],
     ) -> Result<Output, AgentError> {
         let mut header = serde_json::json!({
@@ -547,6 +548,7 @@ impl Agent {
             "cmd": cmd,
             "python": python,
             "executable": executable,
+            "env": env,
         });
         if python.is_some() && self.hello.capabilities.iter().any(|c| c == "dedup") {
             let budget = dedup::STORE_LIMIT.saturating_sub(self.known_bytes);
@@ -868,7 +870,7 @@ mod tests {
     async fn exec_passes_stdin_and_returns_output_and_rc() {
         let mut agent = start().await;
         let out = agent
-            .exec("cat; echo err >&2; exit 3", None, None, b"hello")
+            .exec("cat; echo err >&2; exit 3", None, None, None, b"hello")
             .await
             .unwrap();
         assert_eq!(out.stdout, b"hello");
@@ -878,7 +880,10 @@ mod tests {
         assert_eq!(out.sent, 5);
         let timing = out.result.timing.unwrap();
         assert!(timing.get("run").is_some_and(|ms| *ms >= 0.0), "{timing:?}");
-        let out = agent.exec("printf ok", None, None, b"").await.unwrap();
+        let out = agent
+            .exec("printf ok", None, None, None, b"")
+            .await
+            .unwrap();
         assert_eq!(
             (out.stdout.as_slice(), out.result.rc),
             (&b"ok"[..], Some(0))
@@ -893,6 +898,7 @@ mod tests {
             .exec(
                 &exe,
                 Some(&exe),
+                None,
                 None,
                 b"#!/usr/bin/python3\nprint('plain')\n",
             )
@@ -951,7 +957,7 @@ mod tests {
     #[tokio::test]
     async fn an_abandoned_call_leaves_the_agent_broken() {
         let mut agent = start().await;
-        let call = agent.exec("sleep 5", None, None, b"");
+        let call = agent.exec("sleep 5", None, None, None, b"");
         assert!(
             tokio::time::timeout(Duration::from_millis(200), call)
                 .await
@@ -959,7 +965,7 @@ mod tests {
         );
         assert!(agent.is_broken());
         assert!(matches!(
-            agent.exec("true", None, None, b"").await,
+            agent.exec("true", None, None, None, b"").await,
             Err(AgentError::Broken)
         ));
     }
@@ -973,7 +979,12 @@ mod tests {
         assert!(matches!(e, AgentError::Remote { .. }), "{e}");
         agent.ping().await.unwrap();
         assert_eq!(
-            agent.exec("true", None, None, b"").await.unwrap().result.rc,
+            agent
+                .exec("true", None, None, None, b"")
+                .await
+                .unwrap()
+                .result
+                .rc,
             Some(0)
         );
     }
@@ -1127,7 +1138,11 @@ exit 1
         assert_eq!(answers, b"good\n");
         agent.ping().await.unwrap();
         assert_eq!(
-            agent.exec("echo ok", None, None, b"").await.unwrap().stdout,
+            agent
+                .exec("echo ok", None, None, None, b"")
+                .await
+                .unwrap()
+                .stdout,
             b"ok\n"
         );
     }

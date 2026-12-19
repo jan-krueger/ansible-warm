@@ -54,6 +54,7 @@ import hmac
 import json
 import multiprocessing
 import os
+import re
 import shlex
 import socket
 import stat
@@ -129,6 +130,25 @@ class HubError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+
+
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+def _split_env(shell, cmd):
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        return None, cmd
+    env = {}
+    for word in words[:-1]:
+        name, sep, value = word.partition("=")
+        if not sep or not ENV_NAME.match(name) or name in env:
+            return None, cmd
+        env[name] = value
+    if not env or "=" in words[-1] or shell.env_prefix(**env) + " " + words[-1] != cmd:
+        return None, cmd
+    return env, words[-1]
 
 
 class HubClient:
@@ -495,14 +515,18 @@ class Connection(ConnectionBase):
             target = self._warm_target(client, become_user, become_key)
             if target is None:
                 return None
-            payload_is_python = in_data is not None and self._warm_agent_python(inner) == inner
+            env, command = _split_env(self._shell, inner) if in_data is not None else (None, inner)
+            payload_is_python = in_data is not None and self._warm_agent_python(command) == command
+            python = command if payload_is_python else None
             request = {
                 "op": "exec",
                 "target": target,
                 "cmd": inner,
-                "python": inner if payload_is_python else None,
+                "python": python,
                 "executable": executable,
             }
+            if env and python:
+                request["env"] = env
             started = time.monotonic()
             try:
                 result, out, err = client.call(request, in_data or b"")
@@ -511,7 +535,7 @@ class Connection(ConnectionBase):
                     raise
                 if e.code == "agent_retired":
                     display.vvv("ansible-warm: restarting the agent: %s" % e, host=self._warm_host())
-                self._warm_launch(client, target, inner if payload_is_python else None)
+                self._warm_launch(client, target, python)
                 started = time.monotonic()
                 result, out, err = client.call(request, in_data or b"")
             display.vvvv("ansible-warm: exec mode=%s rc=%s total=%s age=%s pre=%s %s" % (

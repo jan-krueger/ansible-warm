@@ -570,6 +570,9 @@ class Agent:
             self.log("agent retiring: %s changed" % changed)
             raise Stale("%s changed since the agent started" % changed)
         python = header.get("python")
+        env = header.get("env")
+        if not valid_env(env):
+            raise OpError("invalid env")
         spec = header.get("dedup")
         timing = {}
         if request_started is not None:
@@ -587,13 +590,13 @@ class Agent:
         executable = header.get("executable") or "/bin/sh"
         if not isinstance(executable, str) or not os.path.isabs(executable):
             raise OpError("executable must be an absolute path")
-        if isinstance(python, str) and stdin.startswith(b"#!") and same_interpreter(python, sys.executable):
+        if isinstance(python, str) and warm_env(env) and stdin.startswith(b"#!") and same_interpreter(python, sys.executable):
             if raw is None or not valid_zip(raw):
                 raw = extract_zip(stdin)
         else:
             raw = None
         if raw is not None:
-            rc, out, err, mode = self.run_payload(stdin, raw, timing, executable, python)
+            rc, out, err, mode = self.run_payload(stdin, raw, timing, executable, python, env)
             if self.audit:
                 self.log("exec mode=%s module=%s rc=%d" % (mode, module_name(stdin) or "?", rc))
         else:
@@ -655,7 +658,7 @@ class Agent:
             raise DedupMismatch("payload hash mismatch")
         return payload, raw
 
-    def run_payload(self, payload, raw, timing, executable="/bin/sh", python=None):
+    def run_payload(self, payload, raw, timing, executable="/bin/sh", python=None, env=None):
         started = time.monotonic()
         zip_path = self.cache.prepare(raw)
         code = compile(payload, "/tmp/ansiballz.py", "exec")
@@ -670,6 +673,8 @@ class Agent:
         if pid == 0:
             status = 70
             try:
+                if env:
+                    os.environ.update(env)
                 os.close(out_r)
                 os.close(err_r)
                 os.close(mode_r)
@@ -806,6 +811,22 @@ def venv_config(python):
         if os.path.isfile(path):
             return os.path.realpath(path)
     return None
+
+
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+STARTUP_ENV = frozenset(("HOME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP", "TMP", "LOCPATH", "GCONV_PATH", "NLSPATH"))
+STARTUP_ENV_PREFIXES = ("PYTHON", "LC_", "LD_", "MALLOC_", "GLIBC_")
+
+
+def valid_env(env):
+    if env is None:
+        return True
+    return isinstance(env, dict) and all(
+        isinstance(k, str) and isinstance(v, str) and ENV_NAME.match(k) and "\0" not in v for k, v in env.items())
+
+
+def warm_env(env):
+    return not env or not any(k in STARTUP_ENV or k.startswith(STARTUP_ENV_PREFIXES) for k in env)
 
 
 def same_interpreter(a, b):

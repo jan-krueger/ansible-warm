@@ -245,6 +245,23 @@ class ControlPathTests(unittest.TestCase):
         self.assertEqual(target["control_path"], os.path.join(base, "web1-ops"))
 
 
+class SplitEnvTests(unittest.TestCase):
+    def setUp(self):
+        from ansible.plugins.loader import shell_loader
+        self.shell = shell_loader.get("sh")
+
+    def test_ansible_env_prefix_is_split_into_variables_and_interpreter(self):
+        env = {"http_proxy": "http://p:3128", "ODD": "it's $HOME `x` \"q\" \\ \n end", "EMPTY": ""}
+        cmd = self.shell.env_prefix(**env) + " /usr/bin/python3"
+        self.assertEqual(warm._split_env(self.shell, cmd), (env, "/usr/bin/python3"))
+
+    def test_anything_else_stays_one_command(self):
+        for cmd in ("/usr/bin/python3", "A=1 B=2", "A=$(id) /usr/bin/python3", "A=1 /usr/bin/python3 -u",
+                    "A=1  /usr/bin/python3", "1A=x /usr/bin/python3", "A=1 A=2 /usr/bin/python3",
+                    "A=\"x\" /usr/bin/python3", "A='x /usr/bin/python3", "cd /tmp; A=1 /usr/bin/python3"):
+            self.assertEqual(warm._split_env(self.shell, cmd), (None, cmd), cmd)
+
+
 class Stub:
     def _warm_host(self):
         return "web1"

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -16,6 +16,8 @@ pub const MAX_STDIN: usize = 64 * 1024 * 1024;
 const MAX_PATH: usize = 4096;
 const MAX_SSH_ARGS: usize = 128;
 const MAX_CONTROL_PATH: usize = 107;
+const MAX_ENV: usize = 1024;
+const MAX_ENV_BYTES: usize = 1024 * 1024;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_LAUNCH_TIMEOUT: u64 = 30;
 const MAX_LAUNCH_TIMEOUT: u64 = 300;
@@ -49,6 +51,8 @@ pub enum ClientRequest {
         cmd: String,
         python: Option<String>,
         executable: Option<String>,
+        #[serde(default)]
+        env: Option<BTreeMap<String, String>>,
     },
     Resolve {
         args: Vec<String>,
@@ -190,7 +194,11 @@ impl Hub {
                 cmd,
                 python,
                 executable,
+                env,
             } => {
+                if let Err(r) = check_env(env.as_ref(), python.is_some()) {
+                    return r;
+                }
                 if executable
                     .as_deref()
                     .is_some_and(|e| !agent::valid_interpreter(e) || !e.starts_with('/'))
@@ -206,7 +214,13 @@ impl Hub {
                 };
                 let started = Instant::now();
                 let result = agent
-                    .exec(&cmd, python.as_deref(), executable.as_deref(), stdin)
+                    .exec(
+                        &cmd,
+                        python.as_deref(),
+                        executable.as_deref(),
+                        env.as_ref(),
+                        stdin,
+                    )
                     .await;
                 let hub_ms = elapsed_ms(started);
                 settle(
@@ -563,6 +577,31 @@ pub fn check_target(target: &Target) -> Result<(), String> {
     Ok(())
 }
 
+fn check_env(env: Option<&BTreeMap<String, String>>, python: bool) -> Result<(), Reply> {
+    let Some(env) = env else {
+        return Ok(());
+    };
+    let invalid = |m: &str| Err(Reply::failed(ErrorCode::InvalidRequest, m));
+    if !python {
+        return invalid("env needs python");
+    }
+    if env.len() > MAX_ENV
+        || env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > MAX_ENV_BYTES
+    {
+        return invalid("env too large");
+    }
+    let name = |k: &str| {
+        k.bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+            && !k.is_empty()
+    };
+    if env.iter().any(|(k, v)| !name(k) || v.contains('\0')) {
+        return invalid("invalid env");
+    }
+    Ok(())
+}
+
 fn check_remote_path(path: &str) -> Result<(), Reply> {
     if path.starts_with('/') && path.len() <= MAX_PATH && !path.contains('\0') {
         Ok(())
@@ -686,8 +725,52 @@ mod tests {
             cmd: "true".into(),
             python: None,
             executable: None,
+            env: None,
         };
         match hub.handle(req, b"").await {
+            Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::NeedLaunch),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_env_is_checked_before_anything_else() {
+        let env = |pairs: &[(&str, &str)]| {
+            Some(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            )
+        };
+        let cases = [
+            (Some("python3"), env(&[("1X", "v")])),
+            (Some("python3"), env(&[("A-B", "v")])),
+            (Some("python3"), env(&[("", "v")])),
+            (Some("python3"), env(&[("A", "v\0w")])),
+            (None, env(&[("A", "v")])),
+        ];
+        for (python, env) in cases {
+            let req = ClientRequest::Exec {
+                target: target(),
+                cmd: "true".into(),
+                python: python.map(String::from),
+                executable: None,
+                env,
+            };
+            match Hub::new().handle(req, b"").await {
+                Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
+                other => panic!("{other:?}"),
+            }
+        }
+        let req = ClientRequest::Exec {
+            target: target(),
+            cmd: "true".into(),
+            python: Some("python3".into()),
+            executable: None,
+            env: env(&[("http_proxy", "http://p:3128"), ("_A1", "it's")]),
+        };
+        match Hub::new().handle(req, b"").await {
             Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::NeedLaunch),
             other => panic!("{other:?}"),
         }
@@ -754,13 +837,21 @@ mod tests {
             .unwrap();
         let mut guard = Arc::new(AsyncMutex::new(Some(started))).lock_owned().await;
         let ok = |out: agent::Output| Reply::ok(json!({ "rc": out.result.rc }));
-        let first = guard.as_mut().unwrap().exec("true", None, None, b"").await;
+        let first = guard
+            .as_mut()
+            .unwrap()
+            .exec("true", None, None, None, b"")
+            .await;
         assert!(matches!(
             settle(&mut guard, &target(), first.map(ok)),
             Reply::Done { .. }
         ));
         std::fs::write(dir.path().join("installed.py"), "").unwrap();
-        let second = guard.as_mut().unwrap().exec("true", None, None, b"").await;
+        let second = guard
+            .as_mut()
+            .unwrap()
+            .exec("true", None, None, None, b"")
+            .await;
         match settle(&mut guard, &target(), second.map(ok)) {
             Reply::Failed { code, message } => {
                 assert_eq!(code, ErrorCode::AgentRetired);

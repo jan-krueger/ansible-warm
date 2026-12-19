@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -126,6 +127,43 @@ class PayloadTests(unittest.TestCase):
         self.assertIsNotNone(raw)
         self.timing = {}
         return self.agent.run_payload(payload, raw, self.timing, executable, sys.executable)
+
+    def exec_op(self, header, payload):
+        sent = io.BytesIO()
+        self.agent.ch = agent_mod.Channel(io.BytesIO(), sent)
+        self.agent.op_exec(1, header, payload)
+        reader = agent_mod.Channel(io.BytesIO(sent.getvalue()), io.BytesIO())
+        streams = {agent_mod.STDOUT: b"", agent_mod.STDERR: b""}
+        while True:
+            kind, _, body = reader.recv()
+            if kind == agent_mod.RESULT:
+                return json.loads(body.decode()), streams[agent_mod.STDOUT], streams[agent_mod.STDERR]
+            streams[kind] += body
+
+    def test_task_environment_reaches_the_module_like_the_shell_prefix(self):
+        self.run_payload(build_payload("v1"))
+        module = "import os\nfor k in ('http_proxy', 'ODD', 'PATH', 'LANG', 'PYTHONDONTWRITEBYTECODE'):\n    print(k, os.environ.get(k))\n"
+        payload = build_custom(module)
+        odd = "it's $HOME `x` \"q\" \\ \n end"
+        cases = (
+            ({"http_proxy": "http://proxy:3128", "ODD": odd, "PATH": "/opt/x:" + os.environ["PATH"]}, "warm"),
+            ({"http_proxy": "http://proxy:3128", "LANG": "C"}, "shell"),
+            ({"PYTHONDONTWRITEBYTECODE": "1"}, "shell"),
+        )
+        for env, mode in cases:
+            cmd = " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in env.items()) + " " + sys.executable
+            header = {"cmd": cmd, "python": sys.executable, "env": env}
+            result, out, err = self.exec_op(header, payload)
+            expected = subprocess.run(["/bin/sh", "-c", cmd], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual((result["rc"], out, err), (expected.returncode, expected.stdout, expected.stderr), env)
+            self.assertEqual(result["mode"], mode, env)
+            self.assertIn(b"http_proxy " + (b"http://proxy:3128" if "http_proxy" in env else b"None"), out)
+            self.assertNotIn("ODD", os.environ)
+
+    def test_invalid_environment_is_refused(self):
+        for env in ({"1A": "x"}, {"A-B": "x"}, {"A": "x\0y"}, {"A": 1}, ["A=x"]):
+            with self.assertRaises(agent_mod.OpError):
+                self.exec_op({"cmd": "true", "python": sys.executable, "env": env}, build_payload("v1"))
 
     def test_warm_run_matches_vanilla(self):
         payload = build_payload("v1")
