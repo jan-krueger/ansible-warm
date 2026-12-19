@@ -17,8 +17,11 @@ const EOCD_LEN: usize = 22;
 const CENTRAL_LEN: usize = 46;
 const LOCAL_LEN: usize = 30;
 
-const LINE_FORMS: &[(&[u8], &[u8])] =
-    &[(b"zip_data='", b"',"), (b"    ZIPDATA = \"\"\"", b"\"\"\"")];
+const LINE_FORMS: &[(&[u8], &[u8])] = &[
+    (b"zip_data='", b"',"),
+    (b"    ZIPDATA = \"\"\"", b"\"\"\""),
+    (b"    ZIPDATA = '", b"'"),
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Located {
@@ -253,6 +256,8 @@ mod tests {
         assert_eq!(locate_zip(&twice), None);
         assert_eq!(locate_zip(b"zip_data='!!',\n"), None);
         assert!(locate_zip(b"    ZIPDATA = \"\"\"QUJD\"\"\"\n").is_some());
+        assert!(locate_zip(b"    ZIPDATA = 'QUJD'\n").is_some());
+        assert_eq!(locate_zip(b"    ZIPDATA = 'QUJD\"\n"), None);
     }
 
     #[test]
