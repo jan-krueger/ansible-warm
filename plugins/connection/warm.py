@@ -466,7 +466,14 @@ class Connection(ConnectionBase):
             "host": self._warm_host(),
             "port": int(port) if port else None,
             "user": d.get_option("remote_user") or None,
+            "ssh": self._warm_ssh_executable(),
         })[0]
+
+    def _warm_ssh_executable(self):
+        ssh = self._warm_delegate.get_option("ssh_executable") or None
+        if ssh and os.sep in ssh:
+            ssh = os.path.abspath(ssh)
+        return ssh
 
     def _warm_tty_note(self, client):
         if self._warm_note is None:
@@ -537,6 +544,7 @@ class Connection(ConnectionBase):
             "expected_user": None,
             "timeout": int(self._warm_delegate.get_option("timeout") or 10) + 20,
             "audit": bool(self.get_option("warm_audit")),
+            "ssh": self._warm_ssh_executable(),
         }
         if target["become_user"] is not None:
             b = self._warm_fresh_become()

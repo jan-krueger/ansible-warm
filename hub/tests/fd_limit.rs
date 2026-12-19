@@ -19,6 +19,7 @@ fn launch(n: usize, command: &str) -> ClientRequest {
         expected_user: None,
         timeout: None,
         audit: None,
+        ssh: None,
     }
 }
 

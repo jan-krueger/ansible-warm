@@ -245,11 +245,13 @@ class ControlPathTests(unittest.TestCase):
                 return {"control_path": master}, b"", b""
 
         options = {"control_path": control_path, "control_path_dir": base, "port": None, "remote_user": "ops",
-                   "ssh_args": ssh_args, "ssh_common_args": "", "ssh_extra_args": "", "host": "web1"}
+                   "ssh_args": ssh_args, "ssh_common_args": "", "ssh_extra_args": "", "host": "web1",
+                   "ssh_executable": "tools/ssh"}
         delegate = types.SimpleNamespace(get_option=options.get)
         stub = types.SimpleNamespace(_warm_target_cache=None, _warm_delegate=delegate, _warm_host=lambda: "web1")
         stub._warm_ssh_args = lambda: warm.Connection._warm_ssh_args(stub)
         stub._warm_resolve = lambda client, args: warm.Connection._warm_resolve(stub, client, args)
+        stub._warm_ssh_executable = lambda: warm.Connection._warm_ssh_executable(stub)
         target = warm.Connection._warm_target(stub, Client(), None)
         return target, calls, base
 
@@ -258,6 +260,7 @@ class ControlPathTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["op"], "resolve")
         self.assertEqual(calls[0]["args"][-2:], ["-o", "ControlPath=%s/%%h-%%r" % base])
+        self.assertEqual(calls[0]["ssh"], os.path.abspath("tools/ssh"))
         self.assertEqual(target["control_path"], os.path.join(base, "web1-ops"))
 
     def test_plain_control_path_needs_no_ssh(self):

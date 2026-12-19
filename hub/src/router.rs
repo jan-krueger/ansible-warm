@@ -47,6 +47,8 @@ pub enum ClientRequest {
         expected_user: Option<String>,
         timeout: Option<u64>,
         audit: Option<bool>,
+        #[serde(default)]
+        ssh: Option<String>,
     },
     Exec {
         target: Target,
@@ -65,6 +67,8 @@ pub enum ClientRequest {
         host: String,
         port: Option<u16>,
         user: Option<String>,
+        #[serde(default)]
+        ssh: Option<String>,
     },
     Reset {
         control_path: String,
@@ -228,8 +232,11 @@ impl Hub {
         self.become_salt.clone()
     }
 
-    fn ssh(&self) -> OsString {
-        self.ssh.clone().unwrap_or_else(|| "ssh".into())
+    fn ssh(&self, requested: Option<&str>) -> OsString {
+        requested
+            .map(OsString::from)
+            .or_else(|| self.ssh.clone())
+            .unwrap_or_else(|| "ssh".into())
     }
 
     fn slot(&self, target: &Target) -> Slot {
@@ -263,6 +270,7 @@ impl Hub {
                 expected_user,
                 timeout,
                 audit,
+                ssh,
             } => {
                 let opts = AgentOptions {
                     expected_user,
@@ -273,7 +281,10 @@ impl Hub {
                             .clamp(1, MAX_LAUNCH_TIMEOUT),
                     ),
                 };
-                self.launch(&target, &command, become_.as_ref(), &opts)
+                if let Err(message) = ssh.as_deref().map_or(Ok(()), check_ssh) {
+                    return Reply::failed(ErrorCode::InvalidRequest, message);
+                }
+                self.launch_via(ssh.as_deref(), &target, &command, become_.as_ref(), &opts)
                     .await
             }
             ClientRequest::Exec {
@@ -340,7 +351,8 @@ impl Hub {
                 host,
                 port,
                 user,
-            } => self.resolve(args, host, port, user).await,
+                ssh,
+            } => self.resolve(ssh, args, host, port, user).await,
             ClientRequest::Reset { control_path, host } => self.reset(&control_path, &host),
             ClientRequest::Put { target, path, mode } => {
                 if let Err(r) = check_remote_path(&path) {
@@ -399,6 +411,7 @@ impl Hub {
 
     async fn resolve(
         &self,
+        ssh: Option<String>,
         args: Vec<String>,
         host: String,
         port: Option<u16>,
@@ -411,10 +424,14 @@ impl Hub {
                 "too many or too long ssh arguments",
             );
         }
-        if let Err(message) = check_host(&host).and(user.as_deref().map_or(Ok(()), check_user)) {
+        if let Err(message) = check_host(&host)
+            .and(user.as_deref().map_or(Ok(()), check_user))
+            .and(ssh.as_deref().map_or(Ok(()), check_ssh))
+        {
             return Reply::failed(ErrorCode::InvalidRequest, message);
         }
-        let mut argv = vec!["-G".to_string()];
+        let program = self.ssh(ssh.as_deref());
+        let mut argv = vec![program.to_string_lossy().into_owned(), "-G".to_string()];
         argv.extend(args);
         if let Some(port) = port {
             argv.extend(["-p".into(), port.to_string()]);
@@ -430,8 +447,8 @@ impl Hub {
         let resolved = match cached {
             Some(resolved) => resolved,
             None => {
-                let output = Command::new(self.ssh())
-                    .args(&argv)
+                let output = Command::new(&program)
+                    .args(argv.get(1..).unwrap_or_default())
                     .stdin(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .kill_on_drop(true)
@@ -479,8 +496,20 @@ impl Hub {
         })
     }
 
+    #[cfg(test)]
     async fn launch(
         &self,
+        target: &Target,
+        command: &str,
+        become_: Option<&Become>,
+        opts: &AgentOptions,
+    ) -> Reply {
+        self.launch_via(None, target, command, become_, opts).await
+    }
+
+    async fn launch_via(
+        &self,
+        ssh: Option<&str>,
         target: &Target,
         command: &str,
         become_: Option<&Become>,
@@ -499,12 +528,12 @@ impl Hub {
         if let Some(code) = self.remembered_failure(target) {
             return remembered(code);
         }
-        if let Err(message) = self.check_master(target).await {
+        if let Err(message) = self.check_master(ssh, target).await {
             return Reply::failed(ErrorCode::NoMaster, message);
         }
         self.make_room(target);
         let argv: Vec<OsString> = vec![
-            self.ssh(),
+            self.ssh(ssh),
             "-S".into(),
             target.control_path.clone().into(),
             "-o".into(),
@@ -545,8 +574,8 @@ impl Hub {
         }
     }
 
-    async fn check_master(&self, target: &Target) -> Result<(), String> {
-        let status = Command::new(self.ssh())
+    async fn check_master(&self, ssh: Option<&str>, target: &Target) -> Result<(), String> {
+        let status = Command::new(self.ssh(ssh))
             .arg("-S")
             .arg(&target.control_path)
             .args(["-O", "check", "--"])
@@ -684,6 +713,18 @@ fn check_host(host: &str) -> Result<(), String> {
         return Err("invalid host".into());
     }
     Ok(())
+}
+
+fn check_ssh(ssh: &str) -> Result<(), String> {
+    let usable = !ssh.is_empty()
+        && ssh.len() <= MAX_PATH
+        && !ssh.contains('\0')
+        && (ssh.starts_with('/') || !ssh.contains('/'));
+    if usable {
+        Ok(())
+    } else {
+        Err("ssh executable must be an absolute path or a bare command name".into())
+    }
 }
 
 fn check_user(user: &str) -> Result<(), String> {
@@ -996,6 +1037,57 @@ mod tests {
             .await;
         assert!(matches!(reply, Reply::Failed { .. }), "{reply:?}");
         assert!(!marker.exists(), "ssh connected without the master");
+    }
+
+    #[tokio::test]
+    async fn the_requested_ssh_executable_is_used_for_resolve_and_launch() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = local_ssh(dir.path());
+        let ours = dir.path().join("our-ssh");
+        std::fs::write(
+            &ours,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = -G ] && {{ echo 'hostname via-ours'; exit 0; }}\nexec {} \"$@\"\n",
+                ssh.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ours, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ours = ours.to_string_lossy().into_owned();
+        let hub = Hub::with_ssh("/nonexistent/ssh".into());
+        let resolve = |ssh: Option<&str>| ClientRequest::Resolve {
+            args: Vec::new(),
+            host: "web1".into(),
+            port: None,
+            user: None,
+            ssh: ssh.map(Into::into),
+        };
+        match hub.handle(resolve(Some(&ours)), b"").await {
+            Reply::Done { result, .. } => assert_eq!(result["hostname"], "via-ours"),
+            other => panic!("{other:?}"),
+        }
+        let launch = |ssh: &str| ClientRequest::Launch {
+            target: target(),
+            command: agent::stage0("python3", agent::AGENT_SOURCE).unwrap(),
+            become_: None,
+            expected_user: None,
+            timeout: None,
+            audit: None,
+            ssh: Some(ssh.into()),
+        };
+        let reply = hub.handle(launch(&ours), b"").await;
+        assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+        for bad in ["bin/ssh", "", "ssh\0x"] {
+            match hub.handle(launch(bad), b"").await {
+                Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
+                other => panic!("{bad:?}: {other:?}"),
+            }
+            match hub.handle(resolve(Some(bad)), b"").await {
+                Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
