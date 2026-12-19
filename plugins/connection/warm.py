@@ -322,7 +322,7 @@ def _ansible_persistence(args):
 
 
 class Connection(ConnectionBase):
-    transport = "warm"
+    transport = "ssh"
     has_pipelining = True
 
     def __init__(self, play_context, *args, **kwargs):

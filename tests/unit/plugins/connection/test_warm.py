@@ -81,6 +81,11 @@ def answer_other_request(conn, request):
     conn.sendall(frame(warm.RESULT, request + 7, b"{}"))
 
 
+class TransportTests(unittest.TestCase):
+    def test_action_plugins_see_the_ssh_transport(self):
+        self.assertEqual(warm.Connection.transport, "ssh")
+
+
 class HubClientTests(unittest.TestCase):
     def call(self, behaviour, header, stdin=b""):
         hub = FakeHub(behaviour)
