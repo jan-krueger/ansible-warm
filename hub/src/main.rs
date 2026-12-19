@@ -106,8 +106,27 @@ fn raise_fd_limit() {
     }
 }
 
+fn keep_secrets_out_of_dumps() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Core);
+    let none = Rlimit {
+        current: Some(0),
+        maximum: limit.maximum,
+    };
+    if let Err(e) = setrlimit(Resource::Core, none) {
+        log_info!("cannot turn off core dumps: {e}");
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(e) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        log_info!("cannot mark the hub as not dumpable: {e}");
+    }
+}
+
 fn main() -> ExitCode {
     log::init_from_env();
+    keep_secrets_out_of_dumps();
     raise_fd_limit();
     let mut argv = std::env::args_os().skip(1).peekable();
     if argv.peek().is_some_and(|a| a == "--version") {

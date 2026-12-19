@@ -280,3 +280,36 @@ fn hub_refuses_a_directory_other_users_can_enter() {
     assert_eq!(status.code(), Some(1));
     assert!(!run.socket().exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hub_keeps_its_memory_out_of_core_dumps_and_proc() {
+    use std::os::unix::fs::MetadataExt;
+    let run = Run::new();
+    fs::create_dir(&run.dir).unwrap();
+    fs::set_permissions(&run.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut hub = Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -S -c 4096 && exec \"$0\" \"$@\"")
+        .arg(HUB)
+        .arg("--parent-pid")
+        .arg(run.parent.id().to_string())
+        .arg("--socket-dir")
+        .arg(&run.dir)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&run.socket());
+    let proc = PathBuf::from(format!("/proc/{}", hub.id()));
+    let limits = fs::read_to_string(proc.join("limits")).unwrap();
+    let core = limits
+        .lines()
+        .find(|l| l.starts_with("Max core file size"))
+        .unwrap();
+    assert_eq!(core.split_whitespace().nth(4), Some("0"), "{core}");
+    if !rustix::process::getuid().is_root() {
+        assert_eq!(fs::metadata(proc.join("mem")).unwrap().uid(), 0);
+    }
+    hub.kill().unwrap();
+    hub.wait().unwrap();
+}
