@@ -54,8 +54,43 @@ host with 22 ms latency, passwordless `sudo`.
 | Same, 2 hosts, one with a `sudo` password and 0.7 s simulated PAM delay | 67 s | 10.5 s |
 | One `ping` with `become`, after the first task | 368 ms | 138 ms |
 
+Popular roles on a fresh Debian 12 VM with 22 ms latency, median of three
+runs, first run / repeat run with nothing left to change:
+
+| Role | `ansible.builtin.ssh` | Mitogen 0.3.55 | `jan_krueger.warm.ssh` |
+|---|---|---|---|
+| devsec.hardening.os_hardening | 105 s / 89 s | 32 s / 26 s | 42 s / 35 s |
+| devsec.hardening.ssh_hardening | 16 s / 12 s | 10 s / 7.1 s | 11 s / 7.5 s |
+| geerlingguy.security | 18 s / 10 s | 9.8 s / 5.1 s | 12 s / 5.7 s |
+| geerlingguy.php | 46 s / 15 s | 33 s / 6.3 s | 36 s / 7.8 s |
+| geerlingguy.postgresql | 33 s / 8.6 s | 30 s / 6.0 s | 30 s / 6.1 s |
+| geerlingguy.nginx | 11 s / 5.7 s | 8.8 s / 4.4 s | 9.1 s / 4.1 s |
+
 Gains are largest with many small tasks, slow `sudo` and high latency, and
 small when a task's own work dominates, such as installing packages.
+
+## ansible-warm or Mitogen?
+
+[Mitogen](https://mitogen.networkgenomics.com/ansible_detailed.html) is
+faster on most of these roles and supports more: connection types such as
+docker, kubectl and lxd, and the `su` and `doas` become methods.
+ansible-warm makes other trade-offs:
+
+- **Only a connection plugin.** It works with every strategy, including
+  `free` and third-party ones. Mitogen hooks in through its own strategy
+  plugins, and since ansible-core 2.19 Ansible warns that third-party
+  strategy plugins are deprecated and will be removed.
+- **Modules run as in vanilla Ansible.** Every task runs Ansible's unchanged
+  module payload in a fresh process forked from the agent. Mitogen reuses
+  interpreters across tasks and documents its differences from vanilla
+  Ansible.
+- **Public interfaces only.** Nothing in Ansible is patched, and CI tests
+  ansible-core `devel` to catch changes early.
+- **Anything not recognised falls back** to `ansible.builtin.ssh`, and a
+  differential test suite compares results with it.
+
+Pick Mitogen for the most speed or its connection types, and ansible-warm to
+stay on Ansible's own strategies and module execution.
 
 ## How it works
 
