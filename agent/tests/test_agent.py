@@ -107,8 +107,13 @@ boom()
 """
 
 
+def run_like_vanilla(payload):
+    return subprocess.run([sys.executable], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=agent_mod.launch_environ())
+
+
 def vanilla(payload):
-    proc = subprocess.run([sys.executable], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = run_like_vanilla(payload)
     return proc.returncode, proc.stdout
 
 
@@ -215,7 +220,7 @@ class PayloadTests(unittest.TestCase):
         )
         result, out, err = self.exec_op({"cmd": sys.executable, "python": sys.executable}, payload)
         self.assertEqual(result["mode"], "warm")
-        proc = subprocess.run([sys.executable], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = run_like_vanilla(payload)
         self.assertEqual((result["rc"], out, err), (proc.returncode, proc.stdout, proc.stderr))
 
     def test_a_module_that_gets_sigterm_dies_like_vanilla(self):
@@ -231,7 +236,7 @@ class PayloadTests(unittest.TestCase):
         payload = build_custom(FAILING)
         result, out, err = self.exec_op({"cmd": sys.executable, "python": sys.executable}, payload)
         self.assertEqual(result["mode"], "warm")
-        proc = subprocess.run([sys.executable], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = run_like_vanilla(payload)
         zips = re.compile(rb"/\S+?\.zip/")
 
         def frames(text):
@@ -445,7 +450,7 @@ class PayloadTests(unittest.TestCase):
         self.run_payload(build_payload("v1"))
         rc, out, err, mode = self.run_payload(payload)
         self.assertEqual(mode, "warm")
-        proc = subprocess.run([sys.executable], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = run_like_vanilla(payload)
         self.assertEqual(rc, proc.returncode)
         text = err.decode()
         self.assertIn("RuntimeError: marker-error", text)
