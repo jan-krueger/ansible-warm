@@ -214,6 +214,24 @@ impl Hub {
         }
     }
 
+    fn close_superseded(&self, target: &Target) {
+        for (other, slot) in self.snapshot_slots(Some(target)) {
+            if !superseded_by(&other, target) {
+                continue;
+            }
+            let Ok(mut guard) = slot.try_lock_owned() else {
+                continue;
+            };
+            if guard.take().is_some() {
+                log_info!(
+                    "closing the agent for {} as {}: the become settings changed",
+                    other.host,
+                    other.become_user.as_deref().unwrap_or("?")
+                );
+            }
+        }
+    }
+
     pub fn with_ssh(ssh: OsString) -> Self {
         Self {
             ssh: Some(ssh),
@@ -556,6 +574,7 @@ impl Hub {
             Ok(agent) => {
                 if target.become_user.is_some() {
                     self.forget_become_failures(target);
+                    self.close_superseded(target);
                 }
                 let result = launch_result(&agent, false);
                 *guard = Some(agent);
@@ -599,6 +618,16 @@ impl Hub {
             Err(_) => Err("ssh master check timed out".into()),
         }
     }
+}
+
+fn superseded_by(old: &Target, new: &Target) -> bool {
+    old.become_user.is_some()
+        && old.become_user == new.become_user
+        && old.become_key != new.become_key
+        && old.control_path == new.control_path
+        && old.host == new.host
+        && old.audit == new.audit
+        && old.ssh_args == new.ssh_args
 }
 
 pub const AGENT_IDLE: Duration = Duration::from_secs(600);
@@ -1599,6 +1628,48 @@ mod tests {
                 "{h}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_new_become_key_closes_the_agents_it_supersedes() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::with_ssh(local_ssh(dir.path()));
+        let command = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
+        let other_host = Target {
+            host: "web2".into(),
+            ..root('a')
+        };
+        let exec = |t: Target| ClientRequest::Exec {
+            target: t,
+            cmd: "true".into(),
+            python: None,
+            executable: None,
+            env: None,
+            tty: false,
+            term: None,
+        };
+        for t in [target(), root('a'), other_host.clone(), root('b')] {
+            let reply = hub
+                .launch(&t, &command, None, &AgentOptions::default())
+                .await;
+            assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+        }
+        match hub.handle(exec(root('a')), b"").await {
+            Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::NeedLaunch),
+            other => panic!("{other:?}"),
+        }
+        for t in [target(), other_host, root('b')] {
+            assert!(
+                matches!(hub.handle(exec(t.clone()), b"").await, Reply::Done { .. }),
+                "{t:?}"
+            );
+        }
+        assert!(superseded_by(&root('a'), &root('b')));
+        assert!(!superseded_by(&root('a'), &root('a')));
+        assert!(!superseded_by(&target(), &root('b')));
+        let mut flagged = root('a');
+        flagged.ssh_args = vec!["-oSetEnv=X=1".into()];
+        assert!(!superseded_by(&flagged, &root('b')));
     }
 
     #[tokio::test]
