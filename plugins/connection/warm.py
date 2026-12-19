@@ -361,6 +361,25 @@ class Connection(ConnectionBase):
         self._warm_note = None
         self._warm_why = None
 
+    @property
+    def _play_context(self):
+        return self._warm_play_context
+
+    @_play_context.setter
+    def _play_context(self, value):
+        self._warm_play_context = value
+        delegate = self.__dict__.get("_warm_delegate")
+        if delegate is not None:
+            delegate._play_context = value
+
+    def set_option(self, option, value):
+        super().set_option(option, value)
+        if not option.startswith("warm_"):
+            self._warm_delegate.set_option(option, value)
+            if option in ("host", "port", "remote_user", "control_path", "control_path_dir", "ssh_args",
+                          "ssh_common_args", "ssh_extra_args", "ssh_executable"):
+                self._warm_target_cache = None
+
     def set_options(self, task_keys=None, var_options=None, direct=None):
         super().set_options(task_keys=task_keys, var_options=var_options, direct=direct)
         self._warm_delegate.set_options(task_keys=task_keys, var_options=var_options, direct=direct)

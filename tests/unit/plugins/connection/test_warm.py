@@ -12,7 +12,8 @@ import types
 import unittest
 
 from ansible.errors import AnsibleConnectionFailure
-from ansible.plugins.loader import become_loader
+from ansible.playbook.play_context import PlayContext
+from ansible.plugins.loader import become_loader, connection_loader, fragment_loader
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.join(HERE, "..", "..", "..", "..", "plugins", "connection", "warm.py")
@@ -475,6 +476,45 @@ class BecomeKeyTests(unittest.TestCase):
 
     def test_without_a_salt_there_is_no_key(self):
         self.assertIsNone(self.key(types.SimpleNamespace(become_salt=None), become_pass="pw"))
+
+
+class RealPluginTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from ansible.plugins.loader import init_plugin_loader
+        except ImportError:
+            from ansible.utils.collection_loader._collection_finder import _AnsibleCollectionFinder
+            _AnsibleCollectionFinder(paths=[])._install()
+        else:
+            init_plugin_loader([])
+        plugins = os.path.join(HERE, "..", "..", "..", "..", "plugins")
+        connection_loader.add_directory(os.path.join(plugins, "connection"))
+        fragment_loader.add_directory(os.path.join(plugins, "doc_fragments"))
+
+    def connection(self):
+        c = connection_loader.get("warm", PlayContext(), None)
+        c.set_options(var_options={"ansible_host": "target-a"})
+        return c
+
+    def test_the_plugin_loads_and_hands_its_options_to_ssh(self):
+        c = self.connection()
+        self.assertEqual(c._warm_delegate.get_option("host"), "target-a")
+        self.assertTrue(c.get_option("warm_enabled"))
+
+    def test_set_option_reaches_the_ssh_delegate(self):
+        c = self.connection()
+        c.set_option("timeout", 3)
+        self.assertEqual((c.get_option("timeout"), c._warm_delegate.get_option("timeout")), (3, 3))
+        c.set_option("warm_put_max", 5)
+        self.assertEqual(c.get_option("warm_put_max"), 5)
+
+    def test_a_replaced_play_context_reaches_the_ssh_delegate(self):
+        c = self.connection()
+        self.assertIs(c._warm_delegate._play_context, c._play_context)
+        replacement = PlayContext()
+        c._play_context = replacement
+        self.assertIs(c._warm_delegate._play_context, replacement)
 
 
 if __name__ == "__main__":
