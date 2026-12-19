@@ -212,6 +212,7 @@ class HubClient:
             raise HubError("untrusted", "the hub socket %s belongs to uid %d" % (path, peer))
         self.file = self.sock.makefile("rwb")
         self.broken = False
+        self.interrupted = False
         self.next_id = 1
         self.data_limit = 1024 * 1024
         self._send(HELLO, 0, self._json({"proto": PROTO, "client": "ansible-warm-plugin", "version": VERSION}))
@@ -250,7 +251,7 @@ class HubClient:
         return kind, request, body
 
     def call(self, header, stdin=None):
-        if self.broken:
+        if self.broken or self.interrupted:
             raise HubError("unavailable", "the hub connection is no longer usable")
         body = self._json(header)
         if len(body) > self.json_limit or len(stdin or b"") > self.stdin_limit:
@@ -268,12 +269,18 @@ class HubClient:
         except OSError as e:
             self.broken = True
             raise HubError("unavailable", "cannot send to the hub: %s" % e)
+        except BaseException:
+            self.interrupted = True
+            raise
         try:
             kind, body, out, err = self._answer(request)
         except (OSError, ValueError, HubError) as e:
             self.broken = True
             code = "lost" if header.get("op") == "exec" else "unavailable"
             raise HubError(code, "the hub connection broke during the request: %s" % e)
+        except BaseException:
+            self.interrupted = True
+            raise
         if kind == ERROR:
             raise HubError(body.get("code", "protocol"), body.get("message", ""))
         return body, out, err
@@ -425,6 +432,9 @@ class Connection(ConnectionBase):
         return os.path.abspath(base), int(run)
 
     def _warm_client(self, start=True):
+        if self._warm_hub is not None and self._warm_hub.interrupted:
+            self._warm_hub.close()
+            self._warm_hub = None
         if self._warm_hub is not None and self._warm_hub.broken:
             self._warm_hub.close()
             self._warm_hub = None

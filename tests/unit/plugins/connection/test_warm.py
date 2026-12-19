@@ -68,7 +68,10 @@ class FakeHub:
                 f = read_frame(conn)
                 if f is None or f[0] in (warm.STDIN_END, warm.REQUEST):
                     break
-            self.behaviour(conn, request)
+            try:
+                self.behaviour(conn, request)
+            except BrokenPipeError:
+                pass
 
     def close(self):
         self.server.close()
@@ -440,6 +443,35 @@ class HubStartTests(unittest.TestCase):
             warm.display.warning = original
         self.assertEqual(len(warnings), 1)
         self.assertIn("status 1: ansible-warm-hub[1] Error: cannot listen: ?[31mboom", warnings[0])
+
+
+class InterruptedCallTests(unittest.TestCase):
+    def test_a_call_cut_short_by_a_task_timeout_leaves_the_connection_for_a_new_one(self):
+        class TaskTimeout(Exception):
+            pass
+
+        def interrupt(request):
+            raise TaskTimeout()
+
+        hub = FakeHub(answer_error)
+        self.addCleanup(hub.close)
+        client = warm.HubClient(hub.path)
+        client._answer = interrupt
+        with self.assertRaises(TaskTimeout):
+            client.call({"op": "exec"})
+        self.assertTrue(client.interrupted)
+        self.assertFalse(client.broken)
+        with self.assertRaises(warm.HubError):
+            client.call({"op": "exec"})
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        os.chmod(base, 0o700)
+        stub = types.SimpleNamespace(_warm_hub=client, _warm_hub_failed=False,
+                                     _warm_socket_path=lambda: (base, 4242), _warm_host=lambda: "web1")
+        self.assertIsNone(warm.Connection._warm_client(stub, start=False))
+        self.assertIsNone(stub._warm_hub)
+        self.assertFalse(stub._warm_hub_failed)
+        self.assertEqual(client.sock.fileno(), -1)
 
 
 class Stub:
