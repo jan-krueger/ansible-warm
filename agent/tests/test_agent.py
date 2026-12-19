@@ -402,6 +402,46 @@ class HostStateTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.missing))
 
 
+class PutTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def put(self, header, data=b"data"):
+        frames = io.BytesIO()
+        ch = agent_mod.Channel(io.BytesIO(), frames)
+        ch.send(agent_mod.REQUEST, 1, json.dumps(header).encode())
+        ch.send(agent_mod.STDIN, 1, data)
+        ch.send(agent_mod.STDIN_END, 1, b"")
+        sent = io.BytesIO()
+        agent = agent_mod.Agent(agent_mod.Channel(io.BytesIO(frames.getvalue()), sent), self.dir)
+        agent.serve()
+        kind, _, body = agent_mod.Channel(io.BytesIO(sent.getvalue()), io.BytesIO()).recv()
+        return kind, json.loads(body.decode())
+
+    def test_files_get_the_sent_mode_minus_the_umask(self):
+        umask = os.umask(0o022)
+        try:
+            for mode, expected in ((0o600, 0o600), (0o777, 0o755), (None, 0o644)):
+                path = os.path.join(self.dir, "f%s" % mode)
+                kind, body = self.put({"op": "put", "path": path, "mode": mode})
+                self.assertEqual(kind, agent_mod.RESULT, body)
+                self.assertEqual(os.stat(path).st_mode & 0o777, expected)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), b"data")
+        finally:
+            os.umask(umask)
+
+    def test_invalid_modes_are_refused_and_nothing_is_written(self):
+        for mode in (0o4755, -1, True, "0600"):
+            path = os.path.join(self.dir, "bad")
+            kind, body = self.put({"op": "put", "path": path, "mode": mode})
+            self.assertEqual(kind, agent_mod.ERROR)
+            self.assertFalse(os.path.exists(path))
+
+
 class ChannelTests(unittest.TestCase):
     def roundtrip(self, frames):
         out = io.BytesIO()

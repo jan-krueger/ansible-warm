@@ -63,6 +63,7 @@ pub enum ClientRequest {
     Put {
         target: Target,
         path: String,
+        mode: Option<u32>,
     },
     Fetch {
         target: Target,
@@ -233,9 +234,12 @@ impl Hub {
                 user,
             } => self.resolve(args, host, port, user).await,
             ClientRequest::Reset { control_path, host } => self.reset(&control_path, &host),
-            ClientRequest::Put { target, path } => {
+            ClientRequest::Put { target, path, mode } => {
                 if let Err(r) = check_remote_path(&path) {
                     return r;
+                }
+                if mode.is_some_and(|m| m > 0o777) {
+                    return Reply::failed(ErrorCode::InvalidRequest, "mode must be at most 0o777");
                 }
                 let mut guard = match self.agent(&target).await {
                     Ok(g) => g,
@@ -245,7 +249,7 @@ impl Hub {
                     return need_launch();
                 };
                 let started = Instant::now();
-                let result = agent.put(&path, stdin).await;
+                let result = agent.put(&path, stdin, mode).await;
                 let hub_ms = elapsed_ms(started);
                 settle(
                     &mut guard,
@@ -715,9 +719,23 @@ mod tests {
         let req = ClientRequest::Put {
             target: target(),
             path: "/tmp/x".into(),
+            mode: Some(0o600),
         };
         match hub.handle(req, b"").await {
             Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::BecomeIncorrect),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn put_modes_above_0o777_are_refused() {
+        let req = ClientRequest::Put {
+            target: target(),
+            path: "/tmp/x".into(),
+            mode: Some(0o4755),
+        };
+        match Hub::new().handle(req, b"").await {
+            Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
             other => panic!("{other:?}"),
         }
     }

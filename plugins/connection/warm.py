@@ -566,7 +566,8 @@ class Connection(ConnectionBase):
                 return False
             with open(in_path, "rb") as f:
                 data = f.read()
-            request = {"op": "put", "target": target, "path": out_path}
+                mode = stat.S_IMODE(os.fstat(f.fileno()).st_mode)
+            request = {"op": "put", "target": target, "path": out_path, "mode": mode}
             started = time.monotonic()
             try:
                 result = client.call(request, data)[0]

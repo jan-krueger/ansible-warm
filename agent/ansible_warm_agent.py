@@ -729,6 +729,12 @@ class Agent:
         if not isinstance(path, str) or not os.path.isabs(path):
             self.collect_stdin(request)
             raise OpError("put needs an absolute path")
+        mode = header.get("mode")
+        if mode is None:
+            mode = 0o666
+        if not isinstance(mode, int) or isinstance(mode, bool) or not 0 <= mode <= 0o777:
+            self.collect_stdin(request)
+            raise OpError("put needs a mode between 0 and 0o777")
         directory = os.path.dirname(path)
         try:
             fd, tmp = tempfile.mkstemp(dir=directory, prefix=".ansible-warm-")
@@ -757,7 +763,7 @@ class Agent:
                 started = time.monotonic()
                 os.fsync(f.fileno())
                 timing["fsync"] = elapsed_ms(started)
-                os.fchmod(f.fileno(), 0o666 & ~self.umask)
+                os.fchmod(f.fileno(), mode & ~self.umask)
             os.rename(tmp, path)
         except OSError as e:
             remove_quietly(tmp)

@@ -586,8 +586,13 @@ impl Agent {
         self.call(&header, Some(stdin)).await
     }
 
-    pub async fn put(&mut self, path: &str, data: &[u8]) -> Result<AgentResult, AgentError> {
-        let header = serde_json::json!({ "op": "put", "path": path });
+    pub async fn put(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        mode: Option<u32>,
+    ) -> Result<AgentResult, AgentError> {
+        let header = serde_json::json!({ "op": "put", "path": path, "mode": mode });
         let out = self.call(&header, Some(data)).await?;
         let expected = sha256_hex(data);
         if out.result.sha256.as_deref() != Some(expected.as_str())
@@ -904,15 +909,21 @@ mod tests {
         let path_s = path.to_str().unwrap();
         let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
         let mut agent = start().await;
-        let r = agent.put(path_s, &data).await.unwrap();
+        let r = agent.put(path_s, &data, Some(0o640)).await.unwrap();
         assert_eq!(r.size, Some(data.len() as u64));
         let timing = r.timing.unwrap();
         assert!(timing.contains_key("receive") && timing.contains_key("fsync"));
         assert_eq!(std::fs::read(&path).unwrap(), data);
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let umask = rustix::process::umask(rustix::fs::Mode::empty());
         rustix::process::umask(umask);
-        assert_eq!(mode, 0o666 & !umask.bits());
+        assert_eq!(mode(&path), 0o640 & !umask.bits());
+        let other = dir.path().join("other");
+        agent
+            .put(other.to_str().unwrap(), b"x", None)
+            .await
+            .unwrap();
+        assert_eq!(mode(&other), 0o666 & !umask.bits());
         assert_eq!(agent.fetch(path_s).await.unwrap(), data);
     }
 
@@ -924,7 +935,10 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&victim, &link).unwrap();
         let mut agent = start().await;
-        agent.put(link.to_str().unwrap(), b"new").await.unwrap();
+        agent
+            .put(link.to_str().unwrap(), b"new", None)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(&victim).unwrap(), b"original");
         assert!(
             !std::fs::symlink_metadata(&link)
@@ -953,7 +967,7 @@ mod tests {
     #[tokio::test]
     async fn operation_errors_keep_the_agent_usable() {
         let mut agent = start().await;
-        let e = agent.put("relative/path", b"x").await.unwrap_err();
+        let e = agent.put("relative/path", b"x", None).await.unwrap_err();
         assert!(matches!(e, AgentError::Remote { .. }), "{e}");
         let e = agent.fetch("/nonexistent/ansible-warm").await.unwrap_err();
         assert!(matches!(e, AgentError::Remote { .. }), "{e}");

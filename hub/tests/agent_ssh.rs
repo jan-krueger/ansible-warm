@@ -74,7 +74,10 @@ async fn agent_over_ssh() {
         agent.hello.user
     );
     let data: Vec<u8> = (0..2_500_000u32).map(|i| (i % 253) as u8).collect();
-    agent.put("/tmp/ansible-warm-test", &data).await.unwrap();
+    agent
+        .put("/tmp/ansible-warm-test", &data, None)
+        .await
+        .unwrap();
     assert_eq!(agent.fetch("/tmp/ansible-warm-test").await.unwrap(), data);
     agent
         .exec("rm -f /tmp/ansible-warm-test", None, None, b"")
