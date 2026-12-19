@@ -597,6 +597,10 @@ class Agent:
         env = header.get("env")
         if not valid_env(env):
             raise OpError("invalid env")
+        tty = header.get("tty") is True
+        term = header.get("term")
+        if term is not None and not (tty and isinstance(term, str) and term and "\0" not in term):
+            raise OpError("invalid term")
         spec = header.get("dedup")
         timing = {}
         if request_started is not None:
@@ -638,7 +642,10 @@ class Agent:
                     self.log("exec mode=%s module=%s rc=%d" % (mode, module_name(stdin) or "?", rc))
         if raw is None:
             started = time.monotonic()
-            rc, out, err = run_shell(executable, cmd, stdin)
+            if tty:
+                rc, out, err = run_tty(executable, cmd, term)
+            else:
+                rc, out, err = run_shell(executable, cmd, stdin)
             timing["run"] = elapsed_ms(started)
             mode = "shell"
             self.log("exec mode=shell rc=%d cmd=%s" % (rc, cmd[:200]))
@@ -910,6 +917,59 @@ def run_shell(executable, cmd, stdin):
                             stderr=subprocess.PIPE, close_fds=True)
     out, err = proc.communicate(stdin)
     return proc.returncode, out, err
+
+
+def run_tty(executable, cmd, term):
+    master, slave = os.openpty()
+    try:
+        name = os.ttyname(slave)
+        env = dict(os.environ)
+        if term:
+            env["TERM"] = term
+        pid = os.fork()
+    except BaseException:
+        os.close(master)
+        os.close(slave)
+        raise
+    if pid == 0:
+        try:
+            os.close(master)
+            os.setsid()
+            fd = os.open(name, os.O_RDWR)
+            for target in (0, 1, 2):
+                os.dup2(fd, target)
+            for extra in set((fd, slave)) - set((0, 1, 2)):
+                os.close(extra)
+            os.execve(executable, [executable, "-c", cmd], env)
+        except BaseException:
+            pass
+        os._exit(127)
+    os.close(slave)
+    out = []
+    status = None
+    try:
+        while True:
+            if status is None:
+                done, st = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    status = st
+            if not select.select([master], [], [], 0 if status is not None else 0.05)[0]:
+                if status is not None:
+                    break
+                continue
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                data = b""
+            if not data:
+                break
+            out.append(data)
+    finally:
+        os.close(master)
+    if status is None:
+        _, status = os.waitpid(pid, 0)
+    rc = -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
+    return rc, b"".join(out), b""
 
 
 def remove_quietly(path):

@@ -557,6 +557,7 @@ impl Agent {
         python: Option<&str>,
         executable: Option<&str>,
         env: Option<&BTreeMap<String, String>>,
+        tty: Option<Option<&str>>,
         stdin: &[u8],
     ) -> Result<Output, AgentError> {
         let mut header = serde_json::json!({
@@ -565,6 +566,8 @@ impl Agent {
             "python": python,
             "executable": executable,
             "env": env,
+            "tty": tty.is_some(),
+            "term": tty.flatten(),
         });
         if python.is_some() && self.hello.capabilities.iter().any(|c| c == "dedup") {
             let budget = dedup::STORE_LIMIT.saturating_sub(self.known_bytes);
@@ -898,7 +901,14 @@ mod tests {
     async fn exec_passes_stdin_and_returns_output_and_rc() {
         let mut agent = start().await;
         let out = agent
-            .exec("cat; echo err >&2; exit 3", None, None, None, b"hello")
+            .exec(
+                "cat; echo err >&2; exit 3",
+                None,
+                None,
+                None,
+                None,
+                b"hello",
+            )
             .await
             .unwrap();
         assert_eq!(out.stdout, b"hello");
@@ -909,7 +919,7 @@ mod tests {
         let timing = out.result.timing.unwrap();
         assert!(timing.get("run").is_some_and(|ms| *ms >= 0.0), "{timing:?}");
         let out = agent
-            .exec("printf ok", None, None, None, b"")
+            .exec("printf ok", None, None, None, None, b"")
             .await
             .unwrap();
         assert_eq!(
@@ -926,6 +936,7 @@ mod tests {
             .exec(
                 &exe,
                 Some(&exe),
+                None,
                 None,
                 None,
                 b"#!/usr/bin/python3\nprint('plain')\n",
@@ -985,7 +996,7 @@ mod tests {
     #[tokio::test]
     async fn an_abandoned_call_leaves_the_agent_broken() {
         let mut agent = start().await;
-        let call = agent.exec("sleep 5", None, None, None, b"");
+        let call = agent.exec("sleep 5", None, None, None, None, b"");
         assert!(
             tokio::time::timeout(Duration::from_millis(200), call)
                 .await
@@ -993,7 +1004,7 @@ mod tests {
         );
         assert!(agent.is_broken());
         assert!(matches!(
-            agent.exec("true", None, None, None, b"").await,
+            agent.exec("true", None, None, None, None, b"").await,
             Err(AgentError::Broken)
         ));
     }
@@ -1008,7 +1019,7 @@ mod tests {
         agent.ping().await.unwrap();
         assert_eq!(
             agent
-                .exec("true", None, None, None, b"")
+                .exec("true", None, None, None, None, b"")
                 .await
                 .unwrap()
                 .result
@@ -1167,7 +1178,7 @@ exit 1
         agent.ping().await.unwrap();
         assert_eq!(
             agent
-                .exec("echo ok", None, None, None, b"")
+                .exec("echo ok", None, None, None, None, b"")
                 .await
                 .unwrap()
                 .stdout,

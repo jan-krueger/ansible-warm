@@ -296,6 +296,7 @@ class Connection(ConnectionBase):
         self._warm_hub_failed = False
         self._warm_target_cache = None
         self._warm_run = kwargs.get("ansible_playbook_pid")
+        self._warm_note = None
 
     def set_options(self, task_keys=None, var_options=None, direct=None):
         super().set_options(task_keys=task_keys, var_options=var_options, direct=direct)
@@ -399,21 +400,34 @@ class Connection(ConnectionBase):
                 if "%" in cp:
                     args, cp = args + ["-o", "ControlPath=" + cp], None
             if cp is None:
-                port = d.get_option("port")
-                result, _, _ = client.call({
-                    "op": "resolve",
-                    "args": args,
-                    "host": self._warm_host(),
-                    "port": int(port) if port else None,
-                    "user": d.get_option("remote_user") or None,
-                })
-                cp = result.get("control_path")
+                cp = self._warm_resolve(client, args).get("control_path")
             self._warm_target_cache = cp
         cp = self._warm_target_cache
         if not cp or not os.path.exists(cp):
             display.vvvv("ansible-warm: no ssh master at %s yet, using plain ssh" % cp, host=self._warm_host())
             return None
         return {"control_path": cp, "host": self._warm_host(), "become_user": become_user, "become_key": become_key}
+
+    def _warm_resolve(self, client, args):
+        d = self._warm_delegate
+        port = d.get_option("port")
+        return client.call({
+            "op": "resolve",
+            "args": args,
+            "host": self._warm_host(),
+            "port": int(port) if port else None,
+            "user": d.get_option("remote_user") or None,
+        })[0]
+
+    def _warm_tty_note(self, client):
+        if self._warm_note is None:
+            info = self._warm_resolve(client, self._warm_ssh_args())
+            if (info.get("log_level") or "INFO").upper() in ("QUIET", "FATAL", "ERROR"):
+                self._warm_note = b""
+            else:
+                host = info.get("hostname") or self._warm_host()
+                self._warm_note = to_bytes("Shared connection to %s closed.\r\n" % host)
+        return self._warm_note
 
     def _warm_unwrap(self, cmd):
         executable, inner = None, cmd
@@ -496,7 +510,7 @@ class Connection(ConnectionBase):
         display.vvv("ansible-warm: agent for %s as %s (python %s) in %s" % (
             self._warm_host(), result.get("user"), result.get("python"), _ms(started)), host=self._warm_host())
 
-    def _warm_fast_exec(self, cmd, in_data):
+    def _warm_fast_exec(self, cmd, in_data, sudoable=True):
         if not self.get_option("warm_enabled"):
             return None
         executable, inner = self._warm_unwrap(cmd)
@@ -533,6 +547,12 @@ class Connection(ConnectionBase):
             }
             if env and python:
                 request["env"] = env
+            note = b""
+            if not in_data and sudoable and self._warm_delegate.get_option("use_tty"):
+                note = self._warm_tty_note(client)
+                request["tty"] = True
+                if os.environ.get("TERM"):
+                    request["term"] = os.environ["TERM"]
             started = time.monotonic()
             try:
                 result, out, err = client.call(request, in_data or b"")
@@ -550,7 +570,7 @@ class Connection(ConnectionBase):
             if python and result.get("mode") == "shell" and result.get("reason"):
                 display.vvv("ansible-warm: module ran in the shell at vanilla speed: %s" % result["reason"],
                             host=self._warm_host())
-            return result["rc"], out, err
+            return result["rc"], out, err + note
         except HubError as e:
             return self._warm_handle_error(e)
 
@@ -574,7 +594,7 @@ class Connection(ConnectionBase):
     def exec_command(self, cmd, in_data=None, sudoable=True):
         super().exec_command(cmd, in_data=in_data, sudoable=sudoable)
         self._warm_entered = time.monotonic()
-        result = self._warm_fast_exec(cmd, in_data)
+        result = self._warm_fast_exec(cmd, in_data, sudoable)
         if result is not None:
             return result
         started = time.monotonic()

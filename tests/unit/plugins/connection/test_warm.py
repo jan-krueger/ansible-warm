@@ -248,6 +248,7 @@ class ControlPathTests(unittest.TestCase):
         delegate = types.SimpleNamespace(get_option=options.get)
         stub = types.SimpleNamespace(_warm_target_cache=None, _warm_delegate=delegate, _warm_host=lambda: "web1")
         stub._warm_ssh_args = lambda: warm.Connection._warm_ssh_args(stub)
+        stub._warm_resolve = lambda client, args: warm.Connection._warm_resolve(stub, client, args)
         target = warm.Connection._warm_target(stub, Client(), None)
         return target, calls, base
 
@@ -279,6 +280,24 @@ class SplitEnvTests(unittest.TestCase):
                     "A=1  /usr/bin/python3", "1A=x /usr/bin/python3", "A=1 A=2 /usr/bin/python3",
                     "A=\"x\" /usr/bin/python3", "A='x /usr/bin/python3", "cd /tmp; A=1 /usr/bin/python3"):
             self.assertEqual(warm._split_env(self.shell, cmd), (None, cmd), cmd)
+
+
+class TtyNoteTests(unittest.TestCase):
+    def note(self, info):
+        class Client:
+            def call(self, request, stdin=None):
+                return info, b"", b""
+
+        stub = types.SimpleNamespace(_warm_note=None, _warm_host=lambda: "web1", _warm_ssh_args=lambda: [])
+        stub._warm_resolve = lambda client, args: info
+        return warm.Connection._warm_tty_note(stub, Client())
+
+    def test_the_ssh_client_closing_line_follows_its_log_level_and_host_name(self):
+        self.assertEqual(self.note({"hostname": "web1.example", "log_level": "INFO"}),
+                         b"Shared connection to web1.example closed.\r\n")
+        self.assertEqual(self.note({"hostname": None, "log_level": "DEBUG3"}), b"Shared connection to web1 closed.\r\n")
+        for level in ("QUIET", "FATAL", "ERROR", "error"):
+            self.assertEqual(self.note({"hostname": "web1", "log_level": level}), b"")
 
 
 class Stub:

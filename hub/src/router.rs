@@ -18,6 +18,7 @@ const MAX_SSH_ARGS: usize = 128;
 const MAX_CONTROL_PATH: usize = 107;
 const MAX_ENV: usize = 1024;
 const MAX_ENV_BYTES: usize = 1024 * 1024;
+const MAX_TERM: usize = 256;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_LAUNCH_TIMEOUT: u64 = 30;
 const MAX_LAUNCH_TIMEOUT: u64 = 300;
@@ -53,6 +54,10 @@ pub enum ClientRequest {
         executable: Option<String>,
         #[serde(default)]
         env: Option<BTreeMap<String, String>>,
+        #[serde(default)]
+        tty: bool,
+        #[serde(default)]
+        term: Option<String>,
     },
     Resolve {
         args: Vec<String>,
@@ -117,7 +122,7 @@ type Slot = Arc<AsyncMutex<Option<Agent>>>;
 pub struct Hub {
     agents: Mutex<HashMap<Target, Slot>>,
     failed: Mutex<HashMap<Target, ErrorCode>>,
-    resolved: Mutex<HashMap<Vec<String>, Option<String>>>,
+    resolved: Mutex<HashMap<Vec<String>, Value>>,
     ssh: Option<OsString>,
     become_salt: Option<String>,
 }
@@ -195,8 +200,13 @@ impl Hub {
                 python,
                 executable,
                 env,
+                tty,
+                term,
             } => {
                 if let Err(r) = check_env(env.as_ref(), python.is_some()) {
+                    return r;
+                }
+                if let Err(r) = check_tty(tty, term.as_deref(), python.is_some()) {
                     return r;
                 }
                 if executable
@@ -219,6 +229,7 @@ impl Hub {
                         python.as_deref(),
                         executable.as_deref(),
                         env.as_ref(),
+                        tty.then_some(term.as_deref()),
                         stdin,
                     )
                     .await;
@@ -334,8 +345,8 @@ impl Hub {
             let cache = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
             cache.get(&argv).cloned()
         };
-        let control_path = match cached {
-            Some(cp) => cp,
+        let resolved = match cached {
+            Some(resolved) => resolved,
             None => {
                 let output = Command::new(self.ssh())
                     .args(&argv)
@@ -343,8 +354,8 @@ impl Hub {
                     .stderr(std::process::Stdio::null())
                     .kill_on_drop(true)
                     .output();
-                let cp = match tokio::time::timeout(CHECK_TIMEOUT, output).await {
-                    Ok(Ok(out)) if out.status.success() => control_path_from_config(&out.stdout),
+                let resolved = match tokio::time::timeout(CHECK_TIMEOUT, output).await {
+                    Ok(Ok(out)) if out.status.success() => resolved_from_config(&out.stdout),
                     Ok(Ok(_)) => return Reply::failed(ErrorCode::Failed, "ssh -G failed"),
                     Ok(Err(e)) => {
                         return Reply::failed(ErrorCode::Failed, format!("cannot run ssh: {e}"));
@@ -352,11 +363,11 @@ impl Hub {
                     Err(_) => return Reply::failed(ErrorCode::Failed, "ssh -G timed out"),
                 };
                 let mut cache = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
-                cache.insert(argv, cp.clone());
-                cp
+                cache.insert(argv, resolved.clone());
+                resolved
             }
         };
-        Reply::ok(json!({ "control_path": control_path }))
+        Reply::ok(resolved)
     }
 
     fn reset(&self, control_path: &str, host: &str) -> Reply {
@@ -521,13 +532,22 @@ fn launch_result(agent: &Agent, reused: bool) -> Value {
     })
 }
 
-fn control_path_from_config(output: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(output)
+fn config_value(output: &str, key: &str) -> Option<String> {
+    output
         .lines()
-        .find_map(|l| l.strip_prefix("controlpath "))
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
         .map(str::trim)
-        .filter(|cp| !cp.is_empty() && *cp != "none")
+        .filter(|v| !v.is_empty() && *v != "none" && v.len() <= MAX_PATH && printable(v))
         .map(str::to_owned)
+}
+
+fn resolved_from_config(output: &[u8]) -> Value {
+    let output = String::from_utf8_lossy(output);
+    json!({
+        "control_path": config_value(&output, "controlpath"),
+        "hostname": config_value(&output, "hostname"),
+        "log_level": config_value(&output, "loglevel"),
+    })
 }
 
 fn printable(s: &str) -> bool {
@@ -599,6 +619,25 @@ fn check_env(env: Option<&BTreeMap<String, String>>, python: bool) -> Result<(),
     };
     if env.iter().any(|(k, v)| !name(k) || v.contains('\0')) {
         return invalid("invalid env");
+    }
+    Ok(())
+}
+
+fn check_tty(tty: bool, term: Option<&str>, python: bool) -> Result<(), Reply> {
+    let invalid = |m: &str| Err(Reply::failed(ErrorCode::InvalidRequest, m));
+    if tty && python {
+        return invalid("a module with stdin never gets a tty");
+    }
+    if let Some(term) = term {
+        if !tty {
+            return invalid("term needs tty");
+        }
+        if term.is_empty()
+            || term.len() > MAX_TERM
+            || !term.bytes().all(|b| (0x21..0x7f).contains(&b))
+        {
+            return invalid("invalid term");
+        }
     }
     Ok(())
 }
@@ -727,6 +766,8 @@ mod tests {
             python: None,
             executable: None,
             env: None,
+            tty: false,
+            term: None,
         };
         match hub.handle(req, b"").await {
             Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::NeedLaunch),
@@ -758,6 +799,8 @@ mod tests {
                 python: python.map(String::from),
                 executable: None,
                 env,
+                tty: false,
+                term: None,
             };
             match Hub::new().handle(req, b"").await {
                 Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
@@ -770,6 +813,8 @@ mod tests {
             python: Some("python3".into()),
             executable: None,
             env: env(&[("http_proxy", "http://p:3128"), ("_A1", "it's")]),
+            tty: false,
+            term: None,
         };
         match Hub::new().handle(req, b"").await {
             Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::NeedLaunch),
@@ -841,7 +886,7 @@ mod tests {
         let first = guard
             .as_mut()
             .unwrap()
-            .exec("true", None, None, None, b"")
+            .exec("true", None, None, None, None, b"")
             .await;
         assert!(matches!(
             settle(&mut guard, &target(), first.map(ok)),
@@ -851,7 +896,7 @@ mod tests {
         let second = guard
             .as_mut()
             .unwrap()
-            .exec("true", None, None, None, b"")
+            .exec("true", None, None, None, None, b"")
             .await;
         match settle(&mut guard, &target(), second.map(ok)) {
             Reply::Failed { code, message } => {
@@ -867,13 +912,17 @@ mod tests {
     }
 
     #[test]
-    fn control_path_is_read_from_ssh_config_output() {
+    fn control_path_host_and_log_level_are_read_from_ssh_config_output() {
         assert_eq!(
-            control_path_from_config(b"user ops\ncontrolpath /tmp/cm-ops@h:22\nport 22\n"),
-            Some("/tmp/cm-ops@h:22".into())
+            resolved_from_config(
+                b"user ops\nhostname web1.example\ncontrolpath /tmp/cm-ops@h:22\nloglevel INFO\nport 22\n"
+            ),
+            json!({"control_path": "/tmp/cm-ops@h:22", "hostname": "web1.example", "log_level": "INFO"})
         );
-        assert_eq!(control_path_from_config(b"controlpath none\n"), None);
-        assert_eq!(control_path_from_config(b"user ops\n"), None);
+        assert_eq!(
+            resolved_from_config(b"controlpath none\nhostnamex y\nloglevel \x1b[31m\n"),
+            json!({"control_path": null, "hostname": null, "log_level": null})
+        );
     }
 
     #[tokio::test]
