@@ -372,6 +372,9 @@ class Connection(ConnectionBase):
         self._warm_created = time.monotonic()
         super().__init__(play_context, *args, **kwargs)
         self._warm_delegate = connection_loader.get(_ssh_delegate_name(), play_context, *args, **kwargs)
+        for name in ("allow_executable", "always_pipeline_modules", "has_native_async",
+                     "module_implementation_preferences"):
+            setattr(self, name, getattr(self._warm_delegate, name))
         self._warm_built = {}
         self._warm_hub = None
         self._warm_hub_failed = False
@@ -677,6 +680,9 @@ class Connection(ConnectionBase):
     def _warm_fast_exec(self, cmd, in_data, sudoable=True):
         if not self.get_option("warm_enabled"):
             return None
+        if getattr(self._shell, "_IS_WINDOWS", False):
+            self._warm_why = "windows shell"
+            return None
         executable, inner, sleep = self._warm_unwrap(cmd)
         if executable is None:
             self._warm_why = "not run through a shell"
@@ -792,6 +798,9 @@ class Connection(ConnectionBase):
 
     def _warm_fast_put(self, in_path, out_path):
         if not self.get_option("warm_enabled"):
+            return False
+        if getattr(self._shell, "_IS_WINDOWS", False):
+            self._warm_why = "windows shell"
             return False
         if not os.path.isabs(out_path):
             self._warm_why = "relative path"

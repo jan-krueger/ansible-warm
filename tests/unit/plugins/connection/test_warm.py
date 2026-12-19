@@ -518,7 +518,7 @@ class ErrorHandlingTests(unittest.TestCase):
 
         options = {"warm_enabled": True, "warm_put_max": 1 << 20}
         stub = types.SimpleNamespace(get_option=options.get, _warm_client=lambda: object(), _warm_target=resolve_fails,
-                                     _warm_why=None, _warm_host=lambda: "web1")
+                                     _warm_why=None, _warm_host=lambda: "web1", _shell=None)
         stub._warm_handle_error = lambda e: warm.Connection._warm_handle_error(stub, e)
         with tempfile.NamedTemporaryFile() as f:
             self.assertFalse(warm.Connection._warm_fast_put(stub, f.name, "/tmp/x"))
@@ -604,6 +604,22 @@ class RealPluginTests(unittest.TestCase):
         self.assertEqual((c.get_option("timeout"), c._warm_delegate.get_option("timeout")), (3, 3))
         c.set_option("warm_put_max", 5)
         self.assertEqual(c.get_option("warm_put_max"), 5)
+
+    def test_windows_shells_get_the_module_settings_of_ssh_and_no_fast_path(self):
+        pc = PlayContext()
+        pc.shell = "powershell"
+        c = connection_loader.get("warm", pc, None)
+        c.set_options(var_options={"ansible_host": "win1"})
+        d = c._warm_delegate
+        self.assertTrue(c._shell._IS_WINDOWS)
+        for name in ("allow_executable", "always_pipeline_modules", "has_native_async",
+                     "module_implementation_preferences"):
+            self.assertEqual(getattr(c, name), getattr(d, name), name)
+        self.assertFalse(c.allow_executable)
+        self.assertEqual(c.module_implementation_preferences[0], ".ps1")
+        self.assertIsNone(c._warm_fast_exec("/bin/sh -c 'true'", None))
+        self.assertEqual(c._warm_why, "windows shell")
+        self.assertFalse(c._warm_fast_put(__file__, "/tmp/x"))
 
     def test_a_replaced_play_context_reaches_the_ssh_delegate(self):
         c = self.connection()
