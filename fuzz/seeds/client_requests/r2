@@ -1,0 +1,1 @@
+{"op": "exec", "target": {"control_path": "/tmp/cp", "host": "web1", "become_user": null}, "cmd": "true", "python": null}

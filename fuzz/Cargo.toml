@@ -1,0 +1,59 @@
+[package]
+name = "ansible-warm-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+ansible-warm-hub = { path = "../hub" }
+arbitrary = { version = "1", features = ["derive"] }
+base64 = "0.22"
+libfuzzer-sys = "0.4"
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "rt"] }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+overflow-checks = true
+
+[[bin]]
+name = "agent_frames"
+path = "fuzz_targets/agent_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "become_output"
+path = "fuzz_targets/become_output.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_session_args"
+path = "fuzz_targets/ssh_session_args.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dedup_roundtrip"
+path = "fuzz_targets/dedup_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_requests"
+path = "fuzz_targets/client_requests.rs"
+test = false
+doc = false
+bench = false

@@ -173,6 +173,17 @@ fn plain_text(text: &str, max: usize) -> bool {
 }
 const TIMING_NAME: usize = 24;
 
+fn clean_result(mut result: AgentResult) -> AgentResult {
+    result.mode = result.mode.take().filter(|m| plain_text(m, TIMING_NAME));
+    result.reason = result.reason.take().filter(|r| plain_text(r, MAX_REASON));
+    result.timing = result
+        .timing
+        .take()
+        .map(clean_timing)
+        .filter(|t| !t.is_empty());
+    result
+}
+
 fn clean_timing(timing: BTreeMap<String, f64>) -> BTreeMap<String, f64> {
     timing
         .into_iter()
@@ -422,7 +433,7 @@ impl Agent {
                         {
                             st.push_err(&chunk)?;
                         }
-                        st.check_failures(b)?;
+                        st.check_failures(b, st.out.len())?;
                         return Err(AgentError::Bootstrap("connection closed during become".into()));
                     };
                     st.push_out(chunk)?;
@@ -631,23 +642,7 @@ impl Agent {
                     self.deliver(&mut out, f.kind, f.body).await?;
                 }
                 FrameType::Result => {
-                    out.result = json::parse(&f.body)?;
-                    out.result.mode = out
-                        .result
-                        .mode
-                        .take()
-                        .filter(|m| plain_text(m, TIMING_NAME));
-                    out.result.reason = out
-                        .result
-                        .reason
-                        .take()
-                        .filter(|r| plain_text(r, MAX_REASON));
-                    out.result.timing = out
-                        .result
-                        .timing
-                        .take()
-                        .map(clean_timing)
-                        .filter(|t| !t.is_empty());
+                    out.result = clean_result(json::parse(&f.body)?);
                     return Ok(out);
                 }
                 FrameType::Error if delivered => {
@@ -860,14 +855,15 @@ impl BecomeState {
         push_limited(&mut self.err, chunk)
     }
 
-    fn check_failures(&mut self, b: &Become) -> Result<(), AgentError> {
+    fn check_failures(&mut self, b: &Become, out_end: usize) -> Result<(), AgentError> {
         let (out_from, err_from) = (self.out_checked, self.err_checked);
-        self.out_checked = self.out.len();
+        self.out_checked = out_end;
         self.err_checked = self.err.len();
+        let out = self.out.get(..out_end).unwrap_or_default();
         let seen = |needles: &[String]| {
             needles.iter().filter(|n| !n.is_empty()).any(|n| {
                 let n = n.as_bytes();
-                contains_from(&self.err, err_from, n) || contains_from(&self.out, out_from, n)
+                contains_from(&self.err, err_from, n) || contains_from(out, out_from, n)
             })
         };
         if seen(&b.fail) {
@@ -889,6 +885,7 @@ impl BecomeState {
             let end = self.lines_seen + i + 1;
             let line = self.out.get(self.line_start..end).unwrap_or_default();
             if !marker.is_empty() && line.trim_ascii() == marker {
+                self.check_failures(b, self.line_start)?;
                 return if self.out.len() == end {
                     Ok(Step::Done)
                 } else {
@@ -901,7 +898,7 @@ impl BecomeState {
             self.lines_seen = end;
         }
         self.lines_seen = self.out.len();
-        self.check_failures(b)?;
+        self.check_failures(b, self.out.len())?;
         let Some(prompt) = b.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
             return Ok(Step::Wait);
         };
@@ -992,6 +989,89 @@ async fn keep_tail(
         drop(t);
         if !forward.is_closed() {
             let _ = forward.try_send(chunk.to_vec());
+        }
+    }
+}
+
+#[cfg(fuzzing)]
+pub mod fuzz {
+    use super::{AgentHello, AgentResult, Become, BecomeState, RemoteError, Step, clean_result};
+    use crate::json;
+
+    pub const MAX_REASON: usize = super::MAX_REASON;
+    pub const TIMING_ENTRIES: usize = super::TIMING_ENTRIES;
+    pub const TIMING_NAME: usize = super::TIMING_NAME;
+
+    pub fn result(body: &[u8]) -> Option<AgentResult> {
+        json::parse::<AgentResult>(body).ok().map(clean_result)
+    }
+
+    pub fn hello(body: &[u8]) -> Option<AgentHello> {
+        json::parse(body).ok()
+    }
+
+    pub fn remote_error(body: &[u8]) -> Option<(String, String)> {
+        json::parse::<RemoteError>(body)
+            .ok()
+            .map(|e| (e.code, e.message))
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Event {
+        Wait,
+        Answer,
+        Done,
+        Failed,
+    }
+
+    #[derive(Debug)]
+    pub struct BecomeDriver {
+        state: BecomeState,
+        become_: Become,
+    }
+
+    impl BecomeDriver {
+        pub fn new(
+            success: String,
+            prompt: Option<String>,
+            fail: Vec<String>,
+            missing: Vec<String>,
+        ) -> Self {
+            Self {
+                state: BecomeState::default(),
+                become_: Become {
+                    success,
+                    prompt,
+                    fail,
+                    missing,
+                    password: None,
+                },
+            }
+        }
+
+        pub fn push(&mut self, to_stderr: bool, chunk: &[u8]) -> Event {
+            let pushed = if to_stderr {
+                self.state.push_err(chunk)
+            } else {
+                self.state.push_out(chunk)
+            };
+            if pushed.is_err() {
+                return Event::Failed;
+            }
+            match self.state.step(&self.become_) {
+                Ok(Step::Wait) => Event::Wait,
+                Ok(Step::Answer) => Event::Answer,
+                Ok(Step::Done) => Event::Done,
+                Err(_) => Event::Failed,
+            }
+        }
+
+        pub fn stdout(&self) -> &[u8] {
+            &self.state.out
+        }
+
+        pub fn stderr(&self) -> &[u8] {
+            &self.state.err
         }
     }
 }
@@ -1464,6 +1544,10 @@ exit 1
         let mut st = BecomeState::default();
         st.push_out(b"BECOME-SUCCESS-k1\nextra").unwrap();
         assert!(matches!(st.step(&b), Err(AgentError::Handshake(_))));
+        let mut st = BecomeState::default();
+        st.push_out(b"Sorry, try again.\nBECOME-SUCCESS-k1\n")
+            .unwrap();
+        assert!(matches!(st.step(&b), Err(AgentError::BecomeIncorrect)));
         let mut st = BecomeState::default();
         assert_eq!(
             feed(&mut st, &b, b"", b"[sudo via ansible, key=k1] password:").unwrap(),

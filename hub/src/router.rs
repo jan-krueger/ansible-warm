@@ -764,6 +764,7 @@ type ConfigState = Vec<Option<(i64, i64, u64, u64)>>;
 type ResolveCache = HashMap<Vec<String>, (ConfigState, Result<Value, String>)>;
 
 const SSH_ARG_OPTIONS: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+const SSH_FLAGS: &str = "1246AaCfGgKkMNnqsTtVvXxYy";
 
 const SESSION_FLAGS_DROPPED: &str = "fGMNnsTtV";
 const SESSION_OPTIONS_DROPPED: &str = "JOQSW";
@@ -784,11 +785,14 @@ fn session_args(args: &[String]) -> Result<Vec<String>, String> {
     let mut kept = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        if !arg.starts_with('-') || arg == "-" || arg == "--" {
+        if !arg.starts_with('-') || arg == "-" || arg == "--" || arg.contains('\0') {
             return Err(format!("unexpected ssh argument {}", one_line(arg)));
         }
         for (i, c) in arg.char_indices().skip(1) {
             if !SSH_ARG_OPTIONS.contains(c) {
+                if !SSH_FLAGS.contains(c) {
+                    return Err(format!("unexpected ssh argument {}", one_line(arg)));
+                }
                 if !SESSION_FLAGS_DROPPED.contains(c) {
                     kept.push(format!("-{c}"));
                 }
@@ -802,16 +806,11 @@ fn session_args(args: &[String]) -> Result<Vec<String>, String> {
             } else {
                 rest.to_string()
             };
+            if value.contains('\0') {
+                return Err(format!("ssh option -{c} has a NUL byte"));
+            }
             let dropped = SESSION_OPTIONS_DROPPED.contains(c)
-                || (c == 'o' && {
-                    let key = value
-                        .trim_start()
-                        .split(|ch: char| ch == '=' || ch.is_whitespace())
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    SESSION_CONFIG_DROPPED.contains(&key.as_str())
-                });
+                || (c == 'o' && SESSION_CONFIG_DROPPED.contains(&config_keyword(&value)?.as_str()));
             if !dropped {
                 kept.push(format!("-{c}"));
                 kept.push(value);
@@ -820,6 +819,24 @@ fn session_args(args: &[String]) -> Result<Vec<String>, String> {
         }
     }
     Ok(kept)
+}
+
+const SSH_WHITESPACE: &[char] = &[' ', '\t', '\r', '\n'];
+
+fn config_keyword(value: &str) -> Result<String, String> {
+    let rest = value.trim_start_matches(SSH_WHITESPACE);
+    let end = rest
+        .find(|c: char| SSH_WHITESPACE.contains(&c) || c == '=' || c == '"')
+        .unwrap_or(rest.len());
+    match (rest.get(..end), rest.get(end..)) {
+        (Some(keyword), Some(after)) if !keyword.is_empty() && !after.starts_with('"') => {
+            Ok(keyword.to_ascii_lowercase())
+        }
+        _ => Err(format!(
+            "ssh option -o {} is not read the same way by ssh and the hub",
+            one_line(value)
+        )),
+    }
 }
 
 fn config_state(argv: &[String]) -> ConfigState {
@@ -991,6 +1008,19 @@ fn check_remote_path(path: &str) -> Result<(), Reply> {
             ErrorCode::InvalidRequest,
             "path must be absolute",
         ))
+    }
+}
+
+#[cfg(fuzzing)]
+pub mod fuzz {
+    pub const SSH_ARG_OPTIONS: &str = super::SSH_ARG_OPTIONS;
+    pub const SSH_FLAGS: &str = super::SSH_FLAGS;
+    pub const SESSION_FLAGS_DROPPED: &str = super::SESSION_FLAGS_DROPPED;
+    pub const SESSION_OPTIONS_DROPPED: &str = super::SESSION_OPTIONS_DROPPED;
+    pub const SESSION_CONFIG_DROPPED: &[&str] = super::SESSION_CONFIG_DROPPED;
+
+    pub fn session_args(args: &[String]) -> Result<Vec<String>, String> {
+        super::session_args(args)
     }
 }
 
@@ -1396,6 +1426,29 @@ mod tests {
         assert!(session_args(&["host".into()]).is_err());
         assert!(session_args(&["-o".into()]).is_err());
         assert!(session_args(&["--".into()]).is_err());
+        assert!(session_args(&["--S-".into()]).is_err());
+        for odd in [
+            "\"ProxyCommand\" sh",
+            "Proxy\"Command\" sh",
+            "=ProxyCommand=sh",
+            " = ProxyCommand sh",
+            "\"\"ProxyCommand sh",
+            "",
+            "ControlPath\0x",
+        ] {
+            assert!(session_args(&["-o".into(), odd.into()]).is_err(), "{odd:?}");
+        }
+        assert_eq!(
+            session_args(&[
+                "-o".into(),
+                "\tProxyCommand=sh".into(),
+                "-o".into(),
+                "User=\"a b\"".into()
+            ])
+            .unwrap(),
+            ["-o", "User=\"a b\""]
+        );
+        assert!(session_args(&["-vZ".into()]).is_err());
     }
 
     #[tokio::test]
