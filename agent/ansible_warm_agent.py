@@ -165,6 +165,26 @@ def wait_status(status, executable="/bin/sh", python=None):
     return 255, b""
 
 
+def shell_execs(executable, cmd, python):
+    suffix = " && sleep 0"
+    base = cmd[:-len(suffix)] if cmd.endswith(suffix) else cmd
+    if not python or not base.endswith(python):
+        return False
+    probe = base[:-len(python)] + "/bin/sh -c 'echo $$'" + cmd[len(base):]
+    try:
+        proc = subprocess.Popen([executable, "-c", probe], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, close_fds=True, preexec_fn=default_exec_signals)
+    except Exception:
+        return False
+    try:
+        out, _ = proc.communicate(timeout=5)
+    except Exception:
+        proc.kill()
+        proc.wait()
+        return False
+    return out.strip() == str(proc.pid).encode()
+
+
 SELF_KILL = """import os, resource, signal
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 try:
@@ -684,7 +704,8 @@ class Agent:
                 reason = "not an AnsiballZ payload"
         if raw is not None:
             try:
-                rc, out, err, mode = self.run_payload(stdin, raw, timing, executable, python, env)
+                rc, out, err, mode = self.run_payload(stdin, raw, timing, executable, python, env, cmd,
+                                                      header.get("become") is True)
             except NotStarted as e:
                 raw, reason = None, "warm setup failed: %s" % e
                 self.log("exec %s" % reason)
@@ -756,7 +777,7 @@ class Agent:
             raise DedupMismatch("payload hash mismatch")
         return payload, raw
 
-    def run_payload(self, payload, raw, timing, executable="/bin/sh", python=None, env=None):
+    def run_payload(self, payload, raw, timing, executable="/bin/sh", python=None, env=None, cmd=None, become=False):
         started = time.monotonic()
         fds = []
         try:
@@ -854,7 +875,10 @@ class Agent:
             timing["child_prepare"] = float(prepared)
         except ValueError:
             pass
-        rc, note = wait_status(status, executable, python)
+        if os.WIFSIGNALED(status) and cmd is not None and not become and shell_execs(executable, cmd, python):
+            rc, note = SSH_SESSION_KILLED, b""
+        else:
+            rc, note = wait_status(status, executable, python)
         return rc, out, err + note, mode or "failed"
 
     def retire_if_changed(self, request=None):

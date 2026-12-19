@@ -90,7 +90,7 @@ import time
 
 from ansible import constants as C
 from ansible.errors import AnsibleConnectionFailure, AnsibleError
-from ansible.module_utils.common.text.converters import to_bytes, to_text
+from ansible.module_utils.common.text.converters import to_bytes, to_native, to_text
 from ansible.plugins.connection import ConnectionBase
 from ansible.plugins.connection import ssh as ssh_connection
 from ansible.plugins.loader import become_loader, connection_loader
@@ -320,9 +320,12 @@ class _BecomeRecorder:
         return out
 
 
-def _ssh_session_error(rc, out, err, no_log):
+def _ssh_session_error(rc, out, err, no_log, in_data=None, host=None):
     if rc != 255:
         return
+    if in_data:
+        raise AnsibleConnectionFailure('Data could not be sent to remote host "%s". Make sure this host can be reached '
+                                       'over ssh: %s' % (host, to_native(err)))
     signatures = getattr(ssh_connection, "b_NOT_SSH_ERRORS", (b"Traceback (most recent call last):",))
     if any(s in out or s in err for s in signatures):
         return
@@ -677,7 +680,7 @@ class Connection(ConnectionBase):
             if python and result.get("mode") == "shell" and result.get("reason"):
                 display.vvv("ansible-warm: module ran in the shell at vanilla speed: %s" % result["reason"],
                             host=self._warm_host())
-            _ssh_session_error(result["rc"], out, err + note, self._play_context.no_log)
+            _ssh_session_error(result["rc"], out, err + note, self._play_context.no_log, in_data, self._warm_host())
             return result["rc"], out, err + note
         except HubError as e:
             return self._warm_handle_error(e)

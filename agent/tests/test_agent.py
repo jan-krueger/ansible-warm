@@ -264,12 +264,18 @@ class PayloadTests(unittest.TestCase):
         self.addCleanup(agent_mod.restore_signals)
         payload = build_custom("import os, signal\nprint('before')\nos.kill(os.getpid(), signal.SIGTERM)\n")
         for shell in [sh for sh in ("/bin/sh", "/bin/bash") if os.path.exists(sh)]:
-            result, out, _ = self.exec_op({"cmd": sys.executable, "python": sys.executable, "executable": shell},
-                                          payload)
-            self.assertEqual(result["mode"], "warm")
-            proc = subprocess.run([shell, "-c", "%s && sleep 0" % sys.executable], input=payload,
-                                  stdout=subprocess.PIPE)
-            self.assertEqual((result["rc"], out), (proc.returncode, proc.stdout), shell)
+            for cmd in (sys.executable + " && sleep 0", sys.executable, "LANG=C " + sys.executable):
+                result, out, _ = self.exec_op({"cmd": cmd, "python": sys.executable, "executable": shell}, payload)
+                self.assertEqual(result["mode"], "warm")
+                proc = subprocess.run([shell, "-c", cmd], input=payload, stdout=subprocess.PIPE)
+                expected = 255 if proc.returncode < 0 else proc.returncode
+                self.assertEqual((result["rc"], out), (expected, proc.stdout), (shell, cmd))
+
+    def test_a_killed_module_under_become_keeps_the_shell_status(self):
+        payload = build_custom("import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n")
+        result, _, _ = self.exec_op({"cmd": sys.executable, "python": sys.executable, "executable": "/bin/sh",
+                                     "become": True}, payload)
+        self.assertEqual((result["mode"], result["rc"]), ("warm", 143))
 
     def test_module_tracebacks_match_vanilla(self):
         payload = build_custom(FAILING)

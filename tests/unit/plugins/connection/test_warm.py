@@ -93,6 +93,13 @@ class SessionErrorTests(unittest.TestCase):
         with self.assertRaisesRegex(AnsibleConnectionFailure, "censored"):
             warm._ssh_session_error(255, b"", b"secret", True)
 
+    def test_status_255_after_sending_data_is_reported_like_ssh_does(self):
+        for out in (b"", b"Traceback (most recent call last):\n"):
+            with self.assertRaisesRegex(AnsibleConnectionFailure,
+                                        '^Data could not be sent to remote host "web1". Make sure this host can be '
+                                        'reached over ssh: boom\\s*$'):
+                warm._ssh_session_error(255, out, b"boom\r\n", True, b"payload", "web1")
+
     def test_status_255_with_a_traceback_is_a_normal_result(self):
         warm._ssh_session_error(255, b"Traceback (most recent call last):\n", b"", False)
         warm._ssh_session_error(254, b"", b"boom", False)

@@ -236,6 +236,7 @@ pub struct Agent {
     born: std::time::Instant,
     output: Option<OutputSink>,
     prompted: bool,
+    became: bool,
     tty_lead: bool,
     output_budget: usize,
     pub hello: AgentHello,
@@ -294,6 +295,7 @@ impl Agent {
             known_bytes: 0,
             output: None,
             prompted: false,
+            became: become_.is_some(),
             tty_lead: false,
             output_budget: MAX_OUTPUT,
             used: std::time::Instant::now(),
@@ -687,6 +689,7 @@ impl Agent {
             "env": env,
             "tty": tty.is_some(),
             "term": tty.flatten(),
+            "become": self.became,
         });
         if python.is_some() && self.hello.capabilities.iter().any(|c| c == "dedup") {
             let budget = dedup::STORE_LIMIT.saturating_sub(self.known_bytes);

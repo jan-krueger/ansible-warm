@@ -111,6 +111,7 @@
             mode: signal
           vars:
             ansible_shell_executable: /bin/bash
+          ignore_unreachable: true
 
         - name: raw with a broken pipe
           ansible.builtin.raw: '(yes; echo "yes rc $?") | head -1; grep SigIgn /proc/self/status'
