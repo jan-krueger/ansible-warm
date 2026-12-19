@@ -511,6 +511,8 @@ impl Hub {
             "ControlMaster=no".into(),
             "-o".into(),
             "BatchMode=yes".into(),
+            "-o".into(),
+            "ProxyCommand=false".into(),
             "-T".into(),
             "--".into(),
             target.host.clone().into(),
@@ -951,6 +953,49 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
         ssh.into()
+    }
+
+    #[tokio::test]
+    async fn a_launch_never_connects_on_its_own_when_the_master_is_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::process::Command::new("ssh")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("connected");
+        let config = dir.path().join("config");
+        std::fs::write(
+            &config,
+            format!(
+                "Host web1\n  ProxyCommand sh -c 'touch {}; exit 1'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let ssh = dir.path().join("ssh");
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\nfor a; do [ \"$a\" = -O ] && exit 0; done\nexec ssh -F {} \"$@\"\n",
+                config.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hub = Hub::with_ssh(ssh.into());
+        let gone = Target {
+            control_path: dir.path().join("no-master").display().to_string(),
+            ..target()
+        };
+        let reply = hub
+            .launch(&gone, "true", None, &AgentOptions::default())
+            .await;
+        assert!(matches!(reply, Reply::Failed { .. }), "{reply:?}");
+        assert!(!marker.exists(), "ssh connected without the master");
     }
 
     #[tokio::test]
