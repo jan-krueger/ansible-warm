@@ -666,6 +666,8 @@ class Agent:
         executable = header.get("executable") or "/bin/sh"
         if not isinstance(executable, str) or not os.path.isabs(executable):
             raise OpError("executable must be an absolute path")
+        if not runnable(executable):
+            raise OpError("cannot run %s" % executable)
         reason = None
         if not isinstance(python, str):
             raw = None
@@ -1040,9 +1042,16 @@ def launch_environ():
     return env
 
 
+def runnable(path):
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def run_shell(executable, cmd, stdin, env=None):
-    proc = subprocess.Popen([executable, "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, close_fds=True, env=env, preexec_fn=default_exec_signals)
+    try:
+        proc = subprocess.Popen([executable, "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, close_fds=True, env=env, preexec_fn=default_exec_signals)
+    except (OSError, ValueError) as e:
+        raise OpError("could not start %s: %s" % (executable, e))
     out, err = proc.communicate(stdin)
     return proc.returncode, out, err
 
@@ -1055,7 +1064,10 @@ def default_exec_signals():
 
 
 def run_tty(executable, cmd, term, env=None):
-    master, slave = os.openpty()
+    try:
+        master, slave = os.openpty()
+    except OSError as e:
+        raise OpError("could not open a pty: %s" % e)
     try:
         name = os.ttyname(slave)
         env = dict(os.environ if env is None else env)
@@ -1064,9 +1076,11 @@ def run_tty(executable, cmd, term, env=None):
         if term:
             env["TERM"] = term
         pid = os.fork()
-    except BaseException:
+    except BaseException as e:
         os.close(master)
         os.close(slave)
+        if isinstance(e, OSError):
+            raise OpError("could not start %s: %s" % (executable, e))
         raise
     if pid == 0:
         try:

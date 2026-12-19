@@ -102,6 +102,18 @@
         - name: script with a broken pipe
           ansible.builtin.script: files/pipe.sh
 
+        - name: module with a missing shell executable
+          ansible.builtin.ping:
+          vars:
+            ansible_shell_executable: /bin/missing-shell
+          ignore_unreachable: true
+
+        - name: raw with a missing shell executable
+          ansible.builtin.raw: echo hello
+          args:
+            executable: /bin/missing-shell
+          ignore_unreachable: true
+
         - name: copy content
           ansible.builtin.copy:
             content: "hello\n"

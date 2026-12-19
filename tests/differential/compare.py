@@ -8,7 +8,7 @@ VOLATILE_KEYS = {"start", "end", "delta", "atime", "mtime", "ctime", "inode", "a
 VOLATILE_ENV = {"SSH_CLIENT", "SSH_CONNECTION", "XDG_SESSION_ID"}
 TEMP_NAME = re.compile(r"(\.|tmp)[A-Za-z0-9_]{8}")
 SUBSTITUTIONS = [
-    (re.compile(r"/[^\s'\"]*/\.ansible/tmp/ansible-tmp-(?:[0-9.]+-[0-9]+-[0-9]+|[0-9a-f-]{36})"), "<remote-tmp>"),
+    (re.compile(r"ansible-tmp-(?:[0-9.]+-[0-9]+-[0-9]+|[0-9a-f-]{36})"), "ansible-tmp-<id>"),
     (re.compile(r"/[^\s'\"]*?\.zip/"), "<zip>/"),
     (re.compile(r"/tmp/ansible_[A-Za-z0-9_.]+_payload_[A-Za-z0-9_]+"), "<payload-dir>"),
     (re.compile(r"\bj[0-9]+\.[0-9]+\b"), "<job>"),

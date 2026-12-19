@@ -195,6 +195,13 @@ class PayloadTests(unittest.TestCase):
             rc, out, _ = run()
             self.assertEqual((rc, int(out.split()[-1], 16)), (0, ours & ~python_ignores))
 
+    def test_a_shell_that_cannot_start_is_reported_as_not_run(self):
+        with self.assertRaises(agent_mod.OpError):
+            agent_mod.run_shell("/bin/missing-shell", "true", b"")
+        for executable in ("/bin/missing-shell", "/etc/passwd", "/tmp"):
+            with self.assertRaises(agent_mod.OpError):
+                self.exec_op({"cmd": "true", "executable": executable}, b"")
+
     def test_tty_commands_see_ssh_tty_like_an_ssh_session_with_a_tty(self):
         script = 'echo "${SSH_TTY-unset}"; tty'
         base = {"PATH": os.environ["PATH"]}
