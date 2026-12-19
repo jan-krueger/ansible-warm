@@ -7,6 +7,7 @@ import socket
 import struct
 import tempfile
 import threading
+import time
 import types
 import unittest
 
@@ -298,6 +299,39 @@ class TtyNoteTests(unittest.TestCase):
         self.assertEqual(self.note({"hostname": None, "log_level": "DEBUG3"}), b"Shared connection to web1 closed.\r\n")
         for level in ("QUIET", "FATAL", "ERROR", "error"):
             self.assertEqual(self.note({"hostname": "web1", "log_level": level}), b"")
+
+
+class HubStartTests(unittest.TestCase):
+    def stub(self, base, hub):
+        options = {"warm_hub": hub}
+        stub = types.SimpleNamespace(_warm_hub=None, _warm_hub_failed=False, get_option=options.get,
+                                     _warm_socket_path=lambda: (base, 4242), _warm_host=lambda: "web1")
+        for name in ("_warm_start_hub", "_warm_hub_gave_up"):
+            setattr(stub, name, getattr(warm.Connection, name).__get__(stub))
+        return stub
+
+    def test_a_hub_that_exits_is_reported_once_and_not_waited_for_again(self):
+        top = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, top, True)
+        base = os.path.join(top, "sockets")
+        hub = os.path.join(top, "fake-hub")
+        with open(hub, "w") as f:
+            f.write("#!/bin/sh\necho 'ansible-warm-hub[1] Error: cannot listen: \033[31mboom' >&2\nexit 1\n")
+        os.chmod(hub, 0o700)
+        warnings = []
+        original = warm.display.warning
+        warm.display.warning = warnings.append
+        try:
+            started = time.monotonic()
+            self.assertIsNone(warm.Connection._warm_client(self.stub(base, hub)))
+            self.assertLess(time.monotonic() - started, warm.HUB_START_WAIT)
+            self.assertTrue(os.path.exists(os.path.join(base, "hub-4242.failed")))
+            os.unlink(hub)
+            self.assertIsNone(warm.Connection._warm_client(self.stub(base, hub)))
+        finally:
+            warm.display.warning = original
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("status 1: ansible-warm-hub[1] Error: cannot listen: ?[31mboom", warnings[0])
 
 
 class Stub:

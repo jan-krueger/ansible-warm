@@ -344,7 +344,8 @@ class Connection(ConnectionBase):
             return self._warm_hub
         directory, run = self._warm_socket_path()
         path = os.path.join(directory, "hub-%d.sock" % run)
-        deadline = None
+        failed = os.path.join(directory, "hub-%d.failed" % run)
+        deadline = proc = None
         while True:
             problem = _private_dir_problem(directory)
             if problem is not None:
@@ -360,11 +361,20 @@ class Connection(ConnectionBase):
                 if not start:
                     return None
                 if deadline is None:
-                    deadline = time.monotonic() + HUB_START_WAIT
-                    if not self._warm_start_hub(directory, run):
+                    if os.path.exists(failed):
+                        display.vvv("ansible-warm: the hub failed to start earlier in this run; using plain ssh",
+                                    host=self._warm_host())
                         break
+                    deadline = time.monotonic() + HUB_START_WAIT
+                    proc = self._warm_start_hub(directory, run)
+                    if proc is None:
+                        break
+                elif proc.poll() not in (None, 0):
+                    self._warm_hub_gave_up(directory, run, "the hub exited with status %d" % proc.returncode)
+                    break
                 elif time.monotonic() > deadline:
-                    display.vvv("ansible-warm: hub not reachable: %s" % e, host=self._warm_host())
+                    self._warm_hub_gave_up(directory, run, "the hub did not answer within %.0f s (%s)" % (
+                        HUB_START_WAIT, e))
                     break
                 time.sleep(0.02)
         self._warm_hub_failed = True
@@ -373,18 +383,52 @@ class Connection(ConnectionBase):
     def _warm_start_hub(self, directory, run):
         hub = self.get_option("warm_hub")
         try:
-            subprocess.Popen(
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        except OSError as e:
+            display.warning("ansible-warm: cannot create %s (%s); using plain ssh" % (directory, e))
+            return None
+        problem = _private_dir_problem(directory)
+        if problem is not None:
+            display.warning("ansible-warm: not using the hub, %s %s; using plain ssh" % (directory, problem))
+            return None
+        try:
+            log = os.open(os.path.join(directory, "hub-%d.log" % run),
+                          os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        except OSError as e:
+            display.warning("ansible-warm: cannot create the hub log in %s (%s); using plain ssh" % (directory, e))
+            return None
+        try:
+            return subprocess.Popen(
                 [hub, "--parent-pid", str(run), "--socket-dir", directory],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=log,
                 close_fds=True,
                 start_new_session=True,
             )
-            return True
         except OSError as e:
             display.warning("ansible-warm: cannot start the hub %r (%s); using plain ssh" % (hub, e))
-            return False
+            return None
+        finally:
+            os.close(log)
+
+    def _warm_hub_gave_up(self, directory, run, why):
+        log = os.path.join(directory, "hub-%d.log" % run)
+        try:
+            with open(log, "rb") as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 2048))
+                tail = f.read()
+        except OSError:
+            tail = b""
+        lines = [line for line in to_text(tail, errors="replace").splitlines() if line.strip()]
+        detail = "".join(c if c.isprintable() else "?" for c in lines[-1]) if lines else ""
+        display.warning("ansible-warm: not using the hub for this run, %s%s; see %s; using plain ssh" % (
+            why, ": " + detail if detail else "", log))
+        try:
+            os.close(os.open(os.path.join(directory, "hub-%d.failed" % run),
+                             os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600))
+        except OSError:
+            pass
 
     def _warm_host(self):
         return self._warm_delegate.get_option("host")

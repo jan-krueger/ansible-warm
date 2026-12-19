@@ -132,17 +132,18 @@ fn main() -> ExitCode {
             server::serve(listener, cfg, shutdown_signal(args.parent_pid)).await,
         )
     });
-    drop(run);
-    match stop {
+    let code = match stop {
         Ok(stop) => {
             log_info!("stopped: {stop:?}");
             ExitCode::SUCCESS
         }
         Err(e) => {
-            log_error!("cannot listen: {e}");
+            log_error!("cannot listen on {}: {e}", run.socket_path().display());
             ExitCode::from(1)
         }
-    }
+    };
+    drop(run);
+    code
 }
 
 #[cfg(test)]

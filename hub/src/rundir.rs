@@ -43,6 +43,7 @@ fn refuse(path: &Path, why: &str) -> io::Error {
 #[derive(Debug)]
 pub struct RunDir {
     socket: PathBuf,
+    log: PathBuf,
     _lock: File,
 }
 
@@ -75,6 +76,7 @@ pub fn claim(dir: &Path, run: u32, uid: u32) -> io::Result<Claim> {
     }
     Ok(Claim::Claimed(RunDir {
         socket: dir.join(format!("hub-{run}.sock")),
+        log: dir.join(format!("hub-{run}.log")),
         _lock: lock,
     }))
 }
@@ -100,6 +102,9 @@ impl RunDir {
 impl Drop for RunDir {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.socket);
+        if fs::symlink_metadata(&self.log).is_ok_and(|m| m.is_file() && m.len() == 0) {
+            let _ = fs::remove_file(&self.log);
+        }
     }
 }
 
@@ -144,6 +149,21 @@ mod tests {
         let dir = base.path().join("run");
         ensure_private_dir(&dir, own_uid()).unwrap();
         assert!(ensure_private_dir(&dir, own_uid().wrapping_add(1)).is_err());
+    }
+
+    #[test]
+    fn an_empty_log_goes_with_the_hub_and_a_log_with_errors_stays() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("run");
+        for (run, text) in [(7, ""), (8, "error\n")] {
+            let Claim::Claimed(claimed) = claim(&dir, run, own_uid()).unwrap() else {
+                panic!("not claimed");
+            };
+            let log = dir.join(format!("hub-{run}.log"));
+            fs::write(&log, text).unwrap();
+            drop(claimed);
+            assert_eq!(log.exists(), !text.is_empty(), "{run}");
+        }
     }
 
     #[test]
