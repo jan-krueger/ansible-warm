@@ -10,13 +10,22 @@ ctl() { compose exec -T controller "$@"; }
 up() {
   mkdir -p .state/hostkeys/{jump,target-a,target-b,target-py37,target-py38,target-py313}
   [ -f .state/lab_key ] || ssh-keygen -q -t ed25519 -N '' -C ansible-warm-lab -f .state/lab_key
-  compose up -d --build --wait 2>/dev/null || compose up -d --build
-  sleep 2
-  {
-    ctl ssh-keyscan -t ed25519 jump
-    compose exec -T jump ssh-keyscan -t ed25519 target-a target-b target-py37 target-py38 target-py313
-  } 2>/dev/null | sort -u > .state/known_hosts
-  echo "lab is up; known_hosts has $(wc -l < .state/known_hosts) entries"
+  compose up -d --build --wait
+  local tries=0
+  while :; do
+    {
+      ctl ssh-keyscan -t ed25519 jump
+      compose exec -T jump ssh-keyscan -t ed25519 target-a target-b target-py37 target-py38 target-py313
+    } 2>/dev/null | sort -u > .state/known_hosts
+    [ "$(wc -l < .state/known_hosts)" -eq 6 ] && break
+    tries=$((tries + 1))
+    if [ $tries -ge 30 ]; then
+      echo "only $(wc -l < .state/known_hosts) of 6 hosts answered ssh-keyscan" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  echo "lab is up; known_hosts has 6 entries"
 }
 
 build_hub() {
