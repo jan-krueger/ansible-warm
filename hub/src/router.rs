@@ -452,6 +452,11 @@ fn settle(
 ) -> Reply {
     match result {
         Ok(reply) => reply,
+        Err(AgentError::Remote { code, message }) if code == "stale" => {
+            log_debug!("agent for {} retired: {message}", target.host);
+            **guard = None;
+            Reply::failed(ErrorCode::AgentRetired, message)
+        }
         Err(AgentError::Remote { message, .. }) => Reply::failed(ErrorCode::Failed, message),
         Err(e) => {
             log_info!("agent for {} lost: {e}", target.host);
@@ -616,6 +621,40 @@ mod tests {
             Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::BecomeIncorrect),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn stale_agent_is_dropped_so_the_next_call_launches_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = format!(
+            "PYTHONPATH={} {}",
+            dir.path().display(),
+            agent::stage0("python3", agent::AGENT_SOURCE).unwrap()
+        );
+        let argv: Vec<OsString> = vec!["sh".into(), "-c".into(), command.into()];
+        let started = Agent::spawn(&argv, &AgentOptions::default(), None)
+            .await
+            .unwrap();
+        let mut guard = Arc::new(AsyncMutex::new(Some(started))).lock_owned().await;
+        let ok = |out: agent::Output| Reply::ok(json!({ "rc": out.result.rc }));
+        let first = guard.as_mut().unwrap().exec("true", None, None, b"").await;
+        assert!(matches!(
+            settle(&mut guard, &target(), first.map(ok)),
+            Reply::Done { .. }
+        ));
+        std::fs::write(dir.path().join("installed.py"), "").unwrap();
+        let second = guard.as_mut().unwrap().exec("true", None, None, b"").await;
+        match settle(&mut guard, &target(), second.map(ok)) {
+            Reply::Failed { code, message } => {
+                assert_eq!(code, ErrorCode::AgentRetired);
+                assert!(
+                    message.contains("changed since the agent started"),
+                    "{message}"
+                );
+            }
+            Reply::Done { .. } => panic!("stale agent ran the command"),
+        }
+        assert!(guard.is_none());
     }
 
     #[test]

@@ -420,8 +420,10 @@ class Connection(ConnectionBase):
             try:
                 result, out, err = client.call(request, in_data or b"")
             except HubError as e:
-                if e.code != "need_launch":
+                if e.code not in ("need_launch", "agent_retired"):
                     raise
+                if e.code == "agent_retired":
+                    display.vvv("ansible-warm: restarting the agent: %s" % e, host=self._warm_host())
                 self._warm_launch(client, target, inner if payload_is_python else None)
                 started = time.monotonic()
                 result, out, err = client.call(request, in_data or b"")

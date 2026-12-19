@@ -49,6 +49,10 @@ class DedupMismatch(OpError):
     code = "dedup_mismatch"
 
 
+class Stale(OpError):
+    code = "stale"
+
+
 class Channel:
     def __init__(self, reader, writer):
         self.reader = reader
@@ -252,6 +256,80 @@ else:
     CachedZipImporter = None
 
 
+def stat_key(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def group_list():
+    try:
+        import pwd
+        entry = pwd.getpwuid(os.geteuid())
+        return sorted(set(os.getgrouplist(entry.pw_name, entry.pw_gid)))
+    except Exception:
+        return None
+
+
+def import_dirs():
+    dirs = [p for p in sys.path if p]
+    try:
+        import site
+        if site.ENABLE_USER_SITE:
+            dirs.append(site.getusersitepackages())
+    except Exception:
+        pass
+    return tuple(sorted(set(dirs)))
+
+
+def library_dirs():
+    dirs = ["/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib"]
+    try:
+        import sysconfig
+        arch = sysconfig.get_config_var("MULTIARCH")
+        if arch:
+            dirs += ["/lib/" + arch, "/usr/lib/" + arch]
+    except Exception:
+        pass
+    return tuple(dirs)
+
+
+class HostState:
+    FILES = (
+        "/etc/ld.so.cache",
+        "/etc/localtime",
+        "/etc/environment",
+        "/etc/default/locale",
+        "/etc/locale.conf",
+        "/etc/security/limits.conf",
+        "/etc/security/limits.d",
+        "/etc/sudoers",
+        "/etc/sudoers.d",
+    )
+    IDENTITY = ("/etc/group", "/etc/passwd")
+
+    def __init__(self, paths=None):
+        if paths is None:
+            paths = self.FILES + library_dirs() + import_dirs()
+        self.paths = tuple(sorted(set(paths), key=paths.index))
+        self.stats = [stat_key(p) for p in self.paths]
+        self.identity = [stat_key(p) for p in self.IDENTITY]
+        self.groups = group_list()
+
+    def changed(self):
+        for path, key in zip(self.paths, self.stats):
+            if stat_key(path) != key:
+                return path
+        identity = [stat_key(p) for p in self.IDENTITY]
+        if identity != self.identity:
+            if group_list() != self.groups:
+                return "group membership"
+            self.identity = identity
+        return None
+
+
 class ModuleCache:
     def __init__(self, workdir, keep=ZIP_FILES):
         self.workdir = workdir
@@ -367,6 +445,7 @@ class Agent:
         self.ch = channel
         self.workdir = workdir
         self.cache = ModuleCache(workdir)
+        self.host = HostState()
         self.blobs = {}
         self.blob_bytes = 0
         self.audit = False
@@ -440,6 +519,8 @@ class Agent:
                     raise OpError("unknown operation %r" % op)
             except OpError as e:
                 self.ch.send_json(ERROR, request, {"code": e.code, "message": str(e)})
+                if isinstance(e, Stale):
+                    return
 
     def collect_stdin(self, request):
         parts = []
@@ -461,6 +542,10 @@ class Agent:
         cmd = header.get("cmd")
         if not isinstance(cmd, str):
             raise OpError("exec needs cmd")
+        changed = self.host.changed()
+        if changed is not None:
+            self.log("agent retiring: %s changed" % changed)
+            raise Stale("%s changed since the agent started" % changed)
         python = header.get("python")
         spec = header.get("dedup")
         timing = {}

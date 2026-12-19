@@ -260,6 +260,79 @@ class RebuildTests(unittest.TestCase):
         self.assertRaises(agent_mod.DedupMismatch, self.agent.rebuild, {"prefix": "x"}, b"")
 
 
+class HostStateTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.file = os.path.join(self.dir, "watched")
+        self.group = os.path.join(self.dir, "group")
+        for path in (self.file, self.group):
+            with open(path, "w") as f:
+                f.write("a\n")
+        self.missing = os.path.join(self.dir, "later")
+        self.saved = (agent_mod.HostState.IDENTITY, agent_mod.group_list)
+        agent_mod.HostState.IDENTITY = (self.group,)
+        self.groups = [1000]
+        agent_mod.group_list = lambda: list(self.groups)
+
+    def tearDown(self):
+        agent_mod.HostState.IDENTITY, agent_mod.group_list = self.saved
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def replace(self, path, data):
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(data)
+        os.rename(tmp, path)
+
+    def test_unchanged_host_is_not_stale(self):
+        state = agent_mod.HostState([self.file, self.missing])
+        self.assertIsNone(state.changed())
+        self.assertIsNone(state.changed())
+
+    def test_replaced_or_created_files_are_reported(self):
+        state = agent_mod.HostState([self.file, self.missing])
+        self.replace(self.file, "a\n")
+        self.assertEqual(state.changed(), self.file)
+        state = agent_mod.HostState([self.file, self.missing])
+        os.mkdir(self.missing)
+        self.assertEqual(state.changed(), self.missing)
+
+    def test_group_file_changes_only_count_when_our_groups_change(self):
+        state = agent_mod.HostState([self.file])
+        self.replace(self.group, "other user added\n")
+        self.assertIsNone(state.changed())
+        self.groups.append(2000)
+        self.assertIsNone(state.changed())
+        self.replace(self.group, "we were added\n")
+        self.assertEqual(state.changed(), "group membership")
+
+    def test_default_state_watches_the_import_path(self):
+        state = agent_mod.HostState()
+        for path in sys.path:
+            if path:
+                self.assertIn(path, state.paths)
+        self.assertIn("/etc/ld.so.cache", state.paths)
+        self.assertIn("/usr/lib", state.paths)
+        self.assertEqual(len(state.paths), len(set(state.paths)))
+
+    def test_stale_agent_refuses_the_request_and_stops(self):
+        frames = io.BytesIO()
+        ch = agent_mod.Channel(io.BytesIO(), frames)
+        ch.send(agent_mod.REQUEST, 1, json.dumps({"op": "exec", "cmd": "touch %s" % self.missing}).encode())
+        ch.send(agent_mod.STDIN_END, 1, b"")
+        ch.send(agent_mod.PING, 0, b"")
+        sent = io.BytesIO()
+        agent = agent_mod.Agent(agent_mod.Channel(io.BytesIO(frames.getvalue()), sent), self.dir)
+        agent.host = agent_mod.HostState([self.file])
+        self.replace(self.file, "b\n")
+        agent.serve()
+        reply = agent_mod.Channel(io.BytesIO(sent.getvalue()), io.BytesIO())
+        kind, request, body = reply.recv()
+        self.assertEqual((kind, request, json.loads(body.decode())["code"]), (agent_mod.ERROR, 1, "stale"))
+        self.assertRaises(EOFError, reply.recv)
+        self.assertFalse(os.path.exists(self.missing))
+
+
 class ChannelTests(unittest.TestCase):
     def roundtrip(self, frames):
         out = io.BytesIO()
