@@ -423,6 +423,10 @@ class Connection(ConnectionBase):
 
     def set_options(self, task_keys=None, var_options=None, direct=None):
         super().set_options(task_keys=task_keys, var_options=var_options, direct=direct)
+        for name in getattr(self, "ansible_aliases", None) or ():
+            if not C.config.get_configuration_definitions("connection", name):
+                C.config.initialize_plugin_configuration_definitions(
+                    "connection", name, C.config.get_configuration_definitions("connection", self._load_name))
         self._warm_delegate.set_options(task_keys=task_keys, var_options=var_options, direct=direct)
         if self.get_option("warm_enabled") and not self._warm_delegate.get_option("control_path"):
             key = "\0".join(str(self._warm_delegate.get_option(n)) for n in ("host", "port", "remote_user"))

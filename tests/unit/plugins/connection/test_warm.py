@@ -624,6 +624,17 @@ class RealPluginTests(unittest.TestCase):
         finally:
             connection_loader.find_plugin_with_context = original
 
+    def test_options_are_found_by_the_name_the_connection_is_used_under(self):
+        from ansible import constants as C
+        c = self.connection()
+        names = getattr(c, "ansible_aliases", None)
+        if not names:
+            self.skipTest("this ansible-core has no plugin aliases")
+        for name in names:
+            self.assertEqual(C.config.get_plugin_options_from_var("connection", name, "ansible_host"), ["host"])
+            self.assertEqual(C.config.get_plugin_options_from_var("connection", name, "ansible_user"),
+                             C.config.get_plugin_options_from_var("connection", "ssh", "ansible_user"))
+
     def test_set_option_reaches_the_ssh_delegate(self):
         c = self.connection()
         c.set_option("timeout", 3)
