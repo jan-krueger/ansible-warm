@@ -233,8 +233,12 @@ pub struct Agent {
     used: std::time::Instant,
     born: std::time::Instant,
     output: Option<OutputSink>,
+    prompted: bool,
+    tty_lead: bool,
     pub hello: AgentHello,
 }
+
+const TTY_LEAD: &[u8] = b"\r\n";
 
 pub type OutputSink = mpsc::Sender<(FrameType, Zeroizing<Vec<u8>>)>;
 
@@ -286,6 +290,8 @@ impl Agent {
             known: HashSet::new(),
             known_bytes: 0,
             output: None,
+            prompted: false,
+            tty_lead: false,
             used: std::time::Instant::now(),
             born: std::time::Instant::now(),
             hello: placeholder_hello(),
@@ -415,6 +421,7 @@ impl Agent {
                     let raw = self.writer.get_mut();
                     raw.write_all(&line).await.map_err(FrameError::from)?;
                     raw.flush().await.map_err(FrameError::from)?;
+                    self.prompted = true;
                 }
             }
         }
@@ -495,6 +502,34 @@ impl Agent {
         self.broken
     }
 
+    async fn deliver(
+        &self,
+        out: &mut Output,
+        kind: FrameType,
+        data: Zeroizing<Vec<u8>>,
+    ) -> Result<(), AgentError> {
+        if let Some(sink) = &self.output {
+            return sink
+                .send((kind, data))
+                .await
+                .map_err(|_| AgentError::Protocol("the client went away".into()));
+        }
+        let total = out.stdout.len() + out.stderr.len() + data.len();
+        if total > MAX_OUTPUT {
+            return Err(AgentError::Protocol("output exceeds the limit".into()));
+        }
+        let target = if kind == FrameType::Stdout {
+            &mut out.stdout
+        } else {
+            &mut out.stderr
+        };
+        target
+            .try_reserve(data.len())
+            .map_err(|_| AgentError::Protocol("not enough memory for the output".into()))?;
+        target.extend_from_slice(&data);
+        Ok(())
+    }
+
     async fn call_inner(
         &mut self,
         header: &serde_json::Value,
@@ -535,28 +570,22 @@ impl Agent {
                     f.kind, f.request
                 )));
             }
+            if std::mem::take(&mut self.tty_lead)
+                && matches!(
+                    f.kind,
+                    FrameType::Stdout | FrameType::Stderr | FrameType::Result
+                )
+            {
+                self.deliver(
+                    &mut out,
+                    FrameType::Stdout,
+                    Zeroizing::new(TTY_LEAD.to_vec()),
+                )
+                .await?;
+            }
             match f.kind {
-                FrameType::Stdout | FrameType::Stderr if self.output.is_some() => {
-                    if let Some(sink) = &self.output {
-                        sink.send((f.kind, f.body))
-                            .await
-                            .map_err(|_| AgentError::Protocol("the client went away".into()))?;
-                    }
-                }
                 FrameType::Stdout | FrameType::Stderr => {
-                    let total = out.stdout.len() + out.stderr.len() + f.body.len();
-                    if total > MAX_OUTPUT {
-                        return Err(AgentError::Protocol("output exceeds the limit".into()));
-                    }
-                    let target = if f.kind == FrameType::Stdout {
-                        &mut out.stdout
-                    } else {
-                        &mut out.stderr
-                    };
-                    target.try_reserve(f.body.len()).map_err(|_| {
-                        AgentError::Protocol("not enough memory for the output".into())
-                    })?;
-                    target.extend_from_slice(&f.body);
+                    self.deliver(&mut out, f.kind, f.body).await?;
                 }
                 FrameType::Result => {
                     out.result = json::parse(&f.body)?;
@@ -603,10 +632,12 @@ impl Agent {
         tty: Option<Option<&str>>,
         stdin: &[u8],
     ) -> Result<Output, AgentError> {
+        self.tty_lead = tty.is_some() && self.prompted;
         let out = self
             .exec_unchecked(cmd, python, executable, env, tty, stdin)
             .await;
         self.output = None;
+        self.tty_lead = false;
         let out = out?;
         if !out.result.rc.is_some_and(|rc| (-255..=255).contains(&rc)) {
             self.broken = true;
@@ -1452,6 +1483,39 @@ exit 1
                 .stdout,
             b"ok\n"
         );
+    }
+
+    #[tokio::test]
+    async fn tty_runs_after_a_password_prompt_start_with_the_newline_sudo_prints() {
+        let (r, _) = fake_sudo(Some("good"), "").await;
+        let mut agent = r.unwrap();
+        let tty = agent
+            .exec("echo ok", None, None, None, Some(None), b"")
+            .await
+            .unwrap();
+        assert_eq!(tty.stdout, b"\r\nok\r\n");
+        let piped = agent
+            .exec("echo ok", None, None, None, None, b"")
+            .await
+            .unwrap();
+        assert_eq!(piped.stdout, b"ok\n");
+        let (sink, mut queue): (OutputSink, _) = mpsc::channel(8);
+        agent.stream_output(Some(sink));
+        let silent = agent
+            .exec("exit 3", None, None, None, Some(None), b"")
+            .await
+            .unwrap();
+        assert_eq!(silent.result.rc, Some(3));
+        let (kind, data) = queue.recv().await.unwrap();
+        assert_eq!((kind, data.as_slice()), (FrameType::Stdout, &b"\r\n"[..]));
+        assert!(queue.recv().await.is_none());
+
+        let mut plain = start().await;
+        let tty = plain
+            .exec("echo ok", None, None, None, Some(None), b"")
+            .await
+            .unwrap();
+        assert_eq!(tty.stdout, b"ok\r\n");
     }
 
     #[tokio::test]
