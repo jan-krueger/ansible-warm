@@ -1042,9 +1042,16 @@ def launch_environ():
 
 def run_shell(executable, cmd, stdin, env=None):
     proc = subprocess.Popen([executable, "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, close_fds=True, env=env)
+                            stderr=subprocess.PIPE, close_fds=True, env=env, preexec_fn=default_exec_signals)
     out, err = proc.communicate(stdin)
     return proc.returncode, out, err
+
+
+def default_exec_signals():
+    restore_signals()
+    for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.SIG_DFL)
 
 
 def run_tty(executable, cmd, term, env=None):
@@ -1064,6 +1071,7 @@ def run_tty(executable, cmd, term, env=None):
     if pid == 0:
         try:
             os.close(master)
+            default_exec_signals()
             os.setsid()
             fd = os.open(name, os.O_RDWR)
             for target in (0, 1, 2):

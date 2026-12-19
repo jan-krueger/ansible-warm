@@ -184,6 +184,17 @@ class PayloadTests(unittest.TestCase):
             self.assertEqual(seen_by_shell, "unset", line)
         self.assertEqual(len(list(filter(None, out))), 2)
 
+    @unittest.skipUnless(os.path.exists("/proc/self/status"), "needs /proc")
+    def test_commands_start_with_default_signal_dispositions_like_sshd_gives(self):
+        script = "grep SigIgn /proc/self/status"
+        with open("/proc/self/status") as f:
+            ours = int([line.split()[1] for line in f if line.startswith("SigIgn:")][0], 16)
+        python_ignores = sum(1 << (getattr(signal, n) - 1) for n in ("SIGPIPE", "SIGXFZ", "SIGXFSZ") if hasattr(signal, n))
+        for run in (lambda: agent_mod.run_shell("/bin/sh", script, b""),
+                    lambda: agent_mod.run_tty("/bin/sh", script, None)):
+            rc, out, _ = run()
+            self.assertEqual((rc, int(out.split()[-1], 16)), (0, ours & ~python_ignores))
+
     def test_tty_commands_see_ssh_tty_like_an_ssh_session_with_a_tty(self):
         script = 'echo "${SSH_TTY-unset}"; tty'
         base = {"PATH": os.environ["PATH"]}

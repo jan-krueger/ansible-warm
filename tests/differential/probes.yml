@@ -94,6 +94,14 @@
           ansible.builtin.script: files/probe.sh
           become: true
 
+        - name: raw with a broken pipe
+          ansible.builtin.raw: '(yes; echo "yes rc $?") | head -1; grep SigIgn /proc/self/status'
+          args:
+            executable: /bin/sh
+
+        - name: script with a broken pipe
+          ansible.builtin.script: files/pipe.sh
+
         - name: copy content
           ansible.builtin.copy:
             content: "hello\n"
