@@ -26,13 +26,19 @@ for pipelining in ${PIPELINING:-True False}; do
       echo "$label pipelining=$pipelining $mode: exit $rc"
       [ $rc -eq 0 ] || { grep -A3 "^fatal:" "$run.log" | grep -v "^--" | head -8 | sed 's/^/   /'; exit 1; }
       if [ $mode = warm ]; then
-        grep -oE "ansible-warm: (agent for [^ ]+ as [^ ]+|[a-z]+ via plain ssh|module ran in the shell at vanilla speed: [^/]*)" "$run.log" \
-          | sed -E 's/^ansible-warm: //; s/ +$//' | sort | uniq -c | sed 's/^/   /'
-        if grep -E "ansible-warm: (module ran in the shell at vanilla speed|[a-z]+ via plain ssh)" "$run.log" \
-            | grep -vE "vanilla speed: (${EXPECTED_FALLBACKS:-LANG needs a fresh interpreter})" | grep -q .; then
-          echo "   unexpected fallback to vanilla speed"
+        awk '/^TASK \[/ { t = $0; sub(/^TASK \[/, "", t); sub(/\] \**$/, "", t) }
+             /ansible-warm: ((exec|put|fetch) via plain ssh|module ran in the shell at vanilla speed)|\[WARNING\]: ansible-warm/ {
+               l = $0; w = (l ~ /\[WARNING\]/); sub(/.*ansible-warm: /, "", l); sub(/ total=[^ ]*$/, "", l)
+               print t ": " (w ? "warning: " : "") l }' "$run.log" > "$run.fallbacks"
+        sort "$run.fallbacks" | uniq -c | sed 's/^/   /'
+        if grep -vE -f "$here/expected-fallbacks" "$run.fallbacks" | grep -q .; then
+          echo "   unexpected fallback or warning:"
+          grep -vE -f "$here/expected-fallbacks" "$run.fallbacks" | sort -u | sed 's/^/     /'
           exit 1
         fi
+        for host in $(ansible "${DIFF_HOSTS:-targets}" --list-hosts 2>/dev/null | tail -n +2); do
+          grep -q "ansible-warm: agent for $host as " "$run.log" || { echo "   no agent on $host"; exit 1; }
+        done
       fi
     ) || status=1
   done

@@ -356,6 +356,7 @@ class Connection(ConnectionBase):
         self._warm_target_cache = None
         self._warm_run = kwargs.get("ansible_playbook_pid")
         self._warm_note = None
+        self._warm_why = None
 
     def set_options(self, task_keys=None, var_options=None, direct=None):
         super().set_options(task_keys=task_keys, var_options=var_options, direct=direct)
@@ -504,7 +505,7 @@ class Connection(ConnectionBase):
             self._warm_target_cache = cp
         cp = self._warm_target_cache
         if not cp or not os.path.exists(cp):
-            display.vvvv("ansible-warm: no ssh master at %s yet, using plain ssh" % cp, host=self._warm_host())
+            self._warm_why = "no ssh master yet"
             return None
         return {"control_path": cp, "host": self._warm_host(), "become_user": become_user, "become_key": become_key}
 
@@ -627,22 +628,26 @@ class Connection(ConnectionBase):
             return None
         executable, inner, sleep = self._warm_unwrap(cmd)
         if executable is None:
+            self._warm_why = "not run through a shell"
             return None
         become_user = None
         if inner in self._warm_built:
             if self.become.name != "sudo":
+                self._warm_why = "become method %s" % self.become.name
                 return None
             become_user = self.become.get_option("become_user") or "root"
             inner = self._warm_built[inner]
             executable = getattr(self._shell, "executable", None) or "/bin/sh"
         client = self._warm_client()
         if client is None:
+            self._warm_why = "no hub"
             return None
         try:
             become_key = None
             if become_user is not None:
                 become_key = self._warm_become_key(client)
                 if become_key is None:
+                    self._warm_why = "the hub cannot key become"
                     return None
             target = self._warm_target(client, become_user, become_key)
             if target is None:
@@ -705,6 +710,7 @@ class Connection(ConnectionBase):
             display.warning("ansible-warm: no agent on %s, using plain ssh: %s" % (self._warm_host(), e))
         else:
             display.vvv("ansible-warm: using plain ssh (%s: %s)" % (e.code, e), host=self._warm_host())
+        self._warm_why = e.code
         return None
 
     def exec_command(self, cmd, in_data=None, sudoable=True):
@@ -730,15 +736,21 @@ class Connection(ConnectionBase):
             self._warm_plain("put", started)
 
     def _warm_fast_put(self, in_path, out_path):
-        if not self.get_option("warm_enabled") or not os.path.isabs(out_path):
+        if not self.get_option("warm_enabled"):
+            return False
+        if not os.path.isabs(out_path):
+            self._warm_why = "relative path"
             return False
         try:
             if os.path.getsize(in_path) > int(self.get_option("warm_put_max")):
+                self._warm_why = "larger than warm_put_max"
                 return False
         except OSError:
+            self._warm_why = "unreadable source"
             return False
         client = self._warm_client()
         if client is None:
+            self._warm_why = "no hub"
             return False
         try:
             target = self._warm_target(client, None)
@@ -760,6 +772,7 @@ class Connection(ConnectionBase):
 
     def fetch_file(self, in_path, out_path):
         super().fetch_file(in_path, out_path)
+        self._warm_why = "fetch is not offloaded"
         started = time.monotonic()
         try:
             return self._warm_delegate.fetch_file(in_path, out_path)
@@ -768,7 +781,9 @@ class Connection(ConnectionBase):
 
     def _warm_plain(self, op, started):
         if self.get_option("warm_enabled"):
-            display.vvvv("ansible-warm: %s via plain ssh total=%s" % (op, _ms(started)), host=self._warm_host())
+            display.vvv("ansible-warm: %s via plain ssh (%s) total=%s" % (op, self._warm_why, _ms(started)),
+                        host=self._warm_host())
+        self._warm_why = None
 
     def reset(self):
         client = self._warm_client(start=False) if self.get_option("warm_enabled") else None

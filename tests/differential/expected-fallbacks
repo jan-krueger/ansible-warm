@@ -1,0 +1,5 @@
+^reset the work directory: exec via plain ssh \(no ssh master yet\)$
+^raw: exec via plain ssh \(not run through a shell\)$
+^(module|raw) with a missing shell executable: exec via plain ssh \(failed\)$
+^env with a startup variable in the task environment: module ran in the shell at vanilla speed: LANG needs a fresh interpreter$
+^fetch: fetch via plain ssh \(fetch is not offloaded\)$

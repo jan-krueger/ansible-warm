@@ -15,10 +15,11 @@ known in `compare.py`.
 - `compare.py`: normalizes volatile values (times, temp names, ports) and
   prints the differences.
 - `run.sh`: runs inside a controller that can reach the lab, with and
-  without pipelining. It also lists warm's agents and fallbacks, and fails
-  on any fallback to vanilla speed whose reason is not in
-  `EXPECTED_FALLBACKS` (a regex, by default the probe that sets `LANG`), so a
-  silent loss of speed fails even when the results match.
+  without pipelining. It lists every exec, put and fetch warm sent over
+  plain ssh, and every module it ran at vanilla speed, as "task: reason".
+  It fails when one of them, or an ansible-warm warning, is not matched by
+  `expected-fallbacks` (one regex per line), or when a host never got an
+  agent, so a silent loss of speed fails even when the results match.
 - `matrix.sh`: runs `run.sh` for several ansible-core versions, each in its
   own container with a cached virtualenv (`tests/with-ansible.sh`), against
   the targets with the Pythons that version supports: the 3.11 targets plus
