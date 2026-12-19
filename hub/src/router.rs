@@ -79,10 +79,6 @@ pub enum ClientRequest {
         path: String,
         mode: Option<u32>,
     },
-    Fetch {
-        target: Target,
-        path: String,
-    },
 }
 
 impl ClientRequest {
@@ -401,28 +397,6 @@ impl Hub {
                             "timing": r.timing,
                             "hub_ms": hub_ms,
                         }))
-                    }),
-                )
-            }
-            ClientRequest::Fetch { target, path } => {
-                if let Err(r) = check_remote_path(&path) {
-                    return r;
-                }
-                let mut guard = match self.agent(&target) {
-                    Ok(g) => g,
-                    Err(r) => return r,
-                };
-                let Some(agent) = live(&mut guard, self.agent_lifetime) else {
-                    return need_launch();
-                };
-                let result = agent.fetch(&path).await;
-                settle(
-                    &mut guard,
-                    &target,
-                    result.map(|data| Reply::Done {
-                        result: json!({ "size": data.len(), "sha256": agent::sha256_hex(&data) }),
-                        stdout: data,
-                        stderr: Vec::new(),
                     }),
                 )
             }
@@ -1540,9 +1514,10 @@ mod tests {
     #[tokio::test]
     async fn relative_paths_are_refused() {
         let hub = Hub::new();
-        let req = ClientRequest::Fetch {
+        let req = ClientRequest::Put {
             target: target(),
             path: "etc/passwd".into(),
+            mode: None,
         };
         match hub.handle(req, b"").await {
             Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),

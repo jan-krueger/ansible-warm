@@ -19,7 +19,7 @@ import zipimport
 
 PROTO = 1
 VERSION = "0.1.0"
-CAPABILITIES = ["exec", "put", "fetch", "dedup"]
+CAPABILITIES = ["exec", "put", "dedup"]
 
 HELLO, REQUEST, STDIN, STDIN_END, STDOUT, STDERR, RESULT, ERROR, CANCEL, PING, PONG = range(1, 12)
 JSON_TYPES = (HELLO, REQUEST, RESULT, ERROR)
@@ -630,8 +630,6 @@ class Agent:
                     self.op_exec(request, header, stdin, started)
                 elif op == "put":
                     self.op_put(request, header)
-                elif op == "fetch":
-                    self.op_fetch(request, header)
                 else:
                     raise OpError("unknown operation %r" % op)
             except OpError as e:
@@ -925,27 +923,6 @@ class Agent:
             raise OpError("cannot write %s: %s" % (path, e.strerror))
         self.log("put size=%d path=%s" % (size, path))
         self.ch.send_json(RESULT, request, {"size": size, "sha256": digest.hexdigest(), "timing": timing})
-
-    def op_fetch(self, request, header):
-        self.retire_if_changed()
-        path = header.get("path")
-        if not isinstance(path, str) or not os.path.isabs(path):
-            raise OpError("fetch needs an absolute path")
-        digest = hashlib.sha256()
-        size = 0
-        try:
-            with open(path, "rb") as f:
-                while True:
-                    chunk = f.read(self.ch.data_limit)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-                    size += len(chunk)
-                    self.ch.send(STDOUT, request, chunk, flush=False)
-        except OSError as e:
-            raise OpError("cannot read %s: %s" % (path, e.strerror))
-        self.log("fetch size=%d path=%s" % (size, path))
-        self.ch.send_json(RESULT, request, {"size": size, "sha256": digest.hexdigest()})
 
 
 def elapsed_ms(started):

@@ -723,7 +723,7 @@ class HostStateTests(unittest.TestCase):
 
     def test_stale_agent_refuses_transfers_after_reading_the_upload(self):
         target = os.path.join(self.dir, "put-target")
-        for header, data in (({"op": "put", "path": target}, b"x" * 100), ({"op": "fetch", "path": self.file}, None)):
+        for header, data in (({"op": "put", "path": target}, b"x" * 100),):
             frames = io.BytesIO()
             ch = agent_mod.Channel(io.BytesIO(), frames)
             ch.send(agent_mod.REQUEST, 1, json.dumps(header).encode())

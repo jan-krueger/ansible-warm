@@ -27,7 +27,7 @@ const STDERR_TAIL: usize = 4096;
 const STDERR_BUDGET: usize = 1 << 20;
 const BECOME_OUTPUT: usize = 64 * 1024;
 const WRITE_BUFFER: usize = 2 * 1024 * 1024;
-const KNOWN_CAPABILITIES: &[&str] = &["exec", "put", "fetch", "dedup"];
+const KNOWN_CAPABILITIES: &[&str] = &["exec", "put", "dedup"];
 
 pub fn sha256_hex(data: &[u8]) -> String {
     Sha256::digest(data)
@@ -766,21 +766,6 @@ impl Agent {
         Ok(out.result)
     }
 
-    pub async fn fetch(&mut self, path: &str) -> Result<Vec<u8>, AgentError> {
-        let header = serde_json::json!({ "op": "fetch", "path": path });
-        let out = self.call(&header, None).await?;
-        let expected = sha256_hex(&out.stdout);
-        if out.result.sha256.as_deref() != Some(expected.as_str())
-            || out.result.size != Some(out.stdout.len() as u64)
-        {
-            self.broken = true;
-            return Err(AgentError::Protocol(
-                "fetch: content does not match the reported hash".into(),
-            ));
-        }
-        Ok(out.stdout)
-    }
-
     pub async fn ping(&mut self) -> Result<(), AgentError> {
         if self.broken {
             return Err(AgentError::Broken);
@@ -1204,7 +1189,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_and_fetch_roundtrip_with_vanilla_permissions() {
+    async fn put_writes_the_data_with_vanilla_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file");
         let path_s = path.to_str().unwrap();
@@ -1225,7 +1210,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mode(&other), 0o666 & !umask.bits());
-        assert_eq!(agent.fetch(path_s).await.unwrap(), data);
     }
 
     #[tokio::test]
@@ -1270,7 +1254,10 @@ mod tests {
         let mut agent = start().await;
         let e = agent.put("relative/path", b"x", None).await.unwrap_err();
         assert!(matches!(e, AgentError::Remote { .. }), "{e}");
-        let e = agent.fetch("/nonexistent/ansible-warm").await.unwrap_err();
+        let e = agent
+            .put("/nonexistent/ansible-warm/x", b"x", None)
+            .await
+            .unwrap_err();
         assert!(matches!(e, AgentError::Remote { .. }), "{e}");
         agent.ping().await.unwrap();
         assert_eq!(

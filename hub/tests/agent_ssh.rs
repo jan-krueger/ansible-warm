@@ -81,7 +81,22 @@ async fn agent_over_ssh() {
         .put("/tmp/ansible-warm-test", &data, None)
         .await
         .unwrap();
-    assert_eq!(agent.fetch("/tmp/ansible-warm-test").await.unwrap(), data);
+    let sum = agent
+        .exec(
+            "sha256sum /tmp/ansible-warm-test",
+            None,
+            None,
+            None,
+            None,
+            b"",
+        )
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&sum.stdout)
+            .starts_with(&ansible_warm_hub::agent::sha256_hex(&data)),
+        "{sum:?}"
+    );
     agent
         .exec("rm -f /tmp/ansible-warm-test", None, None, None, None, b"")
         .await
