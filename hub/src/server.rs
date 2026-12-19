@@ -227,13 +227,26 @@ where
                 } else {
                     Zeroizing::new(Vec::new())
                 };
-                let reply = tokio::select! {
-                    reply = hub.handle(request, &stdin) => reply,
-                    gone = client_gone(reader) => {
-                        log_debug!("client left during request {}", f.request);
-                        return gone;
+                let (output, mut queued) = tokio::sync::mpsc::channel(OUTPUT_QUEUE);
+                let reply = {
+                    let work = hub.handle_streaming(request, &stdin, output);
+                    tokio::pin!(work);
+                    loop {
+                        tokio::select! {
+                            reply = &mut work => break reply,
+                            Some((kind, data)) = queued.recv() => {
+                                frame::write_frame(writer, kind, f.request, &data, limits).await?;
+                            }
+                            gone = client_gone(reader) => {
+                                log_debug!("client left during request {}", f.request);
+                                return gone;
+                            }
+                        }
                     }
                 };
+                while let Some((kind, data)) = queued.recv().await {
+                    frame::write_frame(writer, kind, f.request, &data, limits).await?;
+                }
                 drop(stdin);
                 send_reply(writer, f.request, reply, limits).await?;
             }
@@ -252,6 +265,8 @@ where
     }
     Ok(())
 }
+
+const OUTPUT_QUEUE: usize = 4;
 
 async fn client_gone<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(), ConnError> {
     let mut byte = [0u8; 1];

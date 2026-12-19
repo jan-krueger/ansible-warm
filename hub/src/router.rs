@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use crate::agent::{self, Agent, AgentError, AgentOptions, Become};
+use crate::agent::{self, Agent, AgentError, AgentOptions, Become, OutputSink};
 use crate::log::one_line;
 use crate::messages::ErrorCode;
 use crate::{log_debug, log_info};
@@ -255,6 +255,24 @@ impl Hub {
     }
 
     pub async fn handle(&self, request: ClientRequest, stdin: &[u8]) -> Reply {
+        self.route(request, stdin, None).await
+    }
+
+    pub async fn handle_streaming(
+        &self,
+        request: ClientRequest,
+        stdin: &[u8],
+        output: OutputSink,
+    ) -> Reply {
+        self.route(request, stdin, Some(output)).await
+    }
+
+    async fn route(
+        &self,
+        request: ClientRequest,
+        stdin: &[u8],
+        output: Option<OutputSink>,
+    ) -> Reply {
         match request {
             ClientRequest::Stage0 { python } => match agent::stage0(&python, agent::AGENT_SOURCE) {
                 Ok(stage0) => Reply::ok(json!({
@@ -316,6 +334,7 @@ impl Hub {
                     return need_launch();
                 };
                 let started = Instant::now();
+                agent.stream_output(output);
                 let result = agent
                     .exec(
                         &cmd,
@@ -822,6 +841,7 @@ fn elapsed_ms(started: Instant) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::FrameType;
 
     fn target() -> Target {
         Target {
@@ -1088,6 +1108,50 @@ mod tests {
                 other => panic!("{bad:?}: {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn exec_output_streams_through_the_queue_instead_of_the_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::with_ssh(local_ssh(dir.path()));
+        let command = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
+        let reply = hub
+            .launch(&target(), &command, None, &AgentOptions::default())
+            .await;
+        assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+        let exec = ClientRequest::Exec {
+            target: target(),
+            cmd: "head -c 3000000 /dev/zero; echo done >&2".into(),
+            python: None,
+            executable: None,
+            env: None,
+            tty: false,
+            term: None,
+        };
+        let (sink, mut queue): (OutputSink, _) = tokio::sync::mpsc::channel(1);
+        let reader = tokio::spawn(async move {
+            let (mut out, mut err) = (0usize, Vec::new());
+            while let Some((kind, data)) = queue.recv().await {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                match kind {
+                    FrameType::Stdout => out += data.len(),
+                    _ => err.extend_from_slice(&data),
+                }
+            }
+            (out, err)
+        });
+        let reply = hub.handle_streaming(exec, b"", sink).await;
+        let Reply::Done {
+            result,
+            stdout,
+            stderr,
+        } = reply
+        else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(result["rc"], 0);
+        assert!(stdout.is_empty() && stderr.is_empty());
+        assert_eq!(reader.await.unwrap(), (3_000_000, b"done\n".to_vec()));
     }
 
     #[tokio::test]

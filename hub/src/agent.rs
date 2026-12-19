@@ -232,8 +232,11 @@ pub struct Agent {
     known_bytes: usize,
     used: std::time::Instant,
     born: std::time::Instant,
+    output: Option<OutputSink>,
     pub hello: AgentHello,
 }
+
+pub type OutputSink = mpsc::Sender<(FrameType, Zeroizing<Vec<u8>>)>;
 
 impl Agent {
     pub async fn spawn(
@@ -282,6 +285,7 @@ impl Agent {
             broken: false,
             known: HashSet::new(),
             known_bytes: 0,
+            output: None,
             used: std::time::Instant::now(),
             born: std::time::Instant::now(),
             hello: placeholder_hello(),
@@ -532,6 +536,13 @@ impl Agent {
                 )));
             }
             match f.kind {
+                FrameType::Stdout | FrameType::Stderr if self.output.is_some() => {
+                    if let Some(sink) = &self.output {
+                        sink.send((f.kind, f.body))
+                            .await
+                            .map_err(|_| AgentError::Protocol("the client went away".into()))?;
+                    }
+                }
                 FrameType::Stdout | FrameType::Stderr => {
                     let total = out.stdout.len() + out.stderr.len() + f.body.len();
                     if total > MAX_OUTPUT {
@@ -579,6 +590,10 @@ impl Agent {
         }
     }
 
+    pub fn stream_output(&mut self, sink: Option<OutputSink>) {
+        self.output = sink;
+    }
+
     pub async fn exec(
         &mut self,
         cmd: &str,
@@ -590,7 +605,9 @@ impl Agent {
     ) -> Result<Output, AgentError> {
         let out = self
             .exec_unchecked(cmd, python, executable, env, tty, stdin)
-            .await?;
+            .await;
+        self.output = None;
+        let out = out?;
         if !out.result.rc.is_some_and(|rc| (-255..=255).contains(&rc)) {
             self.broken = true;
             return Err(AgentError::Protocol(
