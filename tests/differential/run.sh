@@ -20,8 +20,8 @@ for pipelining in ${PIPELINING:-True False}; do
       export ANSIBLE_CALLBACKS_ENABLED=record ANSIBLE_CALLBACK_PLUGINS="$here/callback_plugins" \
         ANSIBLE_LIBRARY="$here/library" ANSIBLE_PIPELINING=$pipelining DIFF_RECORD="$run.jsonl"
       if [ $mode = warm ]; then
-        export ANSIBLE_TRANSPORT=warm ANSIBLE_CONNECTION_PLUGINS=/src/plugins/connection \
-          ANSIBLE_DOC_FRAGMENT_PLUGINS=/src/plugins/doc_fragments ANSIBLE_WARM_HUB="$hub"
+        export ANSIBLE_TRANSPORT=jan_krueger.warm.ssh ANSIBLE_WARM_HUB="$hub" \
+          ANSIBLE_COLLECTIONS_PATH=/src/python:/root/.ansible/collections:/usr/share/ansible/collections
       fi
       ansible-playbook -vvv "$here/probes.yml" -e run_root="$run" -e diff_hosts="${DIFF_HOSTS:-targets}" > "$run.log" 2>&1
       rc=$?

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ansible-warm"
+dynamic = ["version"]
+description = "A faster ssh connection for Ansible: a persistent agent per host, started over the ssh ControlMaster"
+readme = "README.md"
+requires-python = ">=3.8"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "Jan Krueger", email = "git@krueger-jan.de" }]
+keywords = ["ansible", "ssh", "connection", "performance"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Framework :: Ansible",
+    "Intended Audience :: System Administrators",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = ["ansible-core>=2.12"]
+
+[project.urls]
+Homepage = "https://github.com/jan-krueger/ansible-warm"
+Issues = "https://github.com/jan-krueger/ansible-warm/issues"
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "hub/Cargo.toml"
+python-source = "python"
+module-name = "ansible_collections"
+strip = true
+include = [{ path = "agent/ansible_warm_agent.py", format = "sdist" }]

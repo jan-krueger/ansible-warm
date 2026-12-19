@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 DOCUMENTATION = """
-name: warm
+name: ssh
 short_description: ssh with a persistent agent per host and user
 description:
   - Runs tasks through ansible.builtin.ssh and, once its ControlMaster is up,
     through a persistent agent on the target, started over that master.
   - Anything the agent cannot do exactly like ssh is handed to ansible.builtin.ssh.
 extends_documentation_fragment:
-  - warm_ssh_options
+  - jan_krueger.warm.ssh_options
 options:
   warm_enabled:
     description: Use the agent. When false, the plugin behaves exactly like ansible.builtin.ssh.

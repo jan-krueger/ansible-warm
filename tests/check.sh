@@ -24,7 +24,7 @@ step() {
 static() {
   step "cargo fmt" cargo fmt --all --check
   step "cargo clippy" cargo clippy -q --all-targets -- -D warnings
-  step "python syntax" python3 -m py_compile agent/ansible_warm_agent.py plugins/connection/warm.py
+  step "python syntax" python3 -m py_compile agent/ansible_warm_agent.py python/ansible_collections/jan_krueger/warm/plugins/connection/ssh.py
 }
 
 hub() {

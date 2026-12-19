@@ -20,7 +20,7 @@ reason`.
 - **The parent of a module process** is the agent, not `/bin/sh`.
 - **The connection name.** `ansible_connection`, and on newer ansible-core
   the delegated connection in a result's `_ansible_delegated_vars`, say
-  `warm` (or the name you load the plugin under), not `ssh`. Action plugins
+  `jan_krueger.warm.ssh`, not `ssh`. Action plugins
   still see the ssh transport.
 - **Set and dict ordering of strings** repeats across tasks on the same host:
   all modules started by one agent share its hash seed. Each order is one

@@ -48,9 +48,8 @@ bench() {
       mitogen) env=(-e ANSIBLE_STRATEGY=mitogen_linear
                     -e ANSIBLE_STRATEGY_PLUGINS=/opt/ansible/lib/python3.11/site-packages/ansible_mitogen/plugins/strategy) ;;
       warm) build_hub
-            env=(-e ANSIBLE_TRANSPORT=warm
-                 -e ANSIBLE_CONNECTION_PLUGINS=/src/plugins/connection
-                 -e ANSIBLE_DOC_FRAGMENT_PLUGINS=/src/plugins/doc_fragments
+            env=(-e ANSIBLE_TRANSPORT=jan_krueger.warm.ssh
+                 -e ANSIBLE_COLLECTIONS_PATH=/src/python:/root/.ansible/collections:/usr/share/ansible/collections
                  -e ANSIBLE_WARM_HUB=/state/target/release/ansible-warm-hub) ;;
       *) echo "unknown mode $mode" >&2; exit 2 ;;
     esac

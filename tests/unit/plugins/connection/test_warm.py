@@ -3,6 +3,7 @@ import importlib.util
 import inspect
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -12,12 +13,15 @@ import time
 import types
 import unittest
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+COLLECTIONS = os.path.abspath(os.path.join(HERE, "..", "..", "..", "..", "python"))
+os.environ["ANSIBLE_COLLECTIONS_PATH"] = COLLECTIONS
+
 from ansible.errors import AnsibleConnectionFailure
 from ansible.playbook.play_context import PlayContext
-from ansible.plugins.loader import become_loader, connection_loader, fragment_loader
+from ansible.plugins.loader import become_loader, connection_loader
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-PLUGIN = os.path.join(HERE, "..", "..", "..", "..", "plugins", "connection", "warm.py")
+PLUGIN = os.path.join(COLLECTIONS, "ansible_collections", "jan_krueger", "warm", "plugins", "connection", "ssh.py")
 SPEC = importlib.util.spec_from_file_location("warm_under_test", PLUGIN)
 warm = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(warm)
@@ -370,6 +374,15 @@ class AgentPythonTests(unittest.TestCase):
         self.assertEqual(self.python("/usr/libexec/platform-python", "/usr/bin/python3.12"), "/usr/bin/python3.12")
 
 
+class VersionTests(unittest.TestCase):
+    def test_the_plugin_reports_the_version_the_wheel_is_built_with(self):
+        cargo = os.path.join(HERE, "..", "..", "..", "..", "Cargo.toml")
+        with open(cargo) as f:
+            section = f.read().split("[workspace.package]", 1)[1]
+        version = re.search(r'^version = "([^"]+)"$', section, re.M).group(1)
+        self.assertEqual(warm.VERSION, version)
+
+
 class UnwrapTests(unittest.TestCase):
     def test_a_command_shlex_cannot_split_is_left_to_plain_ssh(self):
         for cmd in ("/bin/echo hi # don't", "/bin/sh -c 'unbalanced"):
@@ -565,16 +578,11 @@ class RealPluginTests(unittest.TestCase):
         try:
             from ansible.plugins.loader import init_plugin_loader
         except ImportError:
-            from ansible.utils.collection_loader._collection_finder import _AnsibleCollectionFinder
-            _AnsibleCollectionFinder(paths=[])._install()
-        else:
-            init_plugin_loader([])
-        plugins = os.path.join(HERE, "..", "..", "..", "..", "plugins")
-        connection_loader.add_directory(os.path.join(plugins, "connection"))
-        fragment_loader.add_directory(os.path.join(plugins, "doc_fragments"))
+            return
+        init_plugin_loader([COLLECTIONS])
 
     def connection(self):
-        c = connection_loader.get("warm", PlayContext(), None)
+        c = connection_loader.get("jan_krueger.warm.ssh", PlayContext(), None)
         c.set_options(var_options={"ansible_host": "target-a"})
         return c
 
@@ -616,7 +624,7 @@ class RealPluginTests(unittest.TestCase):
     def test_windows_shells_get_the_module_settings_of_ssh_and_no_fast_path(self):
         pc = PlayContext()
         pc.shell = "powershell"
-        c = connection_loader.get("warm", pc, None)
+        c = connection_loader.get("jan_krueger.warm.ssh", pc, None)
         c.set_options(var_options={"ansible_host": "win1"})
         d = c._warm_delegate
         self.assertTrue(c._shell._IS_WINDOWS)
