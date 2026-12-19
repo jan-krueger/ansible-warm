@@ -772,7 +772,12 @@ class Agent:
             out_r, out_w, err_r, err_w, mode_r, mode_w = fds
             sys.stdout.flush()
             sys.stderr.flush()
-            pid = os.fork()
+            mask = block_stop_signals()
+            try:
+                pid = os.fork()
+            except BaseException:
+                set_signal_mask(mask)
+                raise
         except Exception as e:
             for fd in fds:
                 os.close(fd)
@@ -781,6 +786,7 @@ class Agent:
             status = 70
             try:
                 restore_signals()
+                set_signal_mask(mask)
                 reseed_random()
                 if env:
                     os.environ.update(env)
@@ -836,6 +842,7 @@ class Agent:
                     pass
                 status = 70
             os._exit(status & 0xFF)
+        set_signal_mask(mask)
         os.close(out_w)
         os.close(err_w)
         os.close(mode_w)
@@ -1050,13 +1057,28 @@ class Stopped(BaseException):
 
 
 def stop_on_signals():
+    stopping = []
+
     def stop(signum, frame):
-        raise Stopped(signum)
+        if not stopping:
+            stopping.append(signum)
+            raise Stopped(signum)
 
     for sig in STOP_SIGNALS:
         INHERITED_SIGNALS[sig] = signal.getsignal(sig)
         if INHERITED_SIGNALS[sig] == signal.SIG_DFL:
             signal.signal(sig, stop)
+
+
+def block_stop_signals():
+    if not hasattr(signal, "pthread_sigmask"):
+        return None
+    return signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+
+
+def set_signal_mask(mask):
+    if mask is not None:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
 def restore_signals():
@@ -1115,7 +1137,12 @@ def run_tty(executable, cmd, term, env=None):
             env.setdefault("SSH_TTY", name)
         if term:
             env["TERM"] = term
-        pid = os.fork()
+        mask = block_stop_signals()
+        try:
+            pid = os.fork()
+        except BaseException:
+            set_signal_mask(mask)
+            raise
     except BaseException as e:
         os.close(master)
         os.close(slave)
@@ -1126,6 +1153,7 @@ def run_tty(executable, cmd, term, env=None):
         try:
             os.close(master)
             default_exec_signals()
+            set_signal_mask(mask)
             os.setsid()
             fd = os.open(name, os.O_RDWR)
             for target in (0, 1, 2):
@@ -1136,6 +1164,7 @@ def run_tty(executable, cmd, term, env=None):
         except BaseException:
             pass
         os._exit(127)
+    set_signal_mask(mask)
     os.close(slave)
     out = []
     status = None

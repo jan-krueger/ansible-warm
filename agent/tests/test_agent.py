@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 
@@ -186,14 +187,25 @@ class PayloadTests(unittest.TestCase):
 
     @unittest.skipUnless(os.path.exists("/proc/self/status"), "needs /proc")
     def test_commands_start_with_default_signal_dispositions_like_sshd_gives(self):
-        script = "grep SigIgn /proc/self/status"
+        script = "grep -E '^Sig(Ign|Blk)' /proc/self/status"
         with open("/proc/self/status") as f:
-            ours = int([line.split()[1] for line in f if line.startswith("SigIgn:")][0], 16)
+            ours = dict((line.split()[0], int(line.split()[1], 16)) for line in f if line.startswith(("SigIgn:", "SigBlk:")))
         python_ignores = sum(1 << (getattr(signal, n) - 1) for n in ("SIGPIPE", "SIGXFZ", "SIGXFSZ") if hasattr(signal, n))
+        expected = {"SigIgn:": ours["SigIgn:"] & ~python_ignores, "SigBlk:": ours["SigBlk:"]}
         for run in (lambda: agent_mod.run_shell("/bin/sh", script, b""),
                     lambda: agent_mod.run_tty("/bin/sh", script, None)):
             rc, out, _ = run()
-            self.assertEqual((rc, int(out.split()[-1], 16)), (0, ours & ~python_ignores))
+            seen = dict((line.split()[0], int(line.split()[1], 16)) for line in out.decode().splitlines())
+            self.assertEqual((rc, seen), (0, expected))
+
+    def test_modules_start_with_the_signal_mask_the_agent_had(self):
+        self.run_payload(build_payload("v1"))
+        payload = build_custom("print([l.split()[1] for l in open('/proc/self/status') if l.startswith('SigBlk:')][0])\n")
+        with open("/proc/self/status") as f:
+            ours = [line.split()[1] for line in f if line.startswith("SigBlk:")][0]
+        rc, out, err, mode = self.run_payload(payload)
+        self.assertEqual((rc, out.decode().strip(), mode), (0, ours, "warm"), err)
+        self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), set())
 
     def test_a_shell_killed_by_a_signal_ends_the_session_like_ssh_reports_it(self):
         for run in (lambda: agent_mod.run_shell("/bin/sh", "kill -9 $$", b""),
@@ -747,6 +759,34 @@ class StopTests(unittest.TestCase):
             proc.communicate(timeout=10)
             self.assertEqual(proc.returncode, -sig)
             self.assertEqual(os.listdir(tmp), [])
+
+
+    def test_a_second_signal_during_cleanup_still_ends_the_agent_by_the_signal(self):
+        start = ("import importlib.util, sys\n"
+                 "spec = importlib.util.spec_from_file_location('ansible_warm_agent', sys.argv[1])\n"
+                 "spec.loader.exec_module(importlib.util.module_from_spec(spec))\n")
+        source = os.path.join(HERE, "..", "ansible_warm_agent.py")
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        proc = subprocess.Popen([sys.executable, "-c", start, source], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, TMPDIR=tmp))
+        ch = agent_mod.Channel(proc.stdout, proc.stdin)
+        ch.send(agent_mod.HELLO, 0, json.dumps({"proto": agent_mod.PROTO}).encode())
+        self.assertEqual(ch.recv()[0], agent_mod.HELLO)
+        workdir = os.path.join(tmp, os.listdir(tmp)[0])
+        for i in range(200):
+            sub = os.path.join(workdir, "d%d" % i)
+            os.mkdir(sub)
+            for j in range(100):
+                open(os.path.join(sub, str(j)), "w").close()
+        proc.send_signal(signal.SIGTERM)
+        deadline = time.monotonic() + 10
+        while proc.poll() is None and time.monotonic() < deadline:
+            proc.send_signal(signal.SIGHUP)
+            time.sleep(0.0005)
+        _, err = proc.communicate(timeout=10)
+        self.assertIn(proc.returncode, (-signal.SIGTERM, -signal.SIGHUP), err)
+        self.assertNotIn(b"Traceback", err, err.decode())
 
 
 class PutTests(unittest.TestCase):
