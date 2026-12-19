@@ -94,6 +94,24 @@
           ansible.builtin.script: files/probe.sh
           become: true
 
+        - name: raw shell killed by a signal
+          ansible.builtin.raw: kill -9 $$
+          args:
+            executable: /bin/sh
+          ignore_unreachable: true
+
+        - name: raw exit 255
+          ansible.builtin.raw: exit 255
+          args:
+            executable: /bin/sh
+          ignore_unreachable: true
+
+        - name: module killed under bash
+          probe_behave:
+            mode: signal
+          vars:
+            ansible_shell_executable: /bin/bash
+
         - name: raw with a broken pipe
           ansible.builtin.raw: '(yes; echo "yes rc $?") | head -1; grep SigIgn /proc/self/status'
           args:

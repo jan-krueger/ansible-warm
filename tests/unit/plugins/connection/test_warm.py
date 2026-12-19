@@ -86,6 +86,18 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(warm.Connection.transport, "ssh")
 
 
+class SessionErrorTests(unittest.TestCase):
+    def test_status_255_is_a_connection_failure_like_ssh_reports_it(self):
+        with self.assertRaisesRegex(AnsibleConnectionFailure, "^Failed to connect to the host via ssh: boom$"):
+            warm._ssh_session_error(255, b"", b"boom\r\n", False)
+        with self.assertRaisesRegex(AnsibleConnectionFailure, "censored"):
+            warm._ssh_session_error(255, b"", b"secret", True)
+
+    def test_status_255_with_a_traceback_is_a_normal_result(self):
+        warm._ssh_session_error(255, b"Traceback (most recent call last):\n", b"", False)
+        warm._ssh_session_error(254, b"", b"boom", False)
+
+
 class HubClientTests(unittest.TestCase):
     def call(self, behaviour, header, stdin=b""):
         hub = FakeHub(behaviour)

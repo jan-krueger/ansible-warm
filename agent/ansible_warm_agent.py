@@ -33,6 +33,7 @@ MAX_STDIN = 64 * 1024 * 1024
 BLOB_LIMIT = 64 * 1024 * 1024
 EXIT_PROTOCOL = 2
 
+SSH_SESSION_KILLED = 255
 ZIP_PATTERNS = (
     re.compile(rb"^zip_data='([A-Za-z0-9+/=]+)',$", re.M),
     re.compile(rb'^    ZIPDATA = """([A-Za-z0-9+/=]+)"""$', re.M),
@@ -1053,7 +1054,11 @@ def run_shell(executable, cmd, stdin, env=None):
     except (OSError, ValueError) as e:
         raise OpError("could not start %s: %s" % (executable, e))
     out, err = proc.communicate(stdin)
-    return proc.returncode, out, err
+    return session_status(proc.returncode), out, err
+
+
+def session_status(rc):
+    return SSH_SESSION_KILLED if rc < 0 else rc
 
 
 def default_exec_signals():
@@ -1120,7 +1125,7 @@ def run_tty(executable, cmd, term, env=None):
         os.close(master)
     if status is None:
         _, status = os.waitpid(pid, 0)
-    rc = -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
+    rc = SSH_SESSION_KILLED if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
     return rc, b"".join(out), b""
 
 

@@ -92,6 +92,7 @@ from ansible import constants as C
 from ansible.errors import AnsibleConnectionFailure, AnsibleError
 from ansible.module_utils.common.text.converters import to_bytes, to_text
 from ansible.plugins.connection import ConnectionBase
+from ansible.plugins.connection import ssh as ssh_connection
 from ansible.plugins.loader import become_loader, connection_loader
 from ansible.utils.display import Display
 from ansible.utils.path import unfrackpath
@@ -311,6 +312,18 @@ class _BecomeRecorder:
         return out
 
 
+def _ssh_session_error(rc, out, err, no_log):
+    if rc != 255:
+        return
+    signatures = getattr(ssh_connection, "b_NOT_SSH_ERRORS", (b"Traceback (most recent call last):",))
+    if any(s in out or s in err for s in signatures):
+        return
+    msg = "Failed to connect to the host via ssh:"
+    if no_log:
+        raise AnsibleConnectionFailure("%s <error censored due to no log>" % msg)
+    raise AnsibleConnectionFailure("%s %s" % (msg, to_text(err).rstrip()))
+
+
 def _ansible_persistence(args):
     persist = path = False
     for arg in (a.lower() for a in args):
@@ -519,15 +532,15 @@ class Connection(ConnectionBase):
         return self._warm_note
 
     def _warm_unwrap(self, cmd):
-        executable, inner = None, cmd
+        executable, inner, sleep = None, cmd, False
         parts = shlex.split(cmd) if cmd.startswith("/") else []
         if len(parts) == 3 and parts[1] == "-c" and "%s -c %s" % (parts[0], shlex.quote(parts[2])) == cmd:
             executable, inner = parts[0], parts[2]
         if executable and inner.endswith(" && sleep 0"):
             base = inner[: -len(" && sleep 0")]
             if self._shell.append_command(base, "sleep 0") == inner:
-                inner = base
-        return executable, inner
+                inner, sleep = base, True
+        return executable, inner, sleep
 
     def _warm_become_key(self, client):
         if not client.become_salt:
@@ -607,7 +620,7 @@ class Connection(ConnectionBase):
     def _warm_fast_exec(self, cmd, in_data, sudoable=True):
         if not self.get_option("warm_enabled"):
             return None
-        executable, inner = self._warm_unwrap(cmd)
+        executable, inner, sleep = self._warm_unwrap(cmd)
         if executable is None:
             return None
         become_user = None
@@ -635,7 +648,7 @@ class Connection(ConnectionBase):
             request = {
                 "op": "exec",
                 "target": target,
-                "cmd": inner,
+                "cmd": self._shell.append_command(inner, "sleep 0") if sleep else inner,
                 "python": python,
                 "executable": executable,
             }
@@ -654,6 +667,7 @@ class Connection(ConnectionBase):
             if python and result.get("mode") == "shell" and result.get("reason"):
                 display.vvv("ansible-warm: module ran in the shell at vanilla speed: %s" % result["reason"],
                             host=self._warm_host())
+            _ssh_session_error(result["rc"], out, err + note, self._play_context.no_log)
             return result["rc"], out, err + note
         except HubError as e:
             return self._warm_handle_error(e)

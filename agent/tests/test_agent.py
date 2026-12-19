@@ -195,6 +195,12 @@ class PayloadTests(unittest.TestCase):
             rc, out, _ = run()
             self.assertEqual((rc, int(out.split()[-1], 16)), (0, ours & ~python_ignores))
 
+    def test_a_shell_killed_by_a_signal_ends_the_session_like_ssh_reports_it(self):
+        for run in (lambda: agent_mod.run_shell("/bin/sh", "kill -9 $$", b""),
+                    lambda: agent_mod.run_tty("/bin/sh", "kill -9 $$", None)):
+            self.assertEqual(run()[0], 255)
+        self.assertEqual(agent_mod.run_shell("/bin/sh", "sh -c 'kill -9 $$'; echo $?", b"")[:2], (0, b"137\n"))
+
     def test_a_shell_that_cannot_start_is_reported_as_not_run(self):
         with self.assertRaises(agent_mod.OpError):
             agent_mod.run_shell("/bin/missing-shell", "true", b"")
