@@ -57,16 +57,31 @@ pub enum Claim {
 pub fn claim(dir: &Path, run: u32, uid: u32) -> io::Result<Claim> {
     ensure_private_dir(dir, uid)?;
     let lock_path = dir.join(format!("hub-{run}.lock"));
-    for _ in 0..CLAIM_ATTEMPTS {
+    'attempts: for _ in 0..CLAIM_ATTEMPTS {
         let fd = rustix::fs::open(
             &lock_path,
             OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
         )?;
-        match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {}
-            Err(Errno::WOULDBLOCK) => return Ok(Claim::AlreadyRunning),
-            Err(e) => return Err(e.into()),
+        let mut polls = 0;
+        loop {
+            match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => break,
+                Err(Errno::WOULDBLOCK) => {
+                    let opened = rustix::fs::fstat(&fd)?;
+                    let at_path = fs::symlink_metadata(&lock_path)
+                        .is_ok_and(|m| (m.dev(), m.ino()) == (opened.st_dev, opened.st_ino));
+                    if !at_path {
+                        continue 'attempts;
+                    }
+                    if polls == HOLDER_EXIT_POLLS {
+                        return Ok(Claim::AlreadyRunning);
+                    }
+                    polls += 1;
+                    std::thread::sleep(HOLDER_EXIT_POLL);
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         let lock = File::from(fd);
         let meta = lock.metadata()?;
@@ -91,6 +106,8 @@ pub fn claim(dir: &Path, run: u32, uid: u32) -> io::Result<Claim> {
 }
 
 const CLAIM_ATTEMPTS: usize = 8;
+const HOLDER_EXIT_POLLS: usize = 10;
+const HOLDER_EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 impl RunDir {
     pub fn socket_path(&self) -> &Path {
@@ -197,6 +214,26 @@ mod tests {
             claim(&dir, 42, own_uid()).unwrap(),
             Claim::Claimed(_)
         ));
+    }
+
+    #[test]
+    fn a_hub_started_while_the_previous_one_exits_takes_over() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("run");
+        let Claim::Claimed(first) = claim(&dir, 11, own_uid()).unwrap() else {
+            panic!("not claimed");
+        };
+        let exiting = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(first);
+        });
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            claim(&dir, 11, own_uid()).unwrap(),
+            Claim::Claimed(_)
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        exiting.join().unwrap();
     }
 
     #[test]
