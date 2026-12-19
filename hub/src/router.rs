@@ -167,12 +167,13 @@ impl Hub {
                 continue;
             };
             let expired = guard.as_ref().is_some_and(|a| {
-                (!self.agent_idle.is_zero() && a.last_used().elapsed() >= self.agent_idle)
+                a.is_broken()
+                    || (!self.agent_idle.is_zero() && a.last_used().elapsed() >= self.agent_idle)
                     || (!self.agent_lifetime.is_zero() && a.age() >= self.agent_lifetime)
             });
             if expired {
                 log_info!(
-                    "closing the agent for {}: idle or at its maximum lifetime",
+                    "closing the agent for {}: broken, idle or at its maximum lifetime",
                     target.host
                 );
                 *guard = None;
@@ -1357,6 +1358,41 @@ mod tests {
             let busy = hub.handle(exec("busy"), b"").await;
             assert_eq!(gone(busy), !lifetime.is_zero(), "{idle:?} {lifetime:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_agent_left_by_a_cancelled_request_is_closed_by_the_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::with_ssh(local_ssh(dir.path()));
+        let command = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
+        let reply = hub
+            .launch(&target(), &command, None, &AgentOptions::default())
+            .await;
+        assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+        let started = dir.path().join("started");
+        let exec = ClientRequest::Exec {
+            target: target(),
+            cmd: format!("touch {}; sleep 5", started.display()),
+            python: None,
+            executable: None,
+            env: None,
+            tty: false,
+            term: None,
+        };
+        tokio::select! {
+            reply = hub.handle(exec, b"") => panic!("{reply:?}"),
+            () = async {
+                while !started.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        hub.close_expired_agents();
+        let slot = {
+            let agents = hub.agents.lock().unwrap();
+            Arc::clone(agents.get(&target()).unwrap())
+        };
+        assert!(slot.try_lock().unwrap().is_none());
     }
 
     #[test]
