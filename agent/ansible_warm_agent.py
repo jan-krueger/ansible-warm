@@ -590,11 +590,19 @@ class Agent:
         executable = header.get("executable") or "/bin/sh"
         if not isinstance(executable, str) or not os.path.isabs(executable):
             raise OpError("executable must be an absolute path")
-        if isinstance(python, str) and warm_env(env) and stdin.startswith(b"#!") and same_interpreter(python, sys.executable):
-            if raw is None or not valid_zip(raw):
-                raw = extract_zip(stdin)
-        else:
+        reason = None
+        if not isinstance(python, str):
             raw = None
+        elif not same_interpreter(python, sys.executable):
+            raw, reason = None, "interpreter %s, the agent runs %s" % (python, sys.executable)
+        elif startup_env(env):
+            raw, reason = None, "%s needs a fresh interpreter" % startup_env(env)[0]
+        elif not stdin.startswith(b"#!"):
+            raw, reason = None, "not an AnsiballZ payload"
+        elif raw is None or not valid_zip(raw):
+            raw = extract_zip(stdin)
+            if raw is None:
+                reason = "not an AnsiballZ payload"
         if raw is not None:
             rc, out, err, mode = self.run_payload(stdin, raw, timing, executable, python, env)
             if self.audit:
@@ -609,7 +617,10 @@ class Agent:
         self.ch.send_data(STDERR, request, err)
         if request_started is not None:
             timing["agent_total"] = elapsed_ms(request_started)
-        self.ch.send_json(RESULT, request, {"rc": rc, "mode": mode, "timing": timing})
+        result = {"rc": rc, "mode": mode, "timing": timing}
+        if reason is not None:
+            result["reason"] = reason
+        self.ch.send_json(RESULT, request, result)
 
     def rebuild(self, spec, data):
         try:
@@ -832,8 +843,8 @@ def valid_env(env):
         isinstance(k, str) and isinstance(v, str) and ENV_NAME.match(k) and "\0" not in v for k, v in env.items())
 
 
-def warm_env(env):
-    return not env or not any(k in STARTUP_ENV or k.startswith(STARTUP_ENV_PREFIXES) for k in env)
+def startup_env(env):
+    return sorted(k for k in env or () if k in STARTUP_ENV or k.startswith(STARTUP_ENV_PREFIXES))
 
 
 def same_interpreter(a, b):

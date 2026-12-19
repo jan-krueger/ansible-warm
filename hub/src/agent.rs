@@ -144,12 +144,18 @@ struct WireLimits {
 pub struct AgentResult {
     pub rc: Option<i32>,
     pub mode: Option<String>,
+    pub reason: Option<String>,
     pub size: Option<u64>,
     pub sha256: Option<String>,
     pub timing: Option<BTreeMap<String, f64>>,
 }
 
 const TIMING_ENTRIES: usize = 8;
+const MAX_REASON: usize = 512;
+
+fn plain_text(text: &str, max: usize) -> bool {
+    !text.is_empty() && text.len() <= max && text.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
 const TIMING_NAME: usize = 24;
 
 fn clean_timing(timing: BTreeMap<String, f64>) -> BTreeMap<String, f64> {
@@ -515,6 +521,16 @@ impl Agent {
                 }
                 FrameType::Result => {
                     out.result = json::parse(&f.body)?;
+                    out.result.mode = out
+                        .result
+                        .mode
+                        .take()
+                        .filter(|m| plain_text(m, TIMING_NAME));
+                    out.result.reason = out
+                        .result
+                        .reason
+                        .take()
+                        .filter(|r| plain_text(r, MAX_REASON));
                     out.result.timing = out
                         .result
                         .timing
@@ -840,6 +856,18 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(!agent.hello.dumpable);
         }
+    }
+
+    #[test]
+    fn only_short_plain_text_from_the_host_is_passed_on() {
+        assert!(plain_text(
+            "interpreter /opt/venv/bin/python, the agent runs /usr/bin/python3",
+            MAX_REASON
+        ));
+        for bad in ["", "\u{1b}[31mred", "line\nbreak", "caf\u{e9}"] {
+            assert!(!plain_text(bad, MAX_REASON), "{bad:?}");
+        }
+        assert!(!plain_text(&"x".repeat(MAX_REASON + 1), MAX_REASON));
     }
 
     #[test]

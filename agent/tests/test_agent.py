@@ -157,6 +157,8 @@ class PayloadTests(unittest.TestCase):
             expected = subprocess.run(["/bin/sh", "-c", cmd], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self.assertEqual((result["rc"], out, err), (expected.returncode, expected.stdout, expected.stderr), env)
             self.assertEqual(result["mode"], mode, env)
+            self.assertEqual(result.get("reason"), None if mode == "warm" else "%s needs a fresh interpreter" % sorted(
+                k for k in env if k != "http_proxy")[0], env)
             self.assertIn(b"http_proxy " + (b"http://proxy:3128" if "http_proxy" in env else b"None"), out)
             self.assertNotIn("ODD", os.environ)
 
@@ -169,6 +171,22 @@ class PayloadTests(unittest.TestCase):
             self.assertEqual((rc, mode), (0, "warm"), err)
             outputs.add(out)
         self.assertEqual(len(outputs), 3)
+
+    def test_shell_runs_of_modules_say_why(self):
+        self.run_payload(build_payload("v1"))
+        payload = build_custom("print('hi')\n")
+        other = os.path.join(self.workdir, "python9")
+        os.symlink("/bin/sh", other)
+        cases = (
+            ({"python": other}, "interpreter %s, the agent runs %s" % (other, sys.executable)),
+            ({"python": sys.executable}, None),
+            ({"python": None}, None),
+        )
+        for header, reason in cases:
+            result, out, err = self.exec_op(dict(header, cmd="cat >/dev/null; echo hi"), payload)
+            self.assertEqual(result.get("reason"), reason, header)
+        result, out, err = self.exec_op({"cmd": "cat >/dev/null", "python": sys.executable}, b"#!/bin/sh\necho\n")
+        self.assertEqual((result["mode"], result.get("reason")), ("shell", "not an AnsiballZ payload"))
 
     def test_invalid_environment_is_refused(self):
         for env in ({"1A": "x"}, {"A-B": "x"}, {"A": "x\0y"}, {"A": 1}, ["A=x"]):

@@ -541,6 +541,9 @@ class Connection(ConnectionBase):
             display.vvvv("ansible-warm: exec mode=%s rc=%s total=%s age=%s pre=%s %s" % (
                 result.get("mode"), result.get("rc"), _ms(started), _ms(self._warm_created, started),
                 _ms(self._warm_entered, started), _timing(result, len(in_data or b""))), host=self._warm_host())
+            if python and result.get("mode") == "shell" and result.get("reason"):
+                display.vvv("ansible-warm: module ran in the shell at vanilla speed: %s" % result["reason"],
+                            host=self._warm_host())
             return result["rc"], out, err
         except HubError as e:
             return self._warm_handle_error(e)

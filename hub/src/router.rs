@@ -230,6 +230,7 @@ impl Hub {
                         result: json!({
                             "rc": out.result.rc,
                             "mode": out.result.mode,
+                            "reason": out.result.reason,
                             "timing": out.result.timing,
                             "hub_ms": hub_ms,
                             "sent": out.sent,
