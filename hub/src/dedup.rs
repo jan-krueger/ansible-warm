@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use crate::agent::sha256_hex;
 
@@ -128,18 +129,18 @@ pub fn data_regions(zip: &[u8]) -> Option<Vec<(usize, usize)>> {
 #[derive(Debug)]
 pub struct Encoded {
     pub spec: Value,
-    pub stdin: Vec<u8>,
+    pub stdin: Zeroizing<Vec<u8>>,
     pub new_blobs: Vec<(String, usize)>,
 }
 
 pub fn encode(payload: &[u8], known: &HashSet<String>, mut budget: usize) -> Option<Encoded> {
     let loc = locate_zip(payload)?;
-    let zip = STANDARD.decode(payload.get(loc.start..loc.end)?).ok()?;
-    if STANDARD.encode(&zip).as_bytes() != payload.get(loc.start..loc.end)? {
+    let zip = Zeroizing::new(STANDARD.decode(payload.get(loc.start..loc.end)?).ok()?);
+    if Zeroizing::new(STANDARD.encode(&*zip)).as_bytes() != payload.get(loc.start..loc.end)? {
         return None;
     }
     let zip_hash = sha256_hex(&zip);
-    let mut stdin = Vec::with_capacity(payload.len() / 4);
+    let mut stdin = Zeroizing::new(Vec::with_capacity(payload.len()));
     stdin.extend_from_slice(payload.get(..loc.start)?);
     if known.contains(&zip_hash) {
         stdin.extend_from_slice(payload.get(loc.end..)?);

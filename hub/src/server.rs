@@ -294,8 +294,16 @@ async fn collect_stdin<R: AsyncRead + Unpin>(
         }
         match f.kind {
             FrameType::Stdin => {
-                if data.len() + f.body.len() > MAX_STDIN {
+                let needed = data.len() + f.body.len();
+                if needed > MAX_STDIN {
                     return Err(ConnError::Protocol("stdin exceeds the limit"));
+                }
+                if needed > data.capacity() {
+                    let mut grown = Zeroizing::new(Vec::with_capacity(
+                        needed.max(data.capacity() * 2).min(MAX_STDIN),
+                    ));
+                    grown.extend_from_slice(&data);
+                    data = grown;
                 }
                 data.extend_from_slice(&f.body);
             }
