@@ -121,6 +121,7 @@ type Slot = Arc<AsyncMutex<Option<Agent>>>;
 pub struct Hub {
     agents: Mutex<HashMap<Target, Slot>>,
     failed: Mutex<HashMap<Target, ErrorCode>>,
+    failed_launches: Mutex<std::collections::HashSet<(Target, String)>>,
     resolved: Mutex<ResolveCache>,
     ssh: Option<OsString>,
     become_salt: Option<String>,
@@ -247,6 +248,22 @@ impl Hub {
     fn remember_failure(&self, target: &Target, code: ErrorCode) {
         let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
         failed.insert(target.clone(), code);
+    }
+
+    fn launch_failed_before(&self, target: &Target, command: &str) -> bool {
+        let failed = self
+            .failed_launches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        failed.contains(&(target.clone(), command.to_string()))
+    }
+
+    fn remember_launch_failure(&self, target: &Target, command: &str) {
+        let mut failed = self
+            .failed_launches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        failed.insert((target.clone(), command.to_string()));
     }
 
     pub async fn handle(&self, request: ClientRequest, stdin: &[u8]) -> Reply {
@@ -456,6 +473,10 @@ impl Hub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|t, _| !matches(t));
+        self.failed_launches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(t, _)| !matches(t));
         Reply::ok(json!({ "dropped": dropped }))
     }
 
@@ -503,6 +524,12 @@ impl Hub {
         if let Some(code) = self.remembered_failure(target) {
             return remembered(code);
         }
+        if self.launch_failed_before(target, command) {
+            return Reply::failed(
+                ErrorCode::LaunchFailedEarlier,
+                "the agent could not be started earlier with this command",
+            );
+        }
         if let Err(message) = self.check_master(ssh, target).await {
             return Reply::failed(ErrorCode::NoMaster, message);
         }
@@ -543,7 +570,7 @@ impl Hub {
             }
             Err(e) => {
                 log_info!("agent for {} not started: {e}", target.host);
-                self.remember_failure(target, ErrorCode::BootstrapFailed);
+                self.remember_launch_failure(target, command);
                 Reply::failed(ErrorCode::BootstrapFailed, e.to_string())
             }
         }
@@ -584,12 +611,10 @@ fn agent_cap() -> usize {
 }
 
 fn remembered(code: ErrorCode) -> Reply {
-    let message = if code == ErrorCode::BootstrapFailed {
-        "the agent could not be started earlier for this host and become settings"
-    } else {
-        "become failed earlier for this host and become settings"
-    };
-    Reply::failed(code, message)
+    Reply::failed(
+        code,
+        "become failed earlier for this host and become settings",
+    )
 }
 
 fn random_salt() -> Option<String> {
@@ -910,7 +935,7 @@ mod tests {
     async fn failures_are_remembered_per_become_settings() {
         let hub = Hub::with_ssh("false".into());
         hub.remember_failure(&root('a'), ErrorCode::BecomeIncorrect);
-        hub.remember_failure(&root('b'), ErrorCode::BootstrapFailed);
+        hub.remember_launch_failure(&root('b'), "python3");
         let opts = AgentOptions::default();
         match hub.launch(&root('a'), "python3", None, &opts).await {
             Reply::Failed { code, message } => {
@@ -921,9 +946,13 @@ mod tests {
         }
         match hub.launch(&root('b'), "python3", None, &opts).await {
             Reply::Failed { code, message } => {
-                assert_eq!(code, ErrorCode::BootstrapFailed);
+                assert_eq!(code, ErrorCode::LaunchFailedEarlier);
                 assert!(message.contains("could not be started"), "{message}");
             }
+            other => panic!("{other:?}"),
+        }
+        match hub.launch(&root('b'), "python3.12", None, &opts).await {
+            Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::NoMaster),
             other => panic!("{other:?}"),
         }
         match hub.launch(&root('c'), "python3", None, &opts).await {
@@ -1218,18 +1247,23 @@ mod tests {
             ),
             "{missing:?}"
         );
-        let refused = hub
-            .launch(&other, &good, None, &AgentOptions::default())
-            .await;
+        let refused = hub.launch(&other, "exit 127", None, &quick).await;
         assert!(
             matches!(
                 refused,
                 Reply::Failed {
-                    code: ErrorCode::BootstrapFailed,
+                    code: ErrorCode::LaunchFailedEarlier,
                     ..
                 }
             ),
             "{refused:?}"
+        );
+        let other_interpreter = hub
+            .launch(&other, &good, None, &AgentOptions::default())
+            .await;
+        assert!(
+            matches!(other_interpreter, Reply::Done { .. }),
+            "{other_interpreter:?}"
         );
     }
 

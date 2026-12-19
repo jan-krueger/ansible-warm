@@ -326,6 +326,23 @@ class ControlPathTests(unittest.TestCase):
         self.assertEqual(target["control_path"], os.path.join(base, "web1-ops"))
 
 
+class AgentPythonTests(unittest.TestCase):
+    def python(self, payload, configured="auto"):
+        stub = types.SimpleNamespace(get_option={"warm_agent_python": configured}.get)
+        return warm.Connection._warm_agent_python(stub, payload)
+
+    def test_any_absolute_interpreter_is_offered_to_the_agent(self):
+        for path in ("/usr/bin/python3", "/usr/libexec/platform-python", "/opt/pypy/bin/pypy3"):
+            self.assertEqual(self.python(path), path)
+
+    def test_commands_and_relative_names_fall_back_to_python3(self):
+        for payload in (None, "", "python3", "/usr/bin/env python3", "/usr/bin/python3\t-I"):
+            self.assertEqual(self.python(payload), "python3")
+
+    def test_a_configured_interpreter_wins(self):
+        self.assertEqual(self.python("/usr/libexec/platform-python", "/usr/bin/python3.12"), "/usr/bin/python3.12")
+
+
 class SplitEnvTests(unittest.TestCase):
     def setUp(self):
         from ansible.plugins.loader import shell_loader

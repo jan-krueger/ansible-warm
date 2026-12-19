@@ -587,7 +587,7 @@ class Connection(ConnectionBase):
         configured = self.get_option("warm_agent_python")
         if configured and configured != "auto":
             return configured
-        if payload and "/" in payload and " " not in payload and os.path.basename(payload).startswith("python"):
+        if payload and os.path.isabs(payload) and not any(c.isspace() for c in payload):
             return payload
         return "python3"
 
@@ -682,6 +682,10 @@ class Connection(ConnectionBase):
                 _ms(self._warm_entered, started), _timing(result, len(in_data or b""))), host=self._warm_host())
             if python and result.get("mode") == "shell" and result.get("reason"):
                 display.vvv("ansible-warm: module ran in the shell at vanilla speed: %s" % result["reason"],
+                            host=self._warm_host())
+            elif in_data is not None and python is None:
+                display.vvv("ansible-warm: module ran in the shell at vanilla speed: interpreter %r is not one the "
+                            "agent runs (warm_agent_python is %s)" % (command, self.get_option("warm_agent_python")),
                             host=self._warm_host())
             _ssh_session_error(result["rc"], out, err + note, self._play_context.no_log, in_data, self._warm_host())
             return result["rc"], out, err + note

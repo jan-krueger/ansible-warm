@@ -51,6 +51,7 @@ pub enum ErrorCode {
     NeedLaunch,
     NoMaster,
     BootstrapFailed,
+    LaunchFailedEarlier,
     BecomeIncorrect,
     BecomeMissing,
     AgentLost,
