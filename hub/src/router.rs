@@ -26,6 +26,7 @@ pub struct Target {
     pub control_path: String,
     pub host: String,
     pub become_user: Option<String>,
+    pub become_key: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -113,18 +114,26 @@ pub struct Hub {
     failed: Mutex<HashMap<Target, ErrorCode>>,
     resolved: Mutex<HashMap<Vec<String>, Option<String>>>,
     ssh: Option<OsString>,
+    become_salt: Option<String>,
 }
 
 impl Hub {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            become_salt: random_salt(),
+            ..Self::default()
+        }
     }
 
     pub fn with_ssh(ssh: OsString) -> Self {
         Self {
             ssh: Some(ssh),
-            ..Self::default()
+            ..Self::new()
         }
+    }
+
+    pub fn become_salt(&self) -> Option<String> {
+        self.become_salt.clone()
     }
 
     fn ssh(&self) -> OsString {
@@ -290,12 +299,7 @@ impl Hub {
                 "too many or too long ssh arguments",
             );
         }
-        let probe = Target {
-            control_path: "/".into(),
-            host: host.clone(),
-            become_user: user.clone(),
-        };
-        if let Err(message) = check_target(&probe) {
+        if let Err(message) = check_host(&host).and(user.as_deref().map_or(Ok(()), check_user)) {
             return Reply::failed(ErrorCode::InvalidRequest, message);
         }
         let mut argv = vec!["-G".to_string()];
@@ -353,10 +357,7 @@ impl Hub {
 
     async fn agent(&self, target: &Target) -> Result<OwnedMutexGuard<Option<Agent>>, Reply> {
         if let Some(code) = self.remembered_failure(target) {
-            return Err(Reply::failed(
-                code,
-                "become failed earlier for this host and user",
-            ));
+            return Err(remembered(code));
         }
         Ok(self.slot(target).lock_owned().await)
     }
@@ -372,7 +373,7 @@ impl Hub {
             return Reply::failed(ErrorCode::InvalidRequest, message);
         }
         if let Some(code) = self.remembered_failure(target) {
-            return Reply::failed(code, "become failed earlier for this host and user");
+            return remembered(code);
         }
         let slot = self.slot(target);
         let mut guard = slot.lock().await;
@@ -380,7 +381,7 @@ impl Hub {
             return Reply::ok(launch_result(agent, true));
         }
         if let Some(code) = self.remembered_failure(target) {
-            return Reply::failed(code, "become failed earlier for this host and user");
+            return remembered(code);
         }
         if let Err(message) = self.check_master(target).await {
             return Reply::failed(ErrorCode::NoMaster, message);
@@ -441,6 +442,24 @@ impl Hub {
     }
 }
 
+fn remembered(code: ErrorCode) -> Reply {
+    let message = if code == ErrorCode::BootstrapFailed {
+        "the agent could not be started earlier for this host and become settings"
+    } else {
+        "become failed earlier for this host and become settings"
+    };
+    Reply::failed(code, message)
+}
+
+fn random_salt() -> Option<String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .ok()?;
+    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn need_launch() -> Reply {
     Reply::failed(ErrorCode::NeedLaunch, "no agent for this target")
 }
@@ -490,12 +509,7 @@ fn printable(s: &str) -> bool {
     s.chars().all(|c| !c.is_control())
 }
 
-pub fn check_target(target: &Target) -> Result<(), String> {
-    let cp = &target.control_path;
-    if !cp.starts_with('/') || cp.len() > MAX_CONTROL_PATH || !printable(cp) {
-        return Err("control_path must be an absolute path of at most 107 bytes".into());
-    }
-    let host = &target.host;
+fn check_host(host: &str) -> Result<(), String> {
     if host.is_empty()
         || host.starts_with('-')
         || host.len() > 255
@@ -503,10 +517,38 @@ pub fn check_target(target: &Target) -> Result<(), String> {
     {
         return Err("invalid host".into());
     }
+    Ok(())
+}
+
+fn check_user(user: &str) -> Result<(), String> {
+    if user.is_empty() || !printable(user) || user.len() > 64 {
+        return Err("invalid user".into());
+    }
+    Ok(())
+}
+
+pub fn check_target(target: &Target) -> Result<(), String> {
+    let cp = &target.control_path;
+    if !cp.starts_with('/') || cp.len() > MAX_CONTROL_PATH || !printable(cp) {
+        return Err("control_path must be an absolute path of at most 107 bytes".into());
+    }
+    check_host(&target.host)?;
     if let Some(user) = &target.become_user {
-        if user.is_empty() || !printable(user) || user.len() > 64 {
-            return Err("invalid become_user".into());
+        check_user(user)?;
+    }
+    match &target.become_key {
+        Some(key) if target.become_user.is_none() => {
+            return Err(format!("become_key {key} without become_user"));
         }
+        Some(key)
+            if key.len() != 64 || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            return Err("become_key must be 64 lowercase hex digits".into());
+        }
+        None if target.become_user.is_some() => {
+            return Err("become_user needs a become_key".into());
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -535,6 +577,15 @@ mod tests {
             control_path: "/tmp/cp".into(),
             host: "web1".into(),
             become_user: None,
+            become_key: None,
+        }
+    }
+
+    fn root(key: char) -> Target {
+        Target {
+            become_user: Some("root".into()),
+            become_key: Some(key.to_string().repeat(64)),
+            ..target()
         }
     }
 
@@ -573,6 +624,48 @@ mod tests {
         assert!(bad(|t| t.host = "a b".into()));
         assert!(bad(|t| t.host = String::new()));
         assert!(bad(|t| t.become_user = Some("ro\not".into())));
+        assert!(check_target(&root('a')).is_ok());
+        assert!(bad(|t| t.become_user = Some("root".into())));
+        assert!(bad(|t| t.become_key = Some("a".repeat(64))));
+        let mut t = root('a');
+        t.become_key = Some("A".repeat(64));
+        assert!(check_target(&t).is_err());
+        t.become_key = Some("a".repeat(63));
+        assert!(check_target(&t).is_err());
+    }
+
+    #[tokio::test]
+    async fn failures_are_remembered_per_become_settings() {
+        let hub = Hub::with_ssh("false".into());
+        hub.remember_failure(&root('a'), ErrorCode::BecomeIncorrect);
+        hub.remember_failure(&root('b'), ErrorCode::BootstrapFailed);
+        let opts = AgentOptions::default();
+        match hub.launch(&root('a'), "python3", None, &opts).await {
+            Reply::Failed { code, message } => {
+                assert_eq!(code, ErrorCode::BecomeIncorrect);
+                assert!(message.contains("become failed"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match hub.launch(&root('b'), "python3", None, &opts).await {
+            Reply::Failed { code, message } => {
+                assert_eq!(code, ErrorCode::BootstrapFailed);
+                assert!(message.contains("could not be started"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match hub.launch(&root('c'), "python3", None, &opts).await {
+            Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::NoMaster),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_hub_has_its_own_become_salt() {
+        let a = Hub::new().become_salt().unwrap();
+        let b = Hub::new().become_salt().unwrap();
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
     }
 
     #[tokio::test]

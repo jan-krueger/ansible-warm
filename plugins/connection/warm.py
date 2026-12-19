@@ -50,6 +50,8 @@ options:
 
 import gettext
 import hashlib
+import hmac
+import json
 import os
 import shlex
 import socket
@@ -59,7 +61,7 @@ import time
 
 from ansible import constants as C
 from ansible.errors import AnsibleConnectionFailure, AnsibleError
-from ansible.module_utils.common.text.converters import to_text
+from ansible.module_utils.common.text.converters import to_bytes, to_text
 from ansible.plugins.connection import ConnectionBase
 from ansible.plugins.loader import become_loader, connection_loader
 from ansible.utils.display import Display
@@ -125,15 +127,14 @@ class HubClient:
         if hello.get("proto") != PROTO:
             raise HubError("unsupported", "hub speaks protocol %r" % hello.get("proto"))
         self.data_limit = int(hello.get("limits", {}).get("data", self.data_limit))
+        self.become_salt = hello.get("become_salt")
 
     @staticmethod
     def _json(value):
-        import json
         return json.dumps(value, separators=(",", ":")).encode()
 
     @staticmethod
     def _load(body):
-        import json
         return json.loads(body.decode())
 
     def _send(self, kind, request, body=b""):
@@ -320,7 +321,7 @@ class Connection(ConnectionBase):
     def _warm_host(self):
         return self._warm_delegate.get_option("host")
 
-    def _warm_target(self, client, become_user):
+    def _warm_target(self, client, become_user, become_key=None):
         if self._warm_target_cache is None:
             d = self._warm_delegate
             persist, has_path = _ansible_persistence(self._warm_ssh_args())
@@ -340,7 +341,7 @@ class Connection(ConnectionBase):
         cp = self._warm_target_cache
         if not cp or not os.path.exists(cp):
             return None
-        return {"control_path": cp, "host": self._warm_host(), "become_user": become_user}
+        return {"control_path": cp, "host": self._warm_host(), "become_user": become_user, "become_key": become_key}
 
     def _warm_unwrap(self, cmd):
         executable, inner = None, cmd
@@ -352,6 +353,20 @@ class Connection(ConnectionBase):
             if self._shell.append_command(base, "sleep 0") == inner:
                 inner = base
         return executable, inner
+
+    def _warm_become_key(self, client):
+        if not client.become_salt:
+            return None
+        plugin = self.become._plugin
+        name = plugin._load_name
+        options = {}
+        for opt in C.config.get_configuration_definitions("become", name) or {}:
+            try:
+                options[opt] = plugin.get_option(opt)
+            except KeyError:
+                pass
+        data = json.dumps([name, options], sort_keys=True, default=to_text, separators=(",", ":"))
+        return hmac.new(bytes.fromhex(client.become_salt), to_bytes(data), hashlib.sha256).hexdigest()
 
     def _warm_fresh_become(self):
         orig = self.become._plugin
@@ -426,7 +441,12 @@ class Connection(ConnectionBase):
         if client is None:
             return None
         try:
-            target = self._warm_target(client, become_user)
+            become_key = None
+            if become_user is not None:
+                become_key = self._warm_become_key(client)
+                if become_key is None:
+                    return None
+            target = self._warm_target(client, become_user, become_key)
             if target is None:
                 return None
             payload_is_python = in_data is not None and self._warm_agent_python(inner) == inner

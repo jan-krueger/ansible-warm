@@ -18,6 +18,7 @@ pub struct HubHello {
     pub proto: u32,
     pub hub_version: &'static str,
     pub limits: WireLimits,
+    pub become_salt: Option<String>,
 }
 
 #[derive(Serialize, Debug)]
@@ -27,8 +28,9 @@ pub struct WireLimits {
 }
 
 impl HubHello {
-    pub fn new(limits: &Limits) -> Self {
+    pub fn new(limits: &Limits, become_salt: Option<String>) -> Self {
         Self {
+            become_salt,
             proto: PROTO,
             hub_version: HUB_VERSION,
             limits: WireLimits {

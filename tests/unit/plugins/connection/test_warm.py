@@ -7,9 +7,11 @@ import socket
 import struct
 import tempfile
 import threading
+import types
 import unittest
 
 from ansible.errors import AnsibleConnectionFailure
+from ansible.plugins.loader import become_loader
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.join(HERE, "..", "..", "..", "..", "plugins", "connection", "warm.py")
@@ -131,6 +133,36 @@ class ErrorHandlingTests(unittest.TestCase):
 
     def test_unavailable_hub_falls_back_to_plain_ssh(self):
         self.assertIsNone(warm.Connection._warm_handle_error(Stub(), warm.HubError("unavailable", "x")))
+
+
+class BecomeKeyTests(unittest.TestCase):
+    class Client:
+        become_salt = "11" * 32
+
+    def key(self, client=None, **options):
+        plugin = become_loader.get("sudo")
+        plugin.set_options(direct=options)
+        stub = types.SimpleNamespace(become=types.SimpleNamespace(_plugin=plugin))
+        return warm.Connection._warm_become_key(stub, client or self.Client())
+
+    def test_same_settings_give_the_same_key(self):
+        self.assertEqual(self.key(become_pass="pw", become_user="root"), self.key(become_pass="pw", become_user="root"))
+        self.assertRegex(self.key(become_pass="pw"), "^[0-9a-f]{64}$")
+
+    def test_password_flags_exe_and_user_change_the_key(self):
+        base = self.key(become_pass="pw", become_user="root")
+        for changed in (dict(become_pass="other"), dict(become_flags="-E"), dict(become_exe="/opt/sudo"),
+                        dict(become_user="app")):
+            options = dict(become_pass="pw", become_user="root")
+            options.update(changed)
+            self.assertNotEqual(self.key(**options), base, changed)
+
+    def test_key_depends_on_the_hub_salt(self):
+        other = types.SimpleNamespace(become_salt="22" * 32)
+        self.assertNotEqual(self.key(become_pass="pw"), self.key(other, become_pass="pw"))
+
+    def test_without_a_salt_there_is_no_key(self):
+        self.assertIsNone(self.key(types.SimpleNamespace(become_salt=None), become_pass="pw"))
 
 
 if __name__ == "__main__":

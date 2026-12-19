@@ -193,7 +193,7 @@ where
         return Err(ConnError::Protocol("unsupported protocol version"));
     }
     log_debug!("client {} {} connected", hello.client, hello.version);
-    let reply = json::encode(&HubHello::new(limits))?;
+    let reply = json::encode(&HubHello::new(limits, hub.become_salt()))?;
     frame::write_frame(writer, FrameType::Hello, 0, &reply, limits).await?;
 
     while let Some(f) = frame::read_frame(reader, limits).await? {
