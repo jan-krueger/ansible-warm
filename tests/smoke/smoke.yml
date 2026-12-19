@@ -1,0 +1,22 @@
+- name: smoke test of an installed wheel
+  hosts: all
+  gather_facts: false
+  vars:
+    ansible_connection: jan_krueger.warm.ssh
+  tasks:
+    - name: start the ssh master
+      ansible.builtin.command: "true"
+      changed_when: false
+
+    - name: module through the agent
+      ansible.builtin.ping:
+
+    - name: become through the root agent
+      ansible.builtin.command: id -un
+      become: true
+      changed_when: false
+      register: who
+
+    - name: the root agent ran the command as root
+      ansible.builtin.assert:
+        that: who.stdout == "root"
