@@ -455,8 +455,10 @@ impl Hub {
                     Ok(Err(e)) => Err(format!("cannot run ssh: {e}")),
                     Err(_) => Err("ssh -G timed out".to_string()),
                 };
-                let mut cache = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
-                cache.insert(argv, (state, resolved.clone()));
+                if resolved.is_ok() {
+                    let mut cache = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
+                    cache.insert(argv, (state, resolved.clone()));
+                }
                 resolved
             }
         };
@@ -588,7 +590,7 @@ impl Hub {
                 self.remember_failure(target, ErrorCode::BecomeMissing);
                 Reply::failed(ErrorCode::BecomeMissing, "missing become password")
             }
-            Err(e @ (AgentError::Spawn(_) | AgentError::TimedOut(_))) => {
+            Err(e @ (AgentError::Spawn(_) | AgentError::TimedOut(_) | AgentError::Ssh(_))) => {
                 log_info!("agent for {} not started this time: {e}", target.host);
                 Reply::failed(ErrorCode::BootstrapFailed, e.to_string())
             }
@@ -1365,7 +1367,7 @@ mod tests {
             answer(hub.handle(resolve(), b"").await).unwrap_err(),
             ErrorCode::ResolveFailed
         );
-        assert_eq!(runs_so_far(), 3);
+        assert_eq!(runs_so_far(), 4);
     }
 
     #[test]
@@ -1587,6 +1589,27 @@ mod tests {
             matches!(other_interpreter, Reply::Done { .. }),
             "{other_interpreter:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_ssh_failure_at_launch_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::with_ssh(local_ssh(dir.path()));
+        for _ in 0..2 {
+            let reply = hub
+                .launch(&target(), "exit 255", None, &AgentOptions::default())
+                .await;
+            assert!(
+                matches!(
+                    reply,
+                    Reply::Failed {
+                        code: ErrorCode::BootstrapFailed,
+                        ..
+                    }
+                ),
+                "{reply:?}"
+            );
+        }
     }
 
     #[tokio::test]

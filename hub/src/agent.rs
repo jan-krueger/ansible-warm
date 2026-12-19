@@ -22,6 +22,7 @@ use crate::{log_debug, log_info};
 pub const AGENT_SOURCE: &[u8] = include_bytes!("../../agent/ansible_warm_agent.py");
 pub const PROTO: u32 = 1;
 const EXIT_INTEGRITY: i32 = 97;
+const EXIT_SSH: i32 = 255;
 const MAX_OUTPUT: usize = 512 * 1024 * 1024;
 const STDERR_TAIL: usize = 4096;
 const STDERR_BUDGET: usize = 1 << 20;
@@ -81,6 +82,7 @@ pub enum AgentError {
     Spawn(io::Error),
     Bootstrap(String),
     TimedOut(String),
+    Ssh(String),
     Handshake(String),
     Protocol(String),
     Frame(FrameError),
@@ -97,7 +99,7 @@ impl fmt::Display for AgentError {
         match self {
             Self::Spawn(e) => write!(f, "cannot start agent: {e}"),
             Self::Bootstrap(m) => write!(f, "agent bootstrap failed: {m}"),
-            Self::TimedOut(m) => write!(f, "agent bootstrap failed: {m}"),
+            Self::TimedOut(m) | Self::Ssh(m) => write!(f, "agent bootstrap failed: {m}"),
             Self::Handshake(m) => write!(f, "agent handshake failed: {m}"),
             Self::Protocol(m) => write!(f, "agent protocol error: {m}"),
             Self::Frame(e) => write!(f, "agent protocol error: {e}"),
@@ -472,11 +474,13 @@ impl Agent {
             Ok(Ok(s)) => match e {
                 AgentError::Bootstrap(_)
                 | AgentError::Frame(FrameError::Truncated | FrameError::Io(_)) => {
-                    AgentError::Bootstrap(format!(
-                        "agent exited with {}{}",
-                        describe(s),
-                        self.stderr_suffix()
-                    ))
+                    let message =
+                        format!("agent exited with {}{}", describe(s), self.stderr_suffix());
+                    if s.code() == Some(EXIT_SSH) {
+                        AgentError::Ssh(message)
+                    } else {
+                        AgentError::Bootstrap(message)
+                    }
                 }
                 other => other,
             },
