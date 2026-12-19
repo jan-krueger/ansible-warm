@@ -8,6 +8,10 @@ starting a new SSH session, `sudo` and Python interpreter for every task.
 Built on public Ansible plugin interfaces only, so it keeps working across
 ansible-core releases.
 
+Where it cannot match `ansible.builtin.ssh` exactly, it falls back to it.
+The differences that remain are listed in
+[docs/known-differences.md](docs/known-differences.md).
+
 ## Lab
 
 `lab/` is a Docker Compose test setup: a controller with 22 ms of network

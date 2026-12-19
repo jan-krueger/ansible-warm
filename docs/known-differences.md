@@ -1,0 +1,63 @@
+# Known differences from ansible.builtin.ssh
+
+ansible-warm aims to give every task the same result it would get from
+`ansible.builtin.ssh`. The differential suite (`tests/differential`) runs a
+set of probe tasks both ways on ansible-core 2.12, 2.16, 2.19 and devel, with
+and without pipelining, and compares the results. Everything it finds is
+either fixed or listed here.
+
+When warm cannot run something exactly like ssh, it hands the command to
+`ansible.builtin.ssh` instead. At `-vvv` each such handover is logged as
+`ansible-warm: ... via plain ssh (reason)`, and each module that ran at
+vanilla speed as `ansible-warm: module ran in the shell at vanilla speed:
+reason`.
+
+## Visible in task results
+
+- **`SUDO_COMMAND` and `_`** in a module's environment under become describe
+  how the agent was started (`sudo ... python3 -c ...`), not the task's
+  command.
+- **The parent of a module process** is the agent, not `/bin/sh`.
+- **Set and dict ordering of strings** repeats across tasks on the same host:
+  all modules started by one agent share its hash seed. Each order is one
+  that vanilla could also produce.
+- **Python 3.13 tracebacks** from a module that deleted its own AnsiballZ
+  file show source lines under warm, because the agent still has the code.
+
+## Behaviour
+
+- **`reconnection_retries` greater than 0.** When a command's ssh session
+  ends with status 255, `ansible.builtin.ssh` runs the command again, up to
+  `reconnection_retries` times. A command that warm ran through its agent is
+  not run again: the connection failure is reported at once. With the default
+  of 0 both behave the same.
+- **Become, and a module killed by a signal.** sudo re-raises the signal
+  that killed its child. Whether the shell under sudo passes that on depends
+  on the shell and the exact command, and the agent cannot ask sudo without
+  running it. Warm reports what a forking shell reports: status 128+N and a
+  note naming the interpreter. The return code and stderr can differ from
+  vanilla.
+- **The `\r\n` after a sudo password prompt** on tty tasks is added for every
+  task on an agent whose start answered a password prompt. With sudo's
+  default `timestamp_type=tty` vanilla prompts in every task, so both agree.
+  With `timestamp_type=global`, or credentials cached before the agent
+  started, they can differ.
+- **One sudo per host, user and become settings.** The root agent is started
+  with one sudo call and runs all later become tasks, so sudo logs one
+  command instead of one per task. Set `warm_audit` to have the agent log
+  each operation to the target's syslog.
+- **Module processes are not dumpable** and leave no core dumps, because they
+  share memory with the agent, which holds earlier tasks' payloads.
+
+## Speed
+
+- **Pipelining.** Modules run in a warm interpreter only with pipelining on.
+  Without it, the module file is copied to the host first, and warm saves
+  the ssh session per command but starts a fresh interpreter, like vanilla.
+- **Interpreter startup variables** (`PYTHON*`, `LANG`, `LC_*`, `HOME`,
+  `TZ`, `OPENSSL_*`, `TZDIR`) in a task's `environment` need a fresh
+  interpreter, so such modules run at vanilla speed.
+- **Fetch** always goes over plain ssh.
+- **One interpreter per agent.** An agent runs modules with the interpreter
+  it was started with. Tasks for the same user that name another interpreter
+  run correctly, at vanilla speed.
