@@ -7,6 +7,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -730,6 +731,7 @@ class Agent:
         if pid == 0:
             status = 70
             try:
+                restore_signals()
                 reseed_random()
                 if env:
                     os.environ.update(env)
@@ -961,6 +963,29 @@ def finish_child():
             pass
 
 
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+INHERITED_SIGNALS = {}
+
+
+class Stopped(BaseException):
+    pass
+
+
+def stop_on_signals():
+    def stop(signum, frame):
+        raise Stopped(signum)
+
+    for sig in STOP_SIGNALS:
+        INHERITED_SIGNALS[sig] = signal.getsignal(sig)
+        if INHERITED_SIGNALS[sig] == signal.SIG_DFL:
+            signal.signal(sig, stop)
+
+
+def restore_signals():
+    for sig, handler in INHERITED_SIGNALS.items():
+        signal.signal(sig, handler)
+
+
 def launch_environ():
     try:
         with open("/proc/self/environ", "rb") as f:
@@ -1047,6 +1072,7 @@ def main():
     writer = sys.stdout.buffer
     sys.stdout = sys.stderr
     close_inherited_fds()
+    stop_on_signals()
     shell_env = launch_environ()
     dumpable = not harden()
     workdir = tempfile.mkdtemp(prefix="ansible-warm-")
@@ -1060,6 +1086,10 @@ def main():
     except ProtocolError as e:
         sys.stderr.write("ansible-warm agent: protocol error: %s\n" % e)
         sys.exit(EXIT_PROTOCOL)
+    except Stopped as e:
+        shutil.rmtree(workdir, ignore_errors=True)
+        restore_signals()
+        os.kill(os.getpid(), e.args[0])
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 

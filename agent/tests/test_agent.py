@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -183,6 +184,15 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(result["mode"], "warm")
         proc = subprocess.run([sys.executable], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual((result["rc"], out, err), (proc.returncode, proc.stdout, proc.stderr))
+
+    def test_a_module_that_gets_sigterm_dies_like_vanilla(self):
+        agent_mod.stop_on_signals()
+        self.addCleanup(agent_mod.restore_signals)
+        payload = build_custom("import os, signal\nprint('before')\nos.kill(os.getpid(), signal.SIGTERM)\n")
+        result, out, _ = self.exec_op({"cmd": sys.executable, "python": sys.executable}, payload)
+        self.assertEqual(result["mode"], "warm")
+        proc = subprocess.run(["/bin/sh", "-c", sys.executable], input=payload, stdout=subprocess.PIPE)
+        self.assertEqual((result["rc"], out), (proc.returncode, proc.stdout))
 
     def test_module_tracebacks_match_vanilla(self):
         payload = build_custom(FAILING)
@@ -604,6 +614,28 @@ class HostStateTests(unittest.TestCase):
             self.assertEqual((kind, json.loads(body.decode())["code"]), (agent_mod.ERROR, "stale"), header)
             self.assertEqual(incoming.tell(), consumed, header)
         self.assertFalse(os.path.exists(target))
+
+
+class StopTests(unittest.TestCase):
+    def test_a_stopped_agent_removes_its_work_dir_and_dies_by_the_signal(self):
+        start = ("import importlib.util, sys\n"
+                 "spec = importlib.util.spec_from_file_location('ansible_warm_agent', sys.argv[1])\n"
+                 "spec.loader.exec_module(importlib.util.module_from_spec(spec))\n")
+        source = os.path.join(HERE, "..", "ansible_warm_agent.py")
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            tmp = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, tmp, True)
+            env = dict(os.environ, TMPDIR=tmp)
+            proc = subprocess.Popen([sys.executable, "-c", start, source], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            ch = agent_mod.Channel(proc.stdout, proc.stdin)
+            ch.send(agent_mod.HELLO, 0, json.dumps({"proto": agent_mod.PROTO}).encode())
+            self.assertEqual(ch.recv()[0], agent_mod.HELLO)
+            self.assertEqual(len(os.listdir(tmp)), 1)
+            proc.send_signal(sig)
+            proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, -sig)
+            self.assertEqual(os.listdir(tmp), [])
 
 
 class PutTests(unittest.TestCase):
