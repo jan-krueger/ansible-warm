@@ -529,13 +529,15 @@ class HostStateTests(unittest.TestCase):
             with open(path, "w") as f:
                 f.write("a\n")
         self.missing = os.path.join(self.dir, "later")
-        self.saved = (agent_mod.HostState.IDENTITY, agent_mod.group_list)
+        self.saved = (agent_mod.HostState.IDENTITY, agent_mod.group_list, agent_mod.account)
         agent_mod.HostState.IDENTITY = (self.group,)
         self.groups = [1000]
         agent_mod.group_list = lambda: list(self.groups)
+        self.entry = ["app", 1000, 1000, "/home/app1", "/bin/sh"]
+        agent_mod.account = lambda: tuple(self.entry)
 
     def tearDown(self):
-        agent_mod.HostState.IDENTITY, agent_mod.group_list = self.saved
+        agent_mod.HostState.IDENTITY, agent_mod.group_list, agent_mod.account = self.saved
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def replace(self, path, data):
@@ -565,6 +567,26 @@ class HostStateTests(unittest.TestCase):
         self.assertIsNone(state.changed())
         self.replace(self.group, "we were added\n")
         self.assertEqual(state.changed(), "group membership")
+
+    def test_a_changed_passwd_entry_of_our_user_counts(self):
+        state = agent_mod.HostState([self.file])
+        self.replace(self.group, "someone else changed\n")
+        self.assertIsNone(state.changed())
+        self.entry[3] = "/home/app2"
+        self.assertIsNone(state.changed())
+        self.replace(self.group, "our home moved\n")
+        self.assertEqual(state.changed(), "passwd entry")
+
+    def test_directories_of_loaded_modules_can_be_watched(self):
+        state = agent_mod.HostState([self.file])
+        pkg = os.path.join(self.dir, "pkg")
+        os.mkdir(pkg)
+        state.watch((pkg, self.file))
+        self.assertEqual(state.paths, (self.file, pkg))
+        self.assertIsNone(state.changed())
+        self.replace(os.path.join(pkg, "mod.py"), "upgraded\n")
+        self.assertEqual(state.changed(), pkg)
+        self.assertIn(os.path.dirname(json.__file__), agent_mod.module_dirs())
 
     def test_default_state_watches_the_import_path(self):
         state = agent_mod.HostState()

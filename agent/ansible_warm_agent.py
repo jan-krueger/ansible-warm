@@ -293,6 +293,24 @@ def stat_key(path):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
+def account():
+    try:
+        import pwd
+        entry = pwd.getpwuid(os.geteuid())
+        return (entry.pw_name, entry.pw_uid, entry.pw_gid, entry.pw_dir, entry.pw_shell)
+    except Exception:
+        return None
+
+
+def module_dirs():
+    dirs = set()
+    for module in list(sys.modules.values()):
+        path = getattr(module, "__file__", None)
+        if isinstance(path, str) and os.path.isabs(path) and ".zip" + os.sep not in path:
+            dirs.add(os.path.dirname(path))
+    return tuple(sorted(dirs))
+
+
 def group_list():
     try:
         import pwd
@@ -336,16 +354,32 @@ class HostState:
         "/etc/security/limits.d",
         "/etc/sudoers",
         "/etc/sudoers.d",
+        "/etc/login.defs",
+        "/etc/security/pam_env.conf",
+        "/etc/pam.d",
+        "/etc/pam.d/sudo",
+        "/etc/pam.d/su",
+        "/etc/pam.d/common-session",
+        "/etc/pam.d/common-session-noninteractive",
+        "~/.pam_environment",
+        "~/.ssh/environment",
     )
     IDENTITY = ("/etc/group", "/etc/passwd")
 
     def __init__(self, paths=None):
         if paths is None:
-            paths = self.FILES + library_dirs() + import_dirs()
-        self.paths = tuple(sorted(set(paths), key=paths.index))
-        self.stats = [stat_key(p) for p in self.paths]
+            paths = tuple(os.path.expanduser(p) for p in self.FILES) + library_dirs() + import_dirs()
+        self.paths = ()
+        self.stats = []
+        self.watch(paths)
         self.identity = [stat_key(p) for p in self.IDENTITY]
         self.groups = group_list()
+        self.account = account()
+
+    def watch(self, paths):
+        new = [p for p in sorted(set(paths), key=paths.index) if p not in self.paths]
+        self.paths += tuple(new)
+        self.stats += [stat_key(p) for p in new]
 
     def changed(self):
         for path, key in zip(self.paths, self.stats):
@@ -355,6 +389,8 @@ class HostState:
         if identity != self.identity:
             if group_list() != self.groups:
                 return "group membership"
+            if account() != self.account:
+                return "passwd entry"
             self.identity = identity
         return None
 
@@ -493,6 +529,7 @@ class Agent:
         self.workdir = workdir
         self.cache = ModuleCache(workdir)
         self.host = HostState()
+        self.watching_modules = False
         self.shell_env = None
         self.blobs = {}
         self.blob_bytes = 0
@@ -715,6 +752,9 @@ class Agent:
         fds = []
         try:
             zip_path = self.cache.prepare(raw)
+            if not self.watching_modules:
+                self.host.watch(module_dirs())
+                self.watching_modules = True
             code = compile(payload, "<stdin>", "exec")
             timing["setup"] = elapsed_ms(started)
             started = time.monotonic()
