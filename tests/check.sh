@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -uo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+stages=("${@:-static hub agent plugin differential}")
+read -r -a stages <<< "${stages[*]}"
+pythons=(${PYTHONS:-3.6 3.7 3.8 3.9 3.10 3.11 3.12 3.13})
+ansibles=(${ANSIBLES:-2.12 2.16 lab devel})
+failed=()
+
+step() {
+  local name=$1
+  shift
+  echo "-- $name"
+  "$@" || failed+=("$name")
+}
+
+static() {
+  step "cargo fmt" cargo fmt --all --check
+  step "cargo clippy" cargo clippy -q --all-targets -- -D warnings
+  step "python syntax" python3 -m py_compile agent/ansible_warm_agent.py plugins/connection/warm.py
+}
+
+hub() {
+  step "hub tests" cargo test -q
+}
+
+agent() {
+  local py
+  for py in "${pythons[@]}"; do
+    step "agent tests on python $py" docker run --rm -e LANG=C -v "$root/agent:/agent:ro" "python:$py-slim" \
+      sh -c 'cd / && python3 -m unittest discover -s /agent/tests 2>&1 | tail -1 | grep -qx OK'
+  done
+}
+
+plugin() {
+  local version
+  for version in "${ansibles[@]}"; do
+    step "plugin tests on ansible-core $version" tests/with-ansible.sh "$version" \
+      sh -c 'cd /src && python -m unittest discover -s tests/unit/plugins/connection 2>&1 | tail -1 | grep -qx OK'
+  done
+}
+
+differential() {
+  step "lab hub build" lab/lab.sh build-hub
+  local versions=() version
+  for version in "${ansibles[@]}"; do
+    [ "$version" = lab ] && versions+=(2.19) || versions+=("$version")
+  done
+  step "differential suite" tests/differential/matrix.sh "${versions[@]}"
+}
+
+for stage in "${stages[@]}"; do
+  echo "== $stage"
+  "$stage"
+done
+if [ ${#failed[@]} -gt 0 ]; then
+  printf 'FAILED: %s\n' "${failed[@]}"
+  exit 1
+fi
+echo "all checks passed"
