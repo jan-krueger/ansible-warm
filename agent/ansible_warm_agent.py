@@ -491,6 +491,7 @@ class Agent:
         self.workdir = workdir
         self.cache = ModuleCache(workdir)
         self.host = HostState()
+        self.shell_env = None
         self.blobs = {}
         self.blob_bytes = 0
         self.audit = False
@@ -645,9 +646,9 @@ class Agent:
         if raw is None:
             started = time.monotonic()
             if tty:
-                rc, out, err = run_tty(executable, cmd, term)
+                rc, out, err = run_tty(executable, cmd, term, self.shell_env)
             else:
-                rc, out, err = run_shell(executable, cmd, stdin)
+                rc, out, err = run_shell(executable, cmd, stdin, self.shell_env)
             timing["run"] = elapsed_ms(started)
             mode = "shell"
             self.log("exec mode=shell rc=%d cmd_bytes=%d" % (rc, len(cmd.encode("utf-8", "replace"))))
@@ -924,18 +925,32 @@ def finish_child():
             pass
 
 
-def run_shell(executable, cmd, stdin):
+def launch_environ():
+    try:
+        with open("/proc/self/environ", "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    env = {}
+    for item in raw.split(b"\0"):
+        name, sep, value = item.partition(b"=")
+        if sep and name:
+            env.setdefault(os.fsdecode(name), os.fsdecode(value))
+    return env
+
+
+def run_shell(executable, cmd, stdin, env=None):
     proc = subprocess.Popen([executable, "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, close_fds=True)
+                            stderr=subprocess.PIPE, close_fds=True, env=env)
     out, err = proc.communicate(stdin)
     return proc.returncode, out, err
 
 
-def run_tty(executable, cmd, term):
+def run_tty(executable, cmd, term, env=None):
     master, slave = os.openpty()
     try:
         name = os.ttyname(slave)
-        env = dict(os.environ)
+        env = dict(os.environ if env is None else env)
         if term:
             env["TERM"] = term
         pid = os.fork()
@@ -996,10 +1011,12 @@ def main():
     writer = sys.stdout.buffer
     sys.stdout = sys.stderr
     close_inherited_fds()
+    shell_env = launch_environ()
     dumpable = not harden()
     workdir = tempfile.mkdtemp(prefix="ansible-warm-")
     try:
         agent = Agent(Channel(reader, writer), workdir)
+        agent.shell_env = shell_env
         agent.handshake(dumpable)
         agent.serve()
     except (EOFError, BrokenPipeError):

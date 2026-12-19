@@ -141,6 +141,25 @@ class PayloadTests(unittest.TestCase):
                 return json.loads(body.decode()), streams[agent_mod.STDOUT], streams[agent_mod.STDERR]
             streams[kind] += body
 
+    @unittest.skipUnless(os.path.exists("/proc/self/environ"), "needs /proc")
+    def test_shell_commands_get_the_environment_the_agent_started_with(self):
+        probe = (
+            "import importlib.util, os, sys\n"
+            "spec = importlib.util.spec_from_file_location('probe', sys.argv[1])\n"
+            "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+            "env = m.launch_environ()\n"
+            "for run in (lambda: m.run_shell('/bin/sh', 'echo ${LC_CTYPE-unset}', b'', env),\n"
+            "            lambda: m.run_tty('/bin/sh', 'echo ${LC_CTYPE-unset}', None, env)):\n"
+            "    print(os.environ.get('LC_CTYPE', 'unset'), run()[1].decode().strip())\n"
+        )
+        env = {"PATH": os.environ["PATH"], "LC_ALL": "", "LANG": "C"}
+        out = subprocess.run([sys.executable, "-c", probe, os.path.join(HERE, "..", "ansible_warm_agent.py")],
+                             env=env, stdout=subprocess.PIPE, check=True).stdout.decode().split("\n")
+        for line in filter(None, out):
+            seen_by_agent, seen_by_shell = line.split()
+            self.assertEqual(seen_by_shell, "unset", line)
+        self.assertEqual(len(list(filter(None, out))), 2)
+
     def test_audit_lines_never_contain_the_command_text(self):
         logged = []
         self.agent.audit = True
