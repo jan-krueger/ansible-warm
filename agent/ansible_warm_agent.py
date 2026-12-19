@@ -564,7 +564,7 @@ class Agent:
         executable = header.get("executable") or "/bin/sh"
         if not isinstance(executable, str) or not os.path.isabs(executable):
             raise OpError("executable must be an absolute path")
-        if isinstance(python, str) and stdin.startswith(b"#!") and same_file(python, sys.executable):
+        if isinstance(python, str) and stdin.startswith(b"#!") and same_interpreter(python, sys.executable):
             if raw is None or not valid_zip(raw):
                 raw = extract_zip(stdin)
         else:
@@ -770,9 +770,18 @@ def elapsed_ms(started):
     return round((time.monotonic() - started) * 1000, 1)
 
 
-def same_file(a, b):
+def venv_config(python):
+    bindir = os.path.dirname(os.path.abspath(python))
+    for directory in (bindir, os.path.dirname(bindir)):
+        path = os.path.join(directory, "pyvenv.cfg")
+        if os.path.isfile(path):
+            return os.path.realpath(path)
+    return None
+
+
+def same_interpreter(a, b):
     try:
-        return os.path.realpath(a) == os.path.realpath(b)
+        return os.path.realpath(a) == os.path.realpath(b) and venv_config(a) == venv_config(b)
     except Exception:
         return False
 

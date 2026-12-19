@@ -206,6 +206,39 @@ class PayloadTests(unittest.TestCase):
         self.assertNotIn("ansible.modules.probe", sys.modules)
 
 
+class InterpreterTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def link(self, *parts):
+        path = os.path.join(self.dir, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(sys.executable, path)
+        return path
+
+    def test_symlinks_to_the_same_interpreter_match(self):
+        self.assertTrue(agent_mod.same_interpreter(sys.executable, sys.executable))
+        self.assertTrue(agent_mod.same_interpreter(self.link("bin", "python3"), sys.executable))
+
+    def test_a_venv_is_not_its_base_interpreter(self):
+        venv = os.path.join(self.dir, "venv")
+        python = self.link("venv", "bin", "python")
+        with open(os.path.join(venv, "pyvenv.cfg"), "w") as f:
+            f.write("home = %s\n" % os.path.dirname(sys.executable))
+        self.assertFalse(agent_mod.same_interpreter(python, sys.executable))
+        self.assertTrue(agent_mod.same_interpreter(python, python))
+        other = self.link("other", "bin", "python")
+        with open(os.path.join(self.dir, "other", "pyvenv.cfg"), "w") as f:
+            f.write("home = %s\n" % os.path.dirname(sys.executable))
+        self.assertFalse(agent_mod.same_interpreter(python, other))
+
+    def test_missing_interpreters_do_not_match(self):
+        self.assertFalse(agent_mod.same_interpreter(os.path.join(self.dir, "nope"), sys.executable))
+
+
 class ExtractTests(unittest.TestCase):
     def test_needs_exactly_one_zip(self):
         payload = build_payload("v1")
