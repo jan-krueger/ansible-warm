@@ -446,6 +446,28 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual((rc, out), vanilla(payload))
         self.assertEqual(out.decode().split(), ["from-module", "from-thread", "from-atexit"])
 
+    def test_interpreter_exit_paths_end_like_vanilla(self):
+        self.run_payload(build_payload("v1"))
+        modules = (
+            "import os, signal\nprint('x', flush=True)\nos.kill(os.getpid(), signal.SIGINT)\nimport time; time.sleep(5)\n",
+            "raise KeyboardInterrupt\n",
+            "import os\nprint('x')\nos.close(1)\n",
+            "import os, sys\nprint('x')\nos.close(1)\nsys.exit(3)\n",
+            "import os, sys\nsys.stderr.write('e')\nos.close(2)\n",
+            "import sys\nsys.stdout.close()\n",
+            "import sys\nfor s in (sys.stdin, sys.stdout, sys.stderr):\n    print(repr(s), s.buffer, s.buffer.raw if hasattr(s.buffer, 'raw') else '')\n",
+            "import sys\nclass W:\n    def write(self, s): pass\n    def flush(self): raise ValueError('nope')\nsys.stdout = W()\n",
+        )
+        for module in modules:
+            payload = build_custom(module)
+            rc, out, err, mode = self.run_payload(payload)
+            self.assertEqual(mode, "warm", err)
+            expected = subprocess.run(["/bin/sh", "-c", "%s && sleep 0" % sys.executable], input=payload,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=agent_mod.launch_environ())
+            frames = re.compile(rb"  File .*\n(    .*\n)?( *[~^]+\n)?|(?<= at )0x[0-9a-f]+")
+            self.assertEqual((rc, out, frames.sub(b"", err)),
+                             (expected.returncode, expected.stdout, frames.sub(b"", expected.stderr)), module)
+
     def test_killed_modules_report_like_the_shell(self):
         self.run_payload(build_payload("v1"))
         shells = [sh for sh in ("/bin/sh", "/bin/bash") if os.path.exists(sh)]

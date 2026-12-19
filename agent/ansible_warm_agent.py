@@ -805,6 +805,7 @@ class Agent:
                 main = stdin_main()
                 sys.modules["__main__"] = main
                 status = 0
+                interrupted = False
                 try:
                     exec(code, main.__dict__)
                 except SystemExit as e:
@@ -820,7 +821,13 @@ class Agent:
                     tb = tb.tb_next or tb
                     sys.excepthook(kind, value.with_traceback(tb), tb)
                     status = 1
-                finish_child()
+                    interrupted = issubclass(kind, KeyboardInterrupt) and sys.version_info >= (3, 8)
+                if not finish_child():
+                    status = 120
+                if interrupted:
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)
+                    os.kill(os.getpid(), signal.SIGINT)
+                    status = 128 + signal.SIGINT
             except BaseException:
                 try:
                     import traceback
@@ -955,19 +962,18 @@ def same_interpreter(a, b):
 
 def child_stdio():
     streams = []
-    for fd, model in ((0, sys.__stdin__), (1, sys.__stdout__), (2, sys.__stderr__)):
+    for fd, name, model in ((0, "<stdin>", sys.__stdin__), (1, "<stdout>", sys.__stdout__),
+                            (2, "<stderr>", sys.__stderr__)):
         unbuffered = fd and getattr(model, "write_through", False)
-        raw = io.FileIO(fd, "r" if fd == 0 else "w", closefd=False)
-        if unbuffered:
-            buffer = raw
-        elif fd == 0:
-            buffer = io.BufferedReader(raw)
-        else:
-            buffer = io.BufferedWriter(raw)
+        mode = "r" if fd == 0 else "w"
+        buffer = io.open(fd, mode + "b", buffering=0 if unbuffered else -1, closefd=False)
+        (buffer if unbuffered else buffer.raw).name = name
         line_buffering = fd and (os.isatty(fd) or (fd == 2 and sys.version_info >= (3, 9)))
-        streams.append(io.TextIOWrapper(buffer, encoding=getattr(model, "encoding", None) or "utf-8",
-                                        errors=getattr(model, "errors", None) or "strict", newline="\n",
-                                        line_buffering=bool(line_buffering), write_through=bool(unbuffered)))
+        stream = io.TextIOWrapper(buffer, encoding=getattr(model, "encoding", None) or "utf-8",
+                                  errors=getattr(model, "errors", None) or "strict", newline="\n",
+                                  line_buffering=bool(line_buffering), write_through=bool(unbuffered))
+        stream.mode = mode
+        streams.append(stream)
     return streams
 
 
@@ -996,12 +1002,43 @@ def finish_child():
         atexit._run_exitfuncs()
     except BaseException:
         pass
-    for stream in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+    ok = True
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is None or stream_closed(stream):
+                continue
+            stream.flush()
+        except BaseException as e:
+            ok = False
+            if stream is sys.stdout:
+                report_flush_failure(stream, e)
+    for stream in (sys.__stdout__, sys.__stderr__):
         try:
             if stream is not None:
                 stream.flush()
         except BaseException:
             pass
+    return ok
+
+
+def stream_closed(stream):
+    try:
+        return bool(stream.closed)
+    except BaseException:
+        return False
+
+
+def report_flush_failure(stream, e):
+    try:
+        import traceback
+        if sys.version_info >= (3, 13):
+            sys.stderr.write("Exception ignored on flushing sys.stdout:\n")
+        else:
+            sys.stderr.write("Exception ignored in: %r\n" % (stream,))
+        tb = e.__traceback__.tb_next if e.__traceback__ is not None else None
+        traceback.print_exception(type(e), e, tb, file=sys.stderr)
+    except BaseException:
+        pass
 
 
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
