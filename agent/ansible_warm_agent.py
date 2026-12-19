@@ -36,6 +36,12 @@ EXIT_PROTOCOL = 2
 ZIP_PATTERNS = (
     re.compile(rb"^zip_data='([A-Za-z0-9+/=]+)',$", re.M),
     re.compile(rb'^    ZIPDATA = """([A-Za-z0-9+/=]+)"""$', re.M),
+    re.compile(rb"^    ZIPDATA = '([A-Za-z0-9+/=]+)'$", re.M),
+)
+MODULE_NAME_PATTERNS = (
+    re.compile(rb"^ansible_module='([A-Za-z0-9_.]+)',$", re.M),
+    re.compile(rb"prefix='ansible_' \+ '([A-Za-z0-9_.]+)' \+ '_payload_'"),
+    re.compile(rb"prefix='ansible_([A-Za-z0-9_.]+)_payload_'"),
 )
 
 
@@ -219,8 +225,11 @@ def valid_zip(raw):
 
 
 def module_name(payload):
-    match = re.search(rb"^ansible_module='([A-Za-z0-9_.]+)',$", payload, re.M)
-    return match.group(1).decode() if match else None
+    for pattern in MODULE_NAME_PATTERNS:
+        match = pattern.search(payload)
+        if match:
+            return match.group(1).decode()
+    return None
 
 
 def entry_digests(raw, names=None):

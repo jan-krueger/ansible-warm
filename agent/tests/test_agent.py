@@ -112,6 +112,24 @@ def vanilla(payload):
     return proc.returncode, proc.stdout
 
 
+class WrapperFormatTests(unittest.TestCase):
+    def test_the_zip_and_module_name_are_found_in_every_ansiballz_layout(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("ansible/__init__.py", "")
+        data = base64.b64encode(buf.getvalue())
+        layouts = {
+            "2.12": b'    ZIPDATA = """' + data + b'"""\n'
+                    b"        temp_path = tempfile.mkdtemp(prefix='ansible_ping_payload_')\n",
+            "2.13-2.18": b"    ZIPDATA = '" + data + b"'\n"
+                         b"        temp_path = tempfile.mkdtemp(prefix='ansible_' + 'ping' + '_payload_')\n",
+            "2.19+": b"    _ansiballz_main(\nzip_data='" + data + b"',\nansible_module='ping',\n)\n",
+        }
+        for version, payload in layouts.items():
+            self.assertEqual(agent_mod.extract_zip(payload), buf.getvalue(), version)
+            self.assertEqual(agent_mod.module_name(payload), "ping", version)
+
+
 class PayloadTests(unittest.TestCase):
     def setUp(self):
         self.workdir = tempfile.mkdtemp()
