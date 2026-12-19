@@ -636,15 +636,26 @@ class HostStateTests(unittest.TestCase):
             with open(path, "w") as f:
                 f.write("a\n")
         self.missing = os.path.join(self.dir, "later")
-        self.saved = (agent_mod.HostState.IDENTITY, agent_mod.group_list, agent_mod.account)
+        self.shadow = os.path.join(self.dir, "shadow")
+        with open(self.shadow, "w") as f:
+            f.write("ops:$6$one:19000::::::\napp:!:19000::::::\nother:$6$x:19000::::::\n")
+        self.saved = (agent_mod.HostState.IDENTITY, agent_mod.HostState.SHADOW, agent_mod.group_list,
+                      agent_mod.account, os.environ.get("SUDO_USER"))
         agent_mod.HostState.IDENTITY = (self.group,)
+        agent_mod.HostState.SHADOW = self.shadow
+        os.environ["SUDO_USER"] = "ops"
         self.groups = [1000]
         agent_mod.group_list = lambda: list(self.groups)
         self.entry = ["app", 1000, 1000, "/home/app1", "/bin/sh"]
         agent_mod.account = lambda: tuple(self.entry)
 
     def tearDown(self):
-        agent_mod.HostState.IDENTITY, agent_mod.group_list, agent_mod.account = self.saved
+        (agent_mod.HostState.IDENTITY, agent_mod.HostState.SHADOW, agent_mod.group_list, agent_mod.account,
+         sudo_user) = self.saved
+        if sudo_user is None:
+            os.environ.pop("SUDO_USER", None)
+        else:
+            os.environ["SUDO_USER"] = sudo_user
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def replace(self, path, data):
@@ -683,6 +694,22 @@ class HostStateTests(unittest.TestCase):
         self.assertIsNone(state.changed())
         self.replace(self.group, "our home moved\n")
         self.assertEqual(state.changed(), "passwd entry")
+
+    def test_a_changed_password_or_lock_of_the_sudo_user_or_our_user_counts(self):
+        state = agent_mod.HostState([self.file])
+        self.replace(self.shadow, "ops:$6$one:19000::::::\napp:!:19000::::::\nother:$6$new:19001::::::\n")
+        self.assertIsNone(state.changed())
+        self.replace(self.shadow, "ops:$6$two:19001::::::\napp:!:19000::::::\nother:$6$new:19001::::::\n")
+        self.assertEqual(state.changed(), "shadow entry")
+        state = agent_mod.HostState([self.file])
+        self.replace(self.shadow, "ops:$6$two:19001::::::\napp:!!:19000::::::\nother:$6$new:19001::::::\n")
+        self.assertEqual(state.changed(), "shadow entry")
+
+    def test_an_unreadable_shadow_file_is_not_a_change(self):
+        os.chmod(self.shadow, 0)
+        state = agent_mod.HostState([self.file])
+        self.replace(self.group, "touched\n")
+        self.assertIsNone(state.changed())
 
     def test_directories_of_loaded_modules_can_be_watched(self):
         state = agent_mod.HostState([self.file])

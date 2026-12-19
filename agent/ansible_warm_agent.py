@@ -396,6 +396,7 @@ class HostState:
         "~/.ssh/environment",
     )
     IDENTITY = ("/etc/group", "/etc/passwd")
+    SHADOW = "/etc/shadow"
 
     def __init__(self, paths=None):
         if paths is None:
@@ -406,6 +407,20 @@ class HostState:
         self.identity = [stat_key(p) for p in self.IDENTITY]
         self.groups = group_list()
         self.account = account()
+        self.shadow_stat = stat_key(self.SHADOW)
+        self.shadow = self.shadow_entries()
+
+    def shadow_entries(self):
+        users = {os.environ.get("SUDO_USER"), (self.account or (None,))[0]} - {None, ""}
+        digest = hashlib.sha256()
+        try:
+            with open(self.SHADOW, "rb") as f:
+                for line in f:
+                    if line.split(b":", 1)[0].decode("utf-8", "replace") in users:
+                        digest.update(line)
+        except OSError:
+            return None
+        return digest.hexdigest()
 
     def watch(self, paths):
         new = [p for p in sorted(set(paths), key=paths.index) if p not in self.paths]
@@ -423,6 +438,11 @@ class HostState:
             if account() != self.account:
                 return "passwd entry"
             self.identity = identity
+        shadow_stat = stat_key(self.SHADOW)
+        if shadow_stat != self.shadow_stat:
+            if self.shadow_entries() != self.shadow:
+                return "shadow entry"
+            self.shadow_stat = shadow_stat
         return None
 
 
