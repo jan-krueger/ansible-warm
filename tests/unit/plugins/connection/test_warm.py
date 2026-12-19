@@ -211,6 +211,40 @@ class RunIdTests(unittest.TestCase):
             shutil.rmtree(base, ignore_errors=True)
 
 
+class ControlPathTests(unittest.TestCase):
+    def target(self, control_path, ssh_args):
+        calls = []
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        master = os.path.join(base, "web1-ops")
+        open(master, "w").close()
+
+        class Client:
+            def call(self, request, stdin=None):
+                calls.append(request)
+                return {"control_path": master}, b"", b""
+
+        options = {"control_path": control_path, "control_path_dir": base, "port": None, "remote_user": "ops",
+                   "ssh_args": ssh_args, "ssh_common_args": "", "ssh_extra_args": "", "host": "web1"}
+        delegate = types.SimpleNamespace(get_option=options.get)
+        stub = types.SimpleNamespace(_warm_target_cache=None, _warm_delegate=delegate, _warm_host=lambda: "web1")
+        stub._warm_ssh_args = lambda: warm.Connection._warm_ssh_args(stub)
+        target = warm.Connection._warm_target(stub, Client(), None)
+        return target, calls, base
+
+    def test_tokens_in_control_path_are_expanded_by_ssh(self):
+        target, calls, base = self.target("%(directory)s/%%h-%%r", "-o ControlMaster=auto -o ControlPersist=60s")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["op"], "resolve")
+        self.assertEqual(calls[0]["args"][-2:], ["-o", "ControlPath=%s/%%h-%%r" % base])
+        self.assertEqual(target["control_path"], os.path.join(base, "web1-ops"))
+
+    def test_plain_control_path_needs_no_ssh(self):
+        target, calls, base = self.target("%(directory)s/web1-ops", "-o ControlMaster=auto -o ControlPersist=60s")
+        self.assertEqual(calls, [])
+        self.assertEqual(target["control_path"], os.path.join(base, "web1-ops"))
+
+
 class Stub:
     def _warm_host(self):
         return "web1"

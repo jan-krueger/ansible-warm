@@ -366,13 +366,17 @@ class Connection(ConnectionBase):
         if self._warm_target_cache is None:
             d = self._warm_delegate
             persist, has_path = _ansible_persistence(self._warm_ssh_args())
+            args = self._warm_ssh_args()
+            cp = None
             if persist and not has_path:
                 cp = d.get_option("control_path") % dict(directory=unfrackpath(d.get_option("control_path_dir")))
-            else:
+                if "%" in cp:
+                    args, cp = args + ["-o", "ControlPath=" + cp], None
+            if cp is None:
                 port = d.get_option("port")
                 result, _, _ = client.call({
                     "op": "resolve",
-                    "args": self._warm_ssh_args(),
+                    "args": args,
                     "host": self._warm_host(),
                     "port": int(port) if port else None,
                     "user": d.get_option("remote_user") or None,
@@ -381,6 +385,7 @@ class Connection(ConnectionBase):
             self._warm_target_cache = cp
         cp = self._warm_target_cache
         if not cp or not os.path.exists(cp):
+            display.vvvv("ansible-warm: no ssh master at %s yet, using plain ssh" % cp, host=self._warm_host())
             return None
         return {"control_path": cp, "host": self._warm_host(), "become_user": become_user, "become_key": become_key}
 
