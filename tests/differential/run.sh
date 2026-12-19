@@ -9,6 +9,8 @@ hub=${ANSIBLE_WARM_HUB:-/state/target/release/ansible-warm-hub}
 status=0
 mkdir -p "$out"
 cd /lab/ansible
+hosts=$(ansible "${DIFF_HOSTS:-targets}" --list-hosts 2>/dev/null | tail -n +2 | tr -d ' ' | paste -sd, -)
+[ -n "$hosts" ] || { echo "the host pattern ${DIFF_HOSTS:-targets} matches no hosts" >&2; exit 2; }
 for pipelining in ${PIPELINING:-True False}; do
   for mode in vanilla warm; do
     pkill -x ssh; pkill -x ansible-warm-hu; sleep 0.5; rm -f /tmp/cm-*
@@ -36,14 +38,14 @@ for pipelining in ${PIPELINING:-True False}; do
           grep -vE -f "$here/expected-fallbacks" "$run.fallbacks" | sort -u | sed 's/^/     /'
           exit 1
         fi
-        for host in $(ansible "${DIFF_HOSTS:-targets}" --list-hosts 2>/dev/null | tail -n +2); do
+        for host in $(echo "$hosts" | tr , ' '); do
           grep -q "ansible-warm: agent for $host as " "$run.log" || { echo "   no agent on $host"; exit 1; }
         done
       fi
     ) || status=1
   done
   python3 "$here/compare.py" "$out/$label-$pipelining-vanilla.jsonl" "$out/$label-$pipelining-warm.jsonl" \
-    "$out/$label-$pipelining-vanilla" "$out/$label-$pipelining-warm" > "$out/$label-$pipelining.diff" || status=1
+    "$out/$label-$pipelining-vanilla" "$out/$label-$pipelining-warm" "$hosts" > "$out/$label-$pipelining.diff" || status=1
   tail -1 "$out/$label-$pipelining.diff"
   if ! diff -r "$out/$label-$pipelining-vanilla/fetched" "$out/$label-$pipelining-warm/fetched" > /dev/null; then
     echo "fetched files differ"; status=1

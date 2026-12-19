@@ -5,6 +5,8 @@ import re
 import sys
 
 VOLATILE_KEYS = {"start", "end", "delta", "atime", "mtime", "ctime", "inode", "ansible_job_id", "results_file"}
+VOLATILE_AT = re.compile(r"^(results\[[0-9]+\]\.)?(stat\.)?$")
+END_TASK = "final listing"
 VOLATILE_ENV = {"SSH_CLIENT", "SSH_CONNECTION", "XDG_SESSION_ID"}
 TEMP_NAME = re.compile(r"(\.|tmp)[A-Za-z0-9_]{8}")
 SUBSTITUTIONS = [
@@ -12,6 +14,7 @@ SUBSTITUTIONS = [
     (re.compile(r"/[^\s'\"]*?\.zip/"), "<zip>/"),
     (re.compile(r"/tmp/ansible_[A-Za-z0-9_.]+_payload_[A-Za-z0-9_]+"), "<payload-dir>"),
     (re.compile(r"\bj[0-9]+\.[0-9]+\b"), "<job>"),
+    (re.compile(r"/dev/pts/[0-9]+"), "/dev/pts/<n>"),
 ]
 KNOWN = [
     (r"^env ", r"^env\.SUDO_COMMAND$", "the agent's sudo command line, not the task's"),
@@ -24,7 +27,7 @@ def normalize(value, path, run_roots):
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
-            if key in VOLATILE_KEYS:
+            if key in VOLATILE_KEYS and VOLATILE_AT.match(path + "." if path else ""):
                 continue
             if path == "env" and key in VOLATILE_ENV:
                 item = "<session>"
@@ -83,10 +86,15 @@ def short(value):
 
 
 def main():
-    vanilla_path, warm_path, vanilla_root, warm_root = sys.argv[1:5]
+    vanilla_path, warm_path, vanilla_root, warm_root, hosts = sys.argv[1:6]
     vanilla = load(vanilla_path, vanilla_root)
     warm = load(warm_path, warm_root)
     differences = 0
+    for name, run in (("vanilla", vanilla), ("warm", warm)):
+        for host in hosts.split(","):
+            if (host, END_TASK, 1) not in run:
+                print("INCOMPLETE %s: %s never reached %r" % (name, host, END_TASK))
+                differences += 1
     accepted = 0
     for key in sorted(set(vanilla) | set(warm)):
         host, task, n = key
@@ -94,8 +102,8 @@ def main():
             print("ONLY IN %s: %s / %s #%d" % ("vanilla" if key in vanilla else "warm", host, task, n))
             differences += 1
             continue
-        a = dict(vanilla[key]["result"], status=vanilla[key]["status"])
-        b = dict(warm[key]["result"], status=warm[key]["status"])
+        a = dict(vanilla[key]["result"], __status=vanilla[key]["status"])
+        b = dict(warm[key]["result"], __status=warm[key]["status"])
         for path, x, y in walk(a, b, ""):
             reason = known(task, path)
             if reason:
