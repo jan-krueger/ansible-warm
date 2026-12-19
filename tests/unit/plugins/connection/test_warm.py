@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import importlib.util
+import inspect
 import json
 import os
 import shutil
@@ -553,6 +554,22 @@ class RealPluginTests(unittest.TestCase):
         c = self.connection()
         self.assertEqual(c._warm_delegate.get_option("host"), "target-a")
         self.assertTrue(c.get_option("warm_enabled"))
+
+    def test_the_delegate_is_the_builtin_ssh_under_the_name_ansible_preloads(self):
+        c = self.connection()
+        builtin = os.path.splitext(warm.ssh_connection.__file__)[0] + ".py"
+        self.assertEqual(os.path.realpath(inspect.getfile(type(c._warm_delegate))), os.path.realpath(builtin))
+        self.assertEqual(warm._ssh_delegate_name(), "ansible.legacy.ssh")
+        self.assertEqual(c._warm_delegate._load_name, "ssh")
+
+    def test_a_shadowing_ssh_plugin_keeps_the_builtin_delegate(self):
+        found = types.SimpleNamespace(resolved=True, plugin_resolved_path="/elsewhere/connection_plugins/ssh.py")
+        original = connection_loader.find_plugin_with_context
+        connection_loader.find_plugin_with_context = lambda name: found
+        try:
+            self.assertEqual(warm._ssh_delegate_name(), "ansible.builtin.ssh")
+        finally:
+            connection_loader.find_plugin_with_context = original
 
     def test_set_option_reaches_the_ssh_delegate(self):
         c = self.connection()

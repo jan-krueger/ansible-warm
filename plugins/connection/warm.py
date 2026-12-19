@@ -352,6 +352,18 @@ def _ansible_persistence(args):
     return persist, path
 
 
+def _ssh_delegate_name():
+    try:
+        found = connection_loader.find_plugin_with_context("ansible.legacy.ssh")
+    except Exception:
+        return "ansible.builtin.ssh"
+    path = getattr(found, "plugin_resolved_path", None)
+    builtin = os.path.splitext(ssh_connection.__file__)[0] + ".py"
+    if getattr(found, "resolved", False) and path and os.path.realpath(path) == os.path.realpath(builtin):
+        return "ansible.legacy.ssh"
+    return "ansible.builtin.ssh"
+
+
 class Connection(ConnectionBase):
     transport = "ssh"
     has_pipelining = True
@@ -359,7 +371,7 @@ class Connection(ConnectionBase):
     def __init__(self, play_context, *args, **kwargs):
         self._warm_created = time.monotonic()
         super().__init__(play_context, *args, **kwargs)
-        self._warm_delegate = connection_loader.get("ansible.builtin.ssh", play_context, *args, **kwargs)
+        self._warm_delegate = connection_loader.get(_ssh_delegate_name(), play_context, *args, **kwargs)
         self._warm_built = {}
         self._warm_hub = None
         self._warm_hub_failed = False
