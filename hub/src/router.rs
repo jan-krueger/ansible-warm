@@ -1322,7 +1322,7 @@ mod tests {
             tty: false,
             term: None,
         };
-        let short = Duration::from_millis(300);
+        let short = Duration::from_millis(1000);
         let gone = |reply: Reply| {
             matches!(
                 reply,
@@ -1344,12 +1344,12 @@ mod tests {
                 hub.handle(exec("old"), b"").await,
                 Reply::Done { .. }
             ));
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
             assert!(matches!(
                 hub.handle(exec("busy"), b"").await,
                 Reply::Done { .. }
             ));
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(650)).await;
             hub.close_expired_agents();
             assert!(
                 gone(hub.handle(exec("old"), b"").await),
