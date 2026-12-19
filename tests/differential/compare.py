@@ -5,7 +5,7 @@ import re
 import sys
 
 VOLATILE_KEYS = {"start", "end", "delta", "atime", "mtime", "ctime", "inode", "ansible_job_id", "results_file"}
-VOLATILE_AT = re.compile(r"^(results\[[0-9]+\]\.)?(stat\.)?$")
+VOLATILE_AT = re.compile(r"^(results\[[0-9]+\]\.)?(stat\.|diff\.(before|after)\.)?$")
 END_TASK = "final listing"
 VOLATILE_ENV = {"SSH_CLIENT", "SSH_CONNECTION", "XDG_SESSION_ID"}
 TEMP_NAME = re.compile(r"(\.|tmp)[A-Za-z0-9_]{8}")
@@ -20,6 +20,7 @@ KNOWN = [
     (r"^env ", r"^env\.SUDO_COMMAND$", "the agent's sudo command line, not the task's"),
     (r"^env ", r"^env\._$", "set by the shell that started the agent"),
     (r"^env ", r"^parent$", "modules are forked by the agent, not started by /bin/sh"),
+    (r"", r"^_ansible_delegated_vars\.ansible_connection$", "the connection plugin's name"),
 ]
 
 
