@@ -172,10 +172,17 @@ def extract_zip(payload):
         return None
     try:
         raw = base64.b64decode(hits[0], validate=True)
-        zipfile.ZipFile(io.BytesIO(raw)).namelist()
     except Exception:
         return None
-    return raw
+    return raw if valid_zip(raw) else None
+
+
+def valid_zip(raw):
+    try:
+        zipfile.ZipFile(io.BytesIO(raw)).namelist()
+    except Exception:
+        return False
+    return True
 
 
 def module_name(payload):
@@ -460,9 +467,10 @@ class Agent:
         if request_started is not None:
             timing["receive"] = elapsed_ms(request_started)
         started = time.monotonic()
+        raw = None
         if spec is not None:
             try:
-                stdin = self.rebuild(spec, stdin)
+                stdin, raw = self.rebuild(spec, stdin)
             except DedupMismatch:
                 self.blobs.clear()
                 self.blob_bytes = 0
@@ -471,12 +479,15 @@ class Agent:
         executable = header.get("executable") or "/bin/sh"
         if not isinstance(executable, str) or not os.path.isabs(executable):
             raise OpError("executable must be an absolute path")
-        raw = None
         if isinstance(python, str) and stdin.startswith(b"#!") and same_file(python, sys.executable):
-            raw = extract_zip(stdin)
+            if raw is None or not valid_zip(raw):
+                raw = extract_zip(stdin)
+        else:
+            raw = None
         if raw is not None:
             rc, out, err, mode = self.run_payload(stdin, raw, timing)
-            self.log("exec mode=%s module=%s rc=%d" % (mode, module_name(stdin) or "?", rc))
+            if self.audit:
+                self.log("exec mode=%s module=%s rc=%d" % (mode, module_name(stdin) or "?", rc))
         else:
             started = time.monotonic()
             rc, out, err = run_shell(executable, cmd, stdin)
@@ -534,7 +545,7 @@ class Agent:
         payload = prefix + base64.b64encode(raw) + suffix
         if hashlib.sha256(payload).hexdigest() != spec.get("sha256"):
             raise DedupMismatch("payload hash mismatch")
-        return payload
+        return payload, raw
 
     def run_payload(self, payload, raw, timing):
         started = time.monotonic()

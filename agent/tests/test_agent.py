@@ -243,10 +243,10 @@ class RebuildTests(unittest.TestCase):
         shutil.rmtree(self.workdir, ignore_errors=True)
 
     def test_rebuilds_and_then_accepts_references(self):
-        self.assertEqual(self.agent.rebuild(self.spec, self.data), self.payload)
+        self.assertEqual(self.agent.rebuild(self.spec, self.data), (self.payload, self.raw))
         spec = dict(self.spec, parts=[["r", sha(self.raw)]])
         spec.pop("keep")
-        self.assertEqual(self.agent.rebuild(spec, b"head line\n\ntail"), self.payload)
+        self.assertEqual(self.agent.rebuild(spec, b"head line\n\ntail"), (self.payload, self.raw))
 
     def test_tampered_data_is_refused(self):
         bad = bytearray(self.data)
