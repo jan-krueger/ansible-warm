@@ -106,6 +106,7 @@ jobs:
           - {name: "2.12", where: "2.12"}
           - {name: "2.16", where: "2.16"}
           - {name: "2.19", where: lab}
+          - {name: "2.20", where: "2.20"}
           - {name: devel, where: devel}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

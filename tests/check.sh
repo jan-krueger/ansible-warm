@@ -6,7 +6,7 @@ cd "$root"
 stages=("${@:-static hub agent plugin differential}")
 read -r -a stages <<< "${stages[*]}"
 pythons=(${PYTHONS:-3.6 3.7 3.8 3.9 3.10 3.11 3.12 3.13 3.13-alpine})
-ansibles=(${ANSIBLES:-2.12 2.16 lab devel})
+ansibles=(${ANSIBLES:-2.12 2.16 lab 2.20 devel})
 failed=()
 
 step() {

@@ -2,9 +2,9 @@
 
 ansible-warm aims to give every task the same result it would get from
 `ansible.builtin.ssh`. The differential suite (`tests/differential`) runs a
-set of probe tasks both ways on ansible-core 2.12, 2.16, 2.19 and devel, with
-and without pipelining, and compares the results. Everything it finds is
-either fixed or listed here.
+set of probe tasks both ways on ansible-core 2.12, 2.16, 2.19, 2.20 and
+devel, with and without pipelining, and compares the results. Everything it
+finds is either fixed or listed here.
 
 When warm cannot run something exactly like ssh, it hands the command to
 `ansible.builtin.ssh` instead. At `-vvv` each such handover is logged as

@@ -99,7 +99,7 @@ Nothing is installed on the host. Hub and agents exit with `ansible-playbook`.
 
 | | |
 |---|---|
-| ansible-core | 2.12 to `devel`; CI tests 2.12, 2.16, 2.19, `devel` |
+| ansible-core | 2.12 to `devel`; CI tests 2.12, 2.16, 2.19, 2.20, `devel` |
 | Controller | Linux, macOS |
 | Managed hosts | Linux with Python 3; tested 3.7 to 3.13 |
 | Falls back to `ansible.builtin.ssh` | Windows hosts, become methods other than `sudo`, anything not recognised exactly |
