@@ -44,6 +44,7 @@ fn refuse(path: &Path, why: &str) -> io::Error {
 pub struct RunDir {
     socket: PathBuf,
     log: PathBuf,
+    lock_path: PathBuf,
     _lock: File,
 }
 
@@ -56,30 +57,40 @@ pub enum Claim {
 pub fn claim(dir: &Path, run: u32, uid: u32) -> io::Result<Claim> {
     ensure_private_dir(dir, uid)?;
     let lock_path = dir.join(format!("hub-{run}.lock"));
-    let fd = rustix::fs::open(
-        &lock_path,
-        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )?;
-    match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {}
-        Err(Errno::WOULDBLOCK) => return Ok(Claim::AlreadyRunning),
-        Err(e) => return Err(e.into()),
-    }
-    let lock = File::from(fd);
-    let meta = lock.metadata()?;
-    if !meta.file_type().is_file() || meta.uid() != uid {
-        return Err(refuse(
+    for _ in 0..CLAIM_ATTEMPTS {
+        let fd = rustix::fs::open(
             &lock_path,
-            "is not a regular file owned by this user",
-        ));
+            OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?;
+        match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(Errno::WOULDBLOCK) => return Ok(Claim::AlreadyRunning),
+            Err(e) => return Err(e.into()),
+        }
+        let lock = File::from(fd);
+        let meta = lock.metadata()?;
+        if !meta.file_type().is_file() || meta.uid() != uid {
+            return Err(refuse(
+                &lock_path,
+                "is not a regular file owned by this user",
+            ));
+        }
+        let still_there = fs::symlink_metadata(&lock_path)
+            .is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()));
+        if still_there {
+            return Ok(Claim::Claimed(RunDir {
+                socket: dir.join(format!("hub-{run}.sock")),
+                log: dir.join(format!("hub-{run}.log")),
+                lock_path,
+                _lock: lock,
+            }));
+        }
     }
-    Ok(Claim::Claimed(RunDir {
-        socket: dir.join(format!("hub-{run}.sock")),
-        log: dir.join(format!("hub-{run}.log")),
-        _lock: lock,
-    }))
+    Err(refuse(&lock_path, "keeps being replaced"))
 }
+
+const CLAIM_ATTEMPTS: usize = 8;
 
 impl RunDir {
     pub fn socket_path(&self) -> &Path {
@@ -105,6 +116,7 @@ impl Drop for RunDir {
         if fs::symlink_metadata(&self.log).is_ok_and(|m| m.is_file() && m.len() == 0) {
             let _ = fs::remove_file(&self.log);
         }
+        let _ = fs::remove_file(&self.lock_path);
     }
 }
 
@@ -185,6 +197,28 @@ mod tests {
             claim(&dir, 42, own_uid()).unwrap(),
             Claim::Claimed(_)
         ));
+    }
+
+    #[test]
+    fn the_lock_file_goes_with_the_hub_and_its_old_inode_blocks_nobody() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("run");
+        let first = claim(&dir, 9, own_uid()).unwrap();
+        let late = rustix::fs::open(
+            dir.join("hub-9.lock"),
+            OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        drop(first);
+        assert!(!dir.join("hub-9.lock").exists());
+        rustix::fs::flock(&late, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let Claim::Claimed(second) = claim(&dir, 9, own_uid()).unwrap() else {
+            panic!("a lock on the removed file must not block a new hub")
+        };
+        assert!(dir.join("hub-9.lock").exists());
+        drop(second);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     }
 
     #[test]
