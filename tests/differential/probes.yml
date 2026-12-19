@@ -1,0 +1,190 @@
+- name: Differential probes
+  hosts: targets
+  gather_facts: false
+  vars:
+    work: /tmp/diffprobe
+    behave_modes: [traceback, fail, exit_code, signal, abort, surrogate, non_utf8, dunder, order, atexit, big, stderr]
+  tasks:
+    - name: reset the work directory
+      ansible.builtin.shell: rm -rf {{ work }} && mkdir {{ work }} && chown {{ ansible_user }} {{ work }}
+      become: true
+
+    - name: probes
+      ignore_errors: true
+      block:
+        - name: env as login user
+          probe_env:
+
+        - name: env as root
+          probe_env:
+          become: true
+
+        - name: env as nobody
+          probe_env:
+          become: true
+          become_user: nobody
+
+        - name: env with a task environment
+          probe_env:
+          environment:
+            http_proxy: http://proxy.example:3128
+            ODD: "it's $HOME `x` \"q\""
+
+        - name: env with a startup variable in the task environment
+          probe_env:
+          environment:
+            LANG: C
+            PYTHONDONTWRITEBYTECODE: "1"
+
+        - name: behaviour
+          probe_behave:
+            mode: "{{ item }}"
+          loop: "{{ behave_modes }}"
+
+        - name: behaviour as root
+          probe_behave:
+            mode: "{{ item }}"
+          loop: [traceback, signal, order]
+          become: true
+
+        - name: command with odd arguments
+          ansible.builtin.command:
+            argv: [printf, "%s|", "a b", "it's", "$HOME", "é", ""]
+
+        - name: command with stdin
+          ansible.builtin.command: cat
+          args:
+            stdin: "line one\nline two"
+
+        - name: command in another directory
+          ansible.builtin.command: pwd
+          args:
+            chdir: /usr
+
+        - name: command failing
+          ansible.builtin.command: sh -c 'echo out; echo err >&2; exit 3'
+
+        - name: shell environment
+          ansible.builtin.shell: |
+            echo "home=$HOME user=$USER logname=${LOGNAME-unset} lang=${LANG-unset} lc_ctype=${LC_CTYPE-unset} lc_all=${LC_ALL-unset} path=$PATH"
+            echo "umask=$(umask) id=$(id) tty=$(tty 2>&1)"
+            grep -E '^Sig(Ign|Blk)' /proc/self/status
+            ulimit -a
+
+        - name: shell environment as root
+          ansible.builtin.shell: |
+            echo "home=$HOME user=$USER lang=${LANG-unset} lc_ctype=${LC_CTYPE-unset} path=$PATH umask=$(umask) id=$(id)"
+            grep -E '^Sig(Ign|Blk)' /proc/self/status
+          become: true
+
+        - name: environment order
+          ansible.builtin.shell: env | cut -d= -f1
+
+        - name: environment order as root
+          ansible.builtin.shell: env | cut -d= -f1
+          become: true
+
+        - name: raw
+          ansible.builtin.raw: echo raw; exit 4
+
+        - name: script
+          ansible.builtin.script: files/probe.sh first "second arg"
+
+        - name: script as root
+          ansible.builtin.script: files/probe.sh
+          become: true
+
+        - name: copy content
+          ansible.builtin.copy:
+            content: "hello\n"
+            dest: "{{ work }}/content.txt"
+            mode: "0640"
+
+        - name: copy content again unchanged
+          ansible.builtin.copy:
+            content: "hello\n"
+            dest: "{{ work }}/content.txt"
+            mode: "0640"
+
+        - name: copy a file over an existing one
+          ansible.builtin.copy:
+            src: files/probe.sh
+            dest: "{{ work }}/content.txt"
+
+        - name: copy a tree
+          ansible.builtin.copy:
+            src: files/tree
+            dest: "{{ work }}/"
+
+        - name: copy as root
+          ansible.builtin.copy:
+            content: "root\n"
+            dest: "{{ work }}/root.txt"
+            owner: nobody
+            mode: "0600"
+          become: true
+
+        - name: template
+          ansible.builtin.template:
+            src: files/probe.j2
+            dest: "{{ work }}/templated.txt"
+
+        - name: file states
+          ansible.builtin.file:
+            path: "{{ work }}/{{ item.path }}"
+            state: "{{ item.state }}"
+            src: "{{ item.src | default(omit) }}"
+          loop:
+            - {path: touched, state: touch}
+            - {path: dir, state: directory}
+            - {path: link, state: link, src: "{{ work }}/content.txt"}
+            - {path: dir, state: absent}
+
+        - name: stat
+          ansible.builtin.stat:
+            path: "{{ work }}/templated.txt"
+            checksum_algorithm: sha256
+
+        - name: lineinfile in check and diff mode
+          ansible.builtin.lineinfile:
+            path: "{{ work }}/templated.txt"
+            line: added line
+          check_mode: true
+          diff: true
+
+        - name: lineinfile
+          ansible.builtin.lineinfile:
+            path: "{{ work }}/templated.txt"
+            line: added line
+
+        - name: slurp
+          ansible.builtin.slurp:
+            src: "{{ work }}/templated.txt"
+
+        - name: fetch
+          ansible.builtin.fetch:
+            src: "{{ work }}/templated.txt"
+            dest: "{{ run_root }}/fetched/"
+
+        - name: hidden output
+          ansible.builtin.command: echo secret-value
+          no_log: true
+
+        - name: async command
+          ansible.builtin.command: sh -c 'sleep 1; echo done'
+          async: 20
+          poll: 1
+
+        - name: missing file
+          ansible.builtin.command: cat {{ work }}/does-not-exist
+
+        - name: wrong become password
+          ansible.builtin.command: id -un
+          become: true
+          vars:
+            ansible_become_password: wrong-password
+          when: inventory_hostname == 'target-b'
+
+    - name: final listing
+      ansible.builtin.shell: cd {{ work }} && find . -printf '%p %y %m %u %s\n' | sort
+      become: true
