@@ -285,6 +285,8 @@ class PayloadTests(unittest.TestCase):
             ({"http_proxy": "http://proxy:3128", "ODD": odd, "PATH": "/opt/x:" + os.environ["PATH"]}, "warm"),
             ({"http_proxy": "http://proxy:3128", "LANG": "C"}, "shell"),
             ({"PYTHONDONTWRITEBYTECODE": "1"}, "shell"),
+            ({"OPENSSL_CONF": "/dev/null"}, "shell"),
+            ({"TZDIR": "/nonexistent"}, "shell"),
         )
         for env, mode in cases:
             cmd = " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in env.items()) + " " + sys.executable

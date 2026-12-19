@@ -933,8 +933,9 @@ def reseed_random():
 
 
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-STARTUP_ENV = frozenset(("HOME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP", "TMP", "LOCPATH", "GCONV_PATH", "NLSPATH"))
-STARTUP_ENV_PREFIXES = ("PYTHON", "LC_", "LD_", "MALLOC_", "GLIBC_")
+STARTUP_ENV = frozenset(("HOME", "LANG", "LANGUAGE", "TZ", "TZDIR", "TMPDIR", "TEMP", "TMP", "LOCPATH", "GCONV_PATH",
+                         "NLSPATH"))
+STARTUP_ENV_PREFIXES = ("PYTHON", "LC_", "LD_", "MALLOC_", "GLIBC_", "OPENSSL_")
 
 
 def valid_env(env):
