@@ -21,7 +21,9 @@ options:
     vars:
       - name: ansible_warm_enabled
   warm_hub:
-    description: Path or name of the ansible-warm-hub executable.
+    description:
+      - Path or name of the ansible-warm-hub executable.
+      - The default is looked for next to the Python that runs Ansible first, then on C(PATH).
     default: ansible-warm-hub
     env:
       - name: ANSIBLE_WARM_HUB
@@ -86,6 +88,8 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
+import sysconfig
 import time
 
 from ansible import constants as C
@@ -100,6 +104,7 @@ from ansible.utils.path import unfrackpath
 display = Display()
 
 VERSION = "0.1.0"
+HUB = "ansible-warm-hub"
 PROTO = 1
 HELLO = 1
 REQUEST = 2
@@ -111,6 +116,20 @@ RESULT = 7
 ERROR = 8
 HUB_START_WAIT = 3.0
 
+
+
+def _hub_executable(configured):
+    if configured != HUB:
+        return configured
+    dirs = [os.path.dirname(sys.executable), sysconfig.get_path("scripts")]
+    preferred = getattr(sysconfig, "get_preferred_scheme", None)
+    if preferred is not None:
+        dirs.append(sysconfig.get_path("scripts", preferred("user")))
+    for directory in dirs:
+        candidate = os.path.join(directory, HUB)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return HUB
 
 
 def _unprotected(result):
@@ -495,7 +514,7 @@ class Connection(ConnectionBase):
         return None
 
     def _warm_start_hub(self, directory, run):
-        hub = self.get_option("warm_hub")
+        hub = _hub_executable(self.get_option("warm_hub"))
         try:
             os.makedirs(directory, mode=0o700, exist_ok=True)
         except OSError as e:

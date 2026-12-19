@@ -374,6 +374,23 @@ class AgentPythonTests(unittest.TestCase):
         self.assertEqual(self.python("/usr/libexec/platform-python", "/usr/bin/python3.12"), "/usr/bin/python3.12")
 
 
+class HubExecutableTests(unittest.TestCase):
+    def test_the_hub_next_to_the_python_running_ansible_comes_before_path(self):
+        venv = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, venv, True)
+        hub = os.path.join(venv, "ansible-warm-hub")
+        original = warm.sys.executable
+        warm.sys.executable = os.path.join(venv, "python3")
+        self.addCleanup(setattr, warm.sys, "executable", original)
+        self.assertEqual(warm._hub_executable("ansible-warm-hub"), "ansible-warm-hub")
+        open(hub, "w").close()
+        self.assertEqual(warm._hub_executable("ansible-warm-hub"), "ansible-warm-hub")
+        os.chmod(hub, 0o755)
+        self.assertEqual(warm._hub_executable("ansible-warm-hub"), hub)
+        self.assertEqual(warm._hub_executable("/opt/hub"), "/opt/hub")
+        self.assertEqual(warm._hub_executable("my-hub"), "my-hub")
+
+
 class VersionTests(unittest.TestCase):
     def test_the_plugin_reports_the_version_the_wheel_is_built_with(self):
         cargo = os.path.join(HERE, "..", "..", "..", "..", "Cargo.toml")
