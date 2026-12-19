@@ -48,6 +48,48 @@ services:
       - ./.state/hostkeys/target-b:/hostkeys
     networks: [internal]
 
+  target-py37:
+    <<: *host
+    build:
+      context: ./host
+      args:
+        BASE: python:3.7-slim-bookworm
+        PACKAGES: openssh-server sudo
+    environment:
+      SUDO_MODE: nopasswd
+    volumes:
+      - ./.state/lab_key.pub:/state/lab_key.pub:ro
+      - ./.state/hostkeys/target-py37:/hostkeys
+    networks: [internal]
+
+  target-py38:
+    <<: *host
+    build:
+      context: ./host
+      args:
+        BASE: python:3.8-slim-bookworm
+        PACKAGES: openssh-server sudo
+    environment:
+      SUDO_MODE: nopasswd
+    volumes:
+      - ./.state/lab_key.pub:/state/lab_key.pub:ro
+      - ./.state/hostkeys/target-py38:/hostkeys
+    networks: [internal]
+
+  target-py313:
+    <<: *host
+    build:
+      context: ./host
+      args:
+        BASE: python:3.13-slim-bookworm
+        PACKAGES: openssh-server sudo
+    environment:
+      SUDO_MODE: nopasswd
+    volumes:
+      - ./.state/lab_key.pub:/state/lab_key.pub:ro
+      - ./.state/hostkeys/target-py313:/hostkeys
+    networks: [internal]
+
 networks:
   edge: {}
   internal:

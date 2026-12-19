@@ -1,5 +1,5 @@
 - name: Differential probes
-  hosts: targets
+  hosts: "{{ diff_hosts | default('targets') }}"
   gather_facts: false
   vars:
     work: /tmp/diffprobe

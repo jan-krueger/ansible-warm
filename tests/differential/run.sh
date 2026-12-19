@@ -21,8 +21,10 @@ for pipelining in ${PIPELINING:-True False}; do
         export ANSIBLE_TRANSPORT=warm ANSIBLE_CONNECTION_PLUGINS=/src/plugins/connection \
           ANSIBLE_DOC_FRAGMENT_PLUGINS=/src/plugins/doc_fragments ANSIBLE_WARM_HUB="$hub"
       fi
-      ansible-playbook -vvv "$here/probes.yml" -e run_root="$run" > "$run.log" 2>&1
-      echo "$label pipelining=$pipelining $mode: exit $?"
+      ansible-playbook -vvv "$here/probes.yml" -e run_root="$run" -e diff_hosts="${DIFF_HOSTS:-targets}" > "$run.log" 2>&1
+      rc=$?
+      echo "$label pipelining=$pipelining $mode: exit $rc"
+      [ $rc -eq 0 ] || { grep -A3 "^fatal:" "$run.log" | grep -v "^--" | head -8 | sed 's/^/   /'; exit 1; }
       if [ $mode = warm ]; then
         grep -oE "ansible-warm: (agent for [^ ]+ as [^ ]+|[a-z]+ via plain ssh|module ran in the shell at vanilla speed: [^/]*)" "$run.log" \
           | sed -E 's/^ansible-warm: //; s/ +$//' | sort | uniq -c | sed 's/^/   /'

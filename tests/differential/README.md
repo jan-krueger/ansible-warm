@@ -20,7 +20,10 @@ known in `compare.py`.
   `EXPECTED_FALLBACKS` (a regex, by default the probe that sets `LANG`), so a
   silent loss of speed fails even when the results match.
 - `matrix.sh`: runs `run.sh` for several ansible-core versions, each in its
-  own container with a cached virtualenv.
+  own container with a cached virtualenv (`tests/with-ansible.sh`), against
+  the targets with the Pythons that version supports: the 3.11 targets plus
+  `target-py37` (2.12 to 2.16), `target-py38` (2.17 to 2.20) and
+  `target-py313` (2.17 and later). Any failed playbook fails the run.
 
 ```sh
 lab/lab.sh up && lab/lab.sh build-hub

@@ -8,13 +8,13 @@ compose() { docker compose -f compose.yml "$@"; }
 ctl() { compose exec -T controller "$@"; }
 
 up() {
-  mkdir -p .state/hostkeys/{jump,target-a,target-b}
+  mkdir -p .state/hostkeys/{jump,target-a,target-b,target-py37,target-py38,target-py313}
   [ -f .state/lab_key ] || ssh-keygen -q -t ed25519 -N '' -C ansible-warm-lab -f .state/lab_key
   compose up -d --build --wait 2>/dev/null || compose up -d --build
   sleep 2
   {
     ctl ssh-keyscan -t ed25519 jump
-    compose exec -T jump ssh-keyscan -t ed25519 target-a target-b
+    compose exec -T jump ssh-keyscan -t ed25519 target-a target-b target-py37 target-py38 target-py313
   } 2>/dev/null | sort -u > .state/known_hosts
   echo "lab is up; known_hosts has $(wc -l < .state/known_hosts) entries"
 }
