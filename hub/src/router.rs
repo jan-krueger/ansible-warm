@@ -247,6 +247,13 @@ impl Hub {
         failed.insert(target.clone(), code);
     }
 
+    fn forget_become_failures(&self, became: &Target) {
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|t, _| t.control_path != became.control_path || t.host != became.host);
+    }
+
     fn launch_failed_before(&self, target: &Target, command: &str) -> bool {
         let failed = self
             .failed_launches
@@ -547,6 +554,9 @@ impl Hub {
         log_debug!("launching agent for {}", target.host);
         match Agent::spawn(&argv, opts, become_).await {
             Ok(agent) => {
+                if target.become_user.is_some() {
+                    self.forget_become_failures(target);
+                }
                 let result = launch_result(&agent, false);
                 *guard = Some(agent);
                 Reply::ok(result)
@@ -1387,6 +1397,31 @@ mod tests {
             Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_successful_become_on_the_host_forgets_its_earlier_become_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::with_ssh(local_ssh(dir.path()));
+        let stage0 = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
+        let other_host = Target {
+            host: "web2".into(),
+            ..root('a')
+        };
+        hub.remember_failure(&root('a'), ErrorCode::BecomeIncorrect);
+        hub.remember_failure(&other_host, ErrorCode::BecomeIncorrect);
+        match hub
+            .launch(&root('b'), &stage0, None, &AgentOptions::default())
+            .await
+        {
+            Reply::Done { .. } => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(hub.remembered_failure(&root('a')), None);
+        assert_eq!(
+            hub.remembered_failure(&other_host),
+            Some(ErrorCode::BecomeIncorrect)
+        );
     }
 
     #[tokio::test]
