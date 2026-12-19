@@ -80,8 +80,25 @@ async fn shutdown_signal(parent_pid: u32) {
     }
 }
 
+fn raise_fd_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    if let (Some(current), Some(maximum)) = (limit.current, limit.maximum) {
+        if current < maximum {
+            let raised = Rlimit {
+                current: Some(maximum),
+                maximum: Some(maximum),
+            };
+            if let Err(e) = setrlimit(Resource::Nofile, raised) {
+                log_info!("cannot raise the open file limit: {e}");
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     log::init_from_env();
+    raise_fd_limit();
     let mut argv = std::env::args_os().skip(1).peekable();
     if argv.peek().is_some_and(|a| a == "--version") {
         eprintln!(

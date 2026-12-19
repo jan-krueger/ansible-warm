@@ -228,6 +228,7 @@ pub struct Agent {
     broken: bool,
     known: HashSet<String>,
     known_bytes: usize,
+    used: std::time::Instant,
     pub hello: AgentHello,
 }
 
@@ -278,6 +279,7 @@ impl Agent {
             broken: false,
             known: HashSet::new(),
             known_bytes: 0,
+            used: std::time::Instant::now(),
             hello: placeholder_hello(),
         };
         match tokio::time::timeout(opts.hello_timeout, agent.bootstrap(source, opts, become_)).await
@@ -459,7 +461,12 @@ impl Agent {
         self.broken = true;
         let result = self.call_inner(header, stdin).await;
         self.broken = matches!(&result, Err(e) if !matches!(e, AgentError::Remote { .. }));
+        self.used = std::time::Instant::now();
         result
+    }
+
+    pub fn last_used(&self) -> std::time::Instant {
+        self.used
     }
 
     pub fn is_broken(&self) -> bool {

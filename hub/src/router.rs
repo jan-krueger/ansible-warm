@@ -125,13 +125,56 @@ pub struct Hub {
     resolved: Mutex<HashMap<Vec<String>, Value>>,
     ssh: Option<OsString>,
     become_salt: Option<String>,
+    max_agents: usize,
 }
 
 impl Hub {
     pub fn new() -> Self {
         Self {
             become_salt: random_salt(),
+            max_agents: agent_cap(),
             ..Self::default()
+        }
+    }
+
+    pub fn with_max_agents(self, max_agents: usize) -> Self {
+        Self { max_agents, ..self }
+    }
+
+    fn make_room(&self, keep: &Target) {
+        if self.max_agents == 0 {
+            return;
+        }
+        let slots: Vec<(Target, Slot)> = {
+            let agents = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
+            agents
+                .iter()
+                .filter(|(t, _)| *t != keep)
+                .map(|(t, s)| (t.clone(), Arc::clone(s)))
+                .collect()
+        };
+        let mut count: usize = 0;
+        let mut idle = Vec::new();
+        for (target, slot) in slots {
+            match slot.try_lock_owned() {
+                Ok(guard) => {
+                    if let Some(agent) = guard.as_ref() {
+                        count += 1;
+                        idle.push((agent.last_used(), target, guard));
+                    }
+                }
+                Err(_) => count += 1,
+            }
+        }
+        idle.sort_by_key(|(used, _, _)| *used);
+        let excess = (count + 1).saturating_sub(self.max_agents);
+        for (_, target, mut guard) in idle.into_iter().take(excess) {
+            log_info!(
+                "closing the idle agent for {} to stay within {} agents",
+                target.host,
+                self.max_agents
+            );
+            *guard = None;
         }
     }
 
@@ -415,6 +458,7 @@ impl Hub {
         if let Err(message) = self.check_master(target).await {
             return Reply::failed(ErrorCode::NoMaster, message);
         }
+        self.make_room(target);
         let argv: Vec<OsString> = vec![
             self.ssh(),
             "-S".into(),
@@ -443,6 +487,10 @@ impl Hub {
                 self.remember_failure(target, ErrorCode::BecomeMissing);
                 Reply::failed(ErrorCode::BecomeMissing, "missing become password")
             }
+            Err(e @ AgentError::Spawn(_)) => {
+                log_info!("agent for {} not started here: {e}", target.host);
+                Reply::failed(ErrorCode::BootstrapFailed, e.to_string())
+            }
             Err(e) => {
                 log_info!("agent for {} not started: {e}", target.host);
                 self.remember_failure(target, ErrorCode::BootstrapFailed);
@@ -469,6 +517,18 @@ impl Hub {
             Err(_) => Err("ssh master check timed out".into()),
         }
     }
+}
+
+const FDS_PER_AGENT: u64 = 8;
+const RESERVED_FDS: u64 = 64;
+const MAX_AGENTS: u64 = 4096;
+
+fn agent_cap() -> usize {
+    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    let budget = limit.current.map_or(MAX_AGENTS, |n| {
+        n.saturating_sub(RESERVED_FDS) / FDS_PER_AGENT
+    });
+    usize::try_from(budget.clamp(1, MAX_AGENTS)).unwrap_or(1)
 }
 
 fn remembered(code: ErrorCode) -> Reply {
@@ -820,6 +880,67 @@ mod tests {
             Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::NeedLaunch),
             other => panic!("{other:?}"),
         }
+    }
+
+    fn local_ssh(dir: &std::path::Path) -> OsString {
+        use std::os::unix::fs::PermissionsExt;
+        let ssh = dir.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nfor a; do [ \"$a\" = -O ] && exit 0; done\nfor a; do last=$a; done\nexec sh -c \"$last\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ssh.into()
+    }
+
+    #[tokio::test]
+    async fn the_longest_idle_agent_makes_room_when_the_cap_is_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::with_ssh(local_ssh(dir.path())).with_max_agents(2);
+        let command = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
+        let host = |h: &str| Target {
+            host: h.into(),
+            ..target()
+        };
+        let exec = |h: &str| ClientRequest::Exec {
+            target: host(h),
+            cmd: "true".into(),
+            python: None,
+            executable: None,
+            env: None,
+            tty: false,
+            term: None,
+        };
+        for h in ["a", "b"] {
+            let reply = hub
+                .launch(&host(h), &command, None, &AgentOptions::default())
+                .await;
+            assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+        }
+        assert!(matches!(
+            hub.handle(exec("a"), b"").await,
+            Reply::Done { .. }
+        ));
+        let reply = hub
+            .launch(&host("c"), &command, None, &AgentOptions::default())
+            .await;
+        assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+        match hub.handle(exec("b"), b"").await {
+            Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::NeedLaunch),
+            other => panic!("{other:?}"),
+        }
+        for h in ["a", "c"] {
+            assert!(
+                matches!(hub.handle(exec(h), b"").await, Reply::Done { .. }),
+                "{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_agent_cap_follows_the_open_file_limit() {
+        assert!((1..=4096).contains(&agent_cap()));
     }
 
     #[tokio::test]
