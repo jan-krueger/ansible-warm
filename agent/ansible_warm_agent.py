@@ -648,7 +648,7 @@ class Agent:
                 rc, out, err = run_shell(executable, cmd, stdin)
             timing["run"] = elapsed_ms(started)
             mode = "shell"
-            self.log("exec mode=shell rc=%d cmd=%s" % (rc, cmd[:200]))
+            self.log("exec mode=shell rc=%d cmd_bytes=%d" % (rc, len(cmd.encode("utf-8", "replace"))))
         self.ch.send_data(STDOUT, request, out)
         self.ch.send_data(STDERR, request, err)
         if request_started is not None:

@@ -140,6 +140,14 @@ class PayloadTests(unittest.TestCase):
                 return json.loads(body.decode()), streams[agent_mod.STDOUT], streams[agent_mod.STDERR]
             streams[kind] += body
 
+    def test_audit_lines_never_contain_the_command_text(self):
+        logged = []
+        self.agent.audit = True
+        self.agent.log = logged.append
+        result, out, _ = self.exec_op({"cmd": "echo hunter2-secret"}, b"")
+        self.assertEqual((result["rc"], out), (0, b"hunter2-secret\n"))
+        self.assertEqual(logged, ["exec mode=shell rc=0 cmd_bytes=19"])
+
     def test_task_environment_reaches_the_module_like_the_shell_prefix(self):
         self.run_payload(build_payload("v1"))
         module = "import os\nfor k in ('http_proxy', 'ODD', 'PATH', 'LANG', 'PYTHONDONTWRITEBYTECODE'):\n    print(k, os.environ.get(k))\n"
