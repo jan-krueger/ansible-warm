@@ -15,6 +15,9 @@ options:
     default: true
     env:
       - name: ANSIBLE_WARM_ENABLED
+    ini:
+      - section: warm_connection
+        key: enabled
     vars:
       - name: ansible_warm_enabled
   warm_hub:
@@ -22,6 +25,9 @@ options:
     default: ansible-warm-hub
     env:
       - name: ANSIBLE_WARM_HUB
+    ini:
+      - section: warm_connection
+        key: hub
     vars:
       - name: ansible_warm_hub
   warm_socket_dir:
@@ -31,19 +37,39 @@ options:
       - Defaults to C($XDG_RUNTIME_DIR/ansible-warm), else C(~/.ansible/warm).
     env:
       - name: ANSIBLE_WARM_SOCKET_DIR
+    ini:
+      - section: warm_connection
+        key: socket_dir
   warm_agent_python:
     description: Interpreter for the agent. C(auto) uses the task's interpreter when it is known, else C(python3).
     default: auto
+    env:
+      - name: ANSIBLE_WARM_AGENT_PYTHON
+    ini:
+      - section: warm_connection
+        key: agent_python
     vars:
       - name: ansible_warm_agent_python
   warm_put_max:
     description: Files larger than this many bytes are transferred by ansible.builtin.ssh.
     type: int
     default: 16777216
+    env:
+      - name: ANSIBLE_WARM_PUT_MAX
+    ini:
+      - section: warm_connection
+        key: put_max
+    vars:
+      - name: ansible_warm_put_max
   warm_audit:
     description: Have the agent log each operation to the target's syslog (authpriv).
     type: bool
     default: false
+    env:
+      - name: ANSIBLE_WARM_AUDIT
+    ini:
+      - section: warm_connection
+        key: audit
     vars:
       - name: ansible_warm_audit
 """
@@ -74,7 +100,14 @@ display = Display()
 
 VERSION = "0.1.0"
 PROTO = 1
-HELLO, REQUEST, STDIN, STDIN_END, STDOUT, STDERR, RESULT, ERROR = range(1, 9)
+HELLO = 1
+REQUEST = 2
+STDIN = 3
+STDIN_END = 4
+STDOUT = 5
+STDERR = 6
+RESULT = 7
+ERROR = 8
 HUB_START_WAIT = 3.0
 
 
@@ -306,7 +339,7 @@ class Connection(ConnectionBase):
     def set_options(self, task_keys=None, var_options=None, direct=None):
         super().set_options(task_keys=task_keys, var_options=var_options, direct=direct)
         self._warm_delegate.set_options(task_keys=task_keys, var_options=var_options, direct=direct)
-        if not self._warm_delegate.get_option("control_path"):
+        if self.get_option("warm_enabled") and not self._warm_delegate.get_option("control_path"):
             key = "\0".join(str(self._warm_delegate.get_option(n)) for n in ("host", "port", "remote_user"))
             self._warm_delegate.set_option("control_path", "%(directory)s/warm-" + hashlib.sha256(key.encode()).hexdigest()[:20])
         self._warm_target_cache = None
@@ -664,7 +697,7 @@ class Connection(ConnectionBase):
         try:
             return self._warm_delegate.exec_command(cmd, in_data=in_data, sudoable=sudoable)
         finally:
-            display.vvvv("ansible-warm: exec via plain ssh total=%s" % _ms(started), host=self._warm_host())
+            self._warm_plain("exec", started)
 
     def put_file(self, in_path, out_path):
         super().put_file(in_path, out_path)
@@ -674,7 +707,7 @@ class Connection(ConnectionBase):
         try:
             return self._warm_delegate.put_file(in_path, out_path)
         finally:
-            display.vvvv("ansible-warm: put via plain ssh total=%s" % _ms(started), host=self._warm_host())
+            self._warm_plain("put", started)
 
     def _warm_fast_put(self, in_path, out_path):
         if not self.get_option("warm_enabled") or not os.path.isabs(out_path):
@@ -711,7 +744,11 @@ class Connection(ConnectionBase):
         try:
             return self._warm_delegate.fetch_file(in_path, out_path)
         finally:
-            display.vvvv("ansible-warm: fetch via plain ssh total=%s" % _ms(started), host=self._warm_host())
+            self._warm_plain("fetch", started)
+
+    def _warm_plain(self, op, started):
+        if self.get_option("warm_enabled"):
+            display.vvvv("ansible-warm: %s via plain ssh total=%s" % (op, _ms(started)), host=self._warm_host())
 
     def reset(self):
         client = self._warm_client(start=False) if self.get_option("warm_enabled") else None
