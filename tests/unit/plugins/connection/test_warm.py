@@ -301,6 +301,14 @@ class TtyNoteTests(unittest.TestCase):
             self.assertEqual(self.note({"hostname": "web1", "log_level": level}), b"")
 
 
+class UnprotectedAgentTests(unittest.TestCase):
+    def test_only_a_new_linux_agent_that_stayed_dumpable_is_reported(self):
+        self.assertTrue(warm._unprotected({"dumpable": True, "platform": "linux", "reused": False}))
+        for result in ({"dumpable": False, "platform": "linux"}, {"dumpable": True, "platform": "freebsd14"},
+                       {"dumpable": True, "platform": "linux", "reused": True}, {"platform": "linux"}):
+            self.assertFalse(warm._unprotected(result), result)
+
+
 class HubStartTests(unittest.TestCase):
     def stub(self, base, hub):
         options = {"warm_hub": hub}

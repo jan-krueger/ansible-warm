@@ -646,6 +646,8 @@ fn launch_result(agent: &Agent, reused: bool) -> Value {
         "python": one_line(&agent.hello.python),
         "executable": one_line(&agent.hello.executable),
         "agent_version": one_line(&agent.hello.agent_version),
+        "platform": one_line(&agent.hello.platform),
+        "dumpable": agent.hello.dumpable,
     })
 }
 
@@ -973,7 +975,13 @@ mod tests {
             let reply = hub
                 .launch(&host(h), &command, None, &AgentOptions::default())
                 .await;
-            assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
+            let Reply::Done { result, .. } = reply else {
+                panic!("{reply:?}")
+            };
+            if cfg!(target_os = "linux") {
+                assert_eq!(result["platform"], "linux");
+                assert_eq!(result["dumpable"], false);
+            }
         }
         assert!(matches!(
             hub.handle(exec("a"), b"").await,

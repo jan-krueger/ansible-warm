@@ -79,6 +79,11 @@ HUB_START_WAIT = 3.0
 
 
 
+def _unprotected(result):
+    return result.get("dumpable") is True and not result.get("reused") and \
+        str(result.get("platform") or "").startswith("linux")
+
+
 def _ms(started, until=None):
     return "%.1fms" % (((until or time.monotonic()) - started) * 1000)
 
@@ -553,6 +558,9 @@ class Connection(ConnectionBase):
             request.pop("become", None)
         display.vvv("ansible-warm: agent for %s as %s (python %s) in %s" % (
             self._warm_host(), result.get("user"), result.get("python"), _ms(started)), host=self._warm_host())
+        if _unprotected(result):
+            display.warning("ansible-warm: the agent for %s as %s could not hide its memory from other processes "
+                            "of that user (prctl PR_SET_DUMPABLE failed)" % (self._warm_host(), result.get("user")))
 
     def _warm_fast_exec(self, cmd, in_data, sudoable=True):
         if not self.get_option("warm_enabled"):
