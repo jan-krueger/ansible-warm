@@ -602,9 +602,7 @@ class Connection(ConnectionBase):
                 inner, sleep = base, True
         return executable, inner, sleep
 
-    def _warm_become_key(self, client):
-        if not client.become_salt:
-            return None
+    def _warm_become_options(self):
         plugin = self.become._plugin
         name = plugin._load_name
         options = {}
@@ -613,22 +611,20 @@ class Connection(ConnectionBase):
                 options[opt] = plugin.get_option(opt)
             except KeyError:
                 pass
-        data = json.dumps([name, options], sort_keys=True, default=to_text, separators=(",", ":"))
+        return name, options
+
+    def _warm_become_key(self, client):
+        if not client.become_salt:
+            return None
+        data = json.dumps(list(self._warm_become_options()), sort_keys=True, default=to_text, separators=(",", ":"))
         return hmac.new(bytes.fromhex(client.become_salt), to_bytes(data), hashlib.sha256).hexdigest()
 
     def _warm_fresh_become(self):
-        orig = self.become._plugin
-        name = orig._load_name
+        name, options = self._warm_become_options()
         fresh = become_loader.get(name)
         if fresh is None:
             return None
-        opts = {}
-        for opt in C.config.get_configuration_definitions("become", name) or {}:
-            try:
-                opts[opt] = orig.get_option(opt)
-            except KeyError:
-                pass
-        fresh.set_options(direct=opts)
+        fresh.set_options(direct=options)
         return fresh
 
     def _warm_agent_python(self, payload):

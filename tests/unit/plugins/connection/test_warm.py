@@ -536,6 +536,7 @@ class BecomeKeyTests(unittest.TestCase):
         plugin = become_loader.get("sudo")
         plugin.set_options(direct=options)
         stub = types.SimpleNamespace(become=types.SimpleNamespace(_plugin=plugin))
+        stub._warm_become_options = lambda: warm.Connection._warm_become_options(stub)
         return warm.Connection._warm_become_key(stub, client or self.Client())
 
     def test_same_settings_give_the_same_key(self):
