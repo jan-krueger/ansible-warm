@@ -679,6 +679,20 @@ class PutTests(unittest.TestCase):
         kind, _, body = agent_mod.Channel(io.BytesIO(sent.getvalue()), io.BytesIO()).recv()
         return kind, json.loads(body.decode())
 
+    def test_existing_destinations_are_written_through_like_sftp(self):
+        target = os.path.join(self.dir, "target")
+        link = os.path.join(self.dir, "link")
+        with open(target, "w") as f:
+            f.write("old content that is longer\n")
+        os.chmod(target, 0o640)
+        os.symlink(target, link)
+        kind, result = self.put({"op": "put", "path": link, "mode": 0o755}, b"new\n")
+        self.assertEqual(kind, agent_mod.RESULT, result)
+        self.assertTrue(os.path.islink(link))
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), b"new\n")
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o640)
+
     def test_files_get_the_sent_mode_minus_the_umask(self):
         umask = os.umask(0o022)
         try:
@@ -713,7 +727,7 @@ class PutTests(unittest.TestCase):
         reader = agent_mod.Channel(io.BytesIO(sent.getvalue()), io.BytesIO())
         self.assertEqual(reader.recv()[0], agent_mod.ERROR)
         self.assertEqual(reader.recv()[0], agent_mod.PONG)
-        self.assertEqual(os.listdir(self.dir), [])
+        self.assertEqual(os.listdir(self.dir), ["big"])
 
     def test_a_request_header_that_is_not_a_json_object_is_a_protocol_error(self):
         for body in (b"{not json", b"[1]", b"\xff"):

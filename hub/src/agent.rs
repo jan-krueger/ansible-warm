@@ -1131,20 +1131,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_replaces_a_symlink_instead_of_following_it() {
+    async fn put_writes_through_a_symlink_like_sftp() {
         let dir = tempfile::tempdir().unwrap();
-        let victim = dir.path().join("victim");
-        std::fs::write(&victim, b"original").unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"original").unwrap();
         let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
         let mut agent = start().await;
         agent
             .put(link.to_str().unwrap(), b"new", None)
             .await
             .unwrap();
-        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert!(
-            !std::fs::symlink_metadata(&link)
+            std::fs::symlink_metadata(&link)
                 .unwrap()
                 .file_type()
                 .is_symlink()

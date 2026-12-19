@@ -534,9 +534,6 @@ class Agent:
         self.blobs = {}
         self.blob_bytes = 0
         self.audit = False
-        mask = os.umask(0)
-        os.umask(mask)
-        self.umask = mask
 
     def handshake(self, dumpable):
         kind, request, body = self.ch.recv()
@@ -853,9 +850,8 @@ class Agent:
         if not isinstance(mode, int) or isinstance(mode, bool) or not 0 <= mode <= 0o777:
             self.collect_stdin(request)
             raise OpError("put needs a mode between 0 and 0o777")
-        directory = os.path.dirname(path)
         try:
-            fd, tmp = tempfile.mkstemp(dir=directory, prefix=".ansible-warm-")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_CLOEXEC", 0), mode)
         except OSError as e:
             self.collect_stdin(request)
             raise OpError("cannot create %s: %s" % (path, e.strerror))
@@ -875,16 +871,10 @@ class Agent:
                 started = time.monotonic()
                 os.fsync(f.fileno())
                 timing["fsync"] = elapsed_ms(started)
-                os.fchmod(f.fileno(), mode & ~self.umask)
-            os.rename(tmp, path)
         except OSError as e:
-            remove_quietly(tmp)
             for _ in chunks:
                 pass
             raise OpError("cannot write %s: %s" % (path, e.strerror))
-        except BaseException:
-            remove_quietly(tmp)
-            raise
         self.log("put size=%d path=%s" % (size, path))
         self.ch.send_json(RESULT, request, {"size": size, "sha256": digest.hexdigest(), "timing": timing})
 
