@@ -54,7 +54,7 @@ services:
       context: ./host
       args:
         BASE: python:3.7-slim-bookworm
-        PACKAGES: openssh-server sudo
+        PACKAGES: openssh-server sudo acl
     environment:
       SUDO_MODE: nopasswd
     volumes:
@@ -68,7 +68,7 @@ services:
       context: ./host
       args:
         BASE: python:3.8-slim-bookworm
-        PACKAGES: openssh-server sudo
+        PACKAGES: openssh-server sudo acl
     environment:
       SUDO_MODE: nopasswd
     volumes:
@@ -82,7 +82,7 @@ services:
       context: ./host
       args:
         BASE: python:3.13-slim-bookworm
-        PACKAGES: openssh-server sudo
+        PACKAGES: openssh-server sudo acl
     environment:
       SUDO_MODE: nopasswd
     volumes:
