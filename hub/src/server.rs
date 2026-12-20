@@ -126,6 +126,7 @@ pub enum ConnError {
     Frame(FrameError),
     Json(JsonError),
     Protocol(&'static str),
+    Unsupported,
 }
 
 impl std::fmt::Display for ConnError {
@@ -134,6 +135,7 @@ impl std::fmt::Display for ConnError {
             Self::Frame(e) => write!(f, "{e}"),
             Self::Json(e) => write!(f, "{e}"),
             Self::Protocol(m) => f.write_str(m),
+            Self::Unsupported => f.write_str("unsupported protocol version"),
         }
     }
 }
@@ -155,7 +157,7 @@ async fn handle(stream: UnixStream, cfg: &Config, hub: &Hub) -> Result<(), ConnE
     let result = session(&mut reader, &mut writer, cfg, hub).await;
     if let Err(e) = &result {
         let code = match e {
-            ConnError::Protocol("unsupported protocol version") => ErrorCode::Unsupported,
+            ConnError::Unsupported => ErrorCode::Unsupported,
             _ => ErrorCode::Protocol,
         };
         let _ = send_error(&mut writer, 0, code, &e.to_string(), &cfg.limits).await;
@@ -197,7 +199,7 @@ where
     }
     let hello: ClientHello = json::parse(&first.body)?;
     if hello.proto != PROTO {
-        return Err(ConnError::Protocol("unsupported protocol version"));
+        return Err(ConnError::Unsupported);
     }
     log_debug!("client {} {} connected", hello.client, hello.version);
     let reply = json::encode(&HubHello::new(limits, hub.become_salt()))?;
