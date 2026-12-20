@@ -9,6 +9,7 @@ pub(super) const MAX_CONTROL_PATH: usize = 107;
 const MAX_ENV: usize = 1024;
 const MAX_ENV_BYTES: usize = 1024 * 1024;
 const MAX_TERM: usize = 256;
+const MAX_WORD: usize = 64 * 1024;
 pub(super) fn printable(s: &str) -> bool {
     s.chars().all(|c| !c.is_control())
 }
@@ -57,6 +58,18 @@ pub(super) fn check_user(user: &str) -> Result<(), String> {
 pub(super) fn check_ssh_args(args: &[String]) -> Result<(), String> {
     if args.len() > MAX_SSH_ARGS || args.iter().any(|a| a.len() > MAX_PATH || a.contains('\0')) {
         return Err("too many or too long ssh arguments".into());
+    }
+    Ok(())
+}
+
+pub(super) fn check_argv(argv: &[String]) -> Result<(), String> {
+    if argv.is_empty()
+        || argv.len() > MAX_SSH_ARGS
+        || argv.iter().any(|a| a.len() > MAX_WORD || a.contains('\0'))
+    {
+        return Err(format!(
+            "argv needs 1 to {MAX_SSH_ARGS} words of at most {MAX_WORD} bytes without NUL"
+        ));
     }
     Ok(())
 }
@@ -123,8 +136,10 @@ fn check_container(c: &Container) -> Result<(), String> {
             return Err("invalid workdir".into());
         }
     }
-    if c.shell.is_empty() || c.shell.len() > MAX_PATH || c.shell.contains('\0') {
-        return Err("invalid shell".into());
+    if let Some(shell) = &c.shell {
+        if shell.is_empty() || shell.len() > MAX_PATH || shell.contains('\0') {
+            return Err("invalid shell".into());
+        }
     }
     Ok(())
 }
@@ -213,6 +228,8 @@ mod tests {
         let tty_exec = |script: Option<&str>| ExecRequest {
             target: target(),
             cmd: "true".into(),
+            session: Default::default(),
+            stdin_null: false,
             python: Some("/usr/bin/python3".into()),
             script: script.map(String::from),
             executable: None,
@@ -260,7 +277,8 @@ mod tests {
             c.env.insert("A".into(), "\0".into());
         }));
         assert!(!in_container(|c| c.workdir = Some(String::new())));
-        assert!(!in_container(|c| c.shell = String::new()));
+        assert!(!in_container(|c| c.shell = Some(String::new())));
+        assert!(in_container(|c| c.shell = None));
         assert!(!in_container(|c| c.engine_args = vec!["x".into(); 200]));
         assert!(bad(|t| t.become_user = Some("root".into())));
         assert!(bad(|t| t.become_key = Some("a".repeat(64))));

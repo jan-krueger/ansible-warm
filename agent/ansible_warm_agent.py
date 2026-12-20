@@ -7,6 +7,7 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
 import signal
 import struct
@@ -167,25 +168,61 @@ def wait_status(status, executable="/bin/sh", python=None):
     return 255, b""
 
 
-def shell_execs(executable, cmd, python, script=None):
+NO_EXEC = (False, ())
+
+
+def exec_shape(executable, cmd, python, script=None):
     suffix = " && sleep 0"
     base = cmd[:-len(suffix)] if cmd.endswith(suffix) else cmd
     program = python if script is None else "%s %s" % (python, script)
     if not python or not base.endswith(program):
-        return False
-    probe = base[:-len(program)] + "/bin/sh -c 'echo $$'" + cmd[len(base):]
+        return None
+    return executable, base[:-len(program)], cmd[len(base):]
+
+
+def probe_exec(executable, prefix="", suffix=""):
     try:
-        proc = subprocess.Popen([executable, "-c", probe], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, close_fds=True, preexec_fn=default_exec_signals)
+        proc = subprocess.Popen([executable, "-c", prefix + "cat /proc/self/status" + suffix],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                close_fds=True, preexec_fn=default_exec_signals)
     except Exception:
-        return False
+        return NO_EXEC
     try:
         out, _ = proc.communicate(timeout=5)
     except Exception:
         proc.kill()
         proc.wait()
+        return NO_EXEC
+    fields = dict(line.split(b":", 1) for line in out.splitlines() if b":" in line)
+    try:
+        if int(fields[b"Pid"]) != proc.pid:
+            return NO_EXEC
+        mask = int(fields[b"SigIgn"], 16)
+    except (KeyError, ValueError):
+        return NO_EXEC
+    return True, tuple(n for n in range(1, 65) if mask >> (n - 1) & 1)
+
+
+OUTER_EXECS = {}
+
+
+def leads_session(session):
+    if session == "exec":
+        return True
+    if not isinstance(session, dict):
         return False
-    return out.strip() == str(proc.pid).encode()
+    shell = session["shell"]
+    if shell not in OUTER_EXECS:
+        OUTER_EXECS[shell] = probe_exec(shell)[0]
+    return OUTER_EXECS[shell]
+
+
+def ignore_signals(numbers):
+    for number in numbers:
+        try:
+            signal.signal(number, signal.SIG_IGN)
+        except (OSError, ValueError):
+            pass
 
 
 SELF_KILL = """import os, resource, signal
@@ -198,9 +235,62 @@ os.kill(os.getpid(), %d)
 """
 
 
-def shell_signal_note(executable, python, sig, core):
+def killed_status(sig, core, session, python=None):
+    if session == "exec":
+        return 128 + sig, b""
+    if isinstance(session, dict):
+        return 128 + sig, shell_signal_note(session["shell"], python or sys.executable, sig, core, alone=True)
+    return SSH_SESSION_KILLED, b""
+
+
+def valid_session(session):
+    if session in ("ssh", "exec"):
+        return True
+    return isinstance(session, dict) and list(session) == ["shell"] and isinstance(session["shell"], str) \
+        and os.path.isabs(session["shell"]) and "\0" not in session["shell"]
+
+
+ENV_DUMP = "import os,sys;sys.stdout.buffer.write(b'\\0'.join(k+b'='+v for k,v in os.environb.items()))"
+
+
+def shell_env_changes(executable, python, env):
+    probe = "%s -c %s && sleep 0" % (shlex.quote(python), shlex.quote(ENV_DUMP))
     try:
-        proc = subprocess.run([executable, "-c", "%s && sleep 0" % python], input=(SELF_KILL % (sig, sig)).encode(),
+        proc = subprocess.run([executable, "-c", probe], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=5, close_fds=True, preexec_fn=default_exec_signals)
+    except Exception:
+        return {}
+    if proc.returncode != 0:
+        return {}
+    seen = {}
+    for item in proc.stdout.split(b"\0"):
+        name, sep, value = item.partition(b"=")
+        if sep and name:
+            seen.setdefault(os.fsdecode(name), os.fsdecode(value))
+    base = os.environ if env is None else env
+    changes = {k: v for k, v in seen.items() if base.get(k) != v}
+    changes.update((k, None) for k in base if k not in seen)
+    return changes
+
+
+def hide_sources(prefix):
+    import linecache
+    update = linecache.updatecache
+
+    def updatecache(filename, module_globals=None):
+        if filename.startswith(prefix):
+            linecache.cache.pop(filename, None)
+            return []
+        return update(filename, module_globals)
+
+    linecache.updatecache = updatecache
+    for name in [n for n in linecache.cache if n.startswith(prefix)]:
+        del linecache.cache[name]
+
+
+def shell_signal_note(executable, python, sig, core, alone=False):
+    try:
+        proc = subprocess.run([executable, "-c", python if alone else "%s && sleep 0" % python], input=(SELF_KILL % (sig, sig)).encode(),
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=5)
     except Exception:
         return b""
@@ -608,6 +698,8 @@ class Agent:
         self.host = HostState()
         self.watching_modules = False
         self.shell_env = None
+        self.shell_changes = {}
+        self.exec_probes = {}
         self.blobs = BlobStore()
         self.zips = {}
         self.audit = False
@@ -713,6 +805,12 @@ class Agent:
         term = header.get("term")
         if term is not None and not (tty and isinstance(term, str) and term and "\0" not in term):
             raise OpError("invalid term")
+        session = header.get("session", "ssh")
+        if not valid_session(session):
+            raise OpError("invalid session")
+        stdin_null = header.get("stdin_null", False)
+        if stdin_null not in (True, False) or (stdin_null and (stdin or tty)):
+            raise OpError("invalid stdin_null")
         script = header.get("script")
         if script is not None and not (isinstance(script, str) and script.startswith("/") and "\0" not in script
                                        and isinstance(python, str) and not stdin and header.get("dedup") is None):
@@ -741,7 +839,8 @@ class Agent:
             try:
                 rc, out, err, mode = self.run_payload(payload, raw, timing, executable, python, env, cmd,
                                                       header.get("become") is True, script,
-                                                      (term,) if script is not None and tty else None, digest)
+                                                      (term,) if script is not None and tty else None, digest,
+                                                      session, stdin_null)
             except NotStarted as e:
                 raw, reason = None, "warm setup failed: %s" % e
                 self.log("exec %s" % reason)
@@ -751,9 +850,9 @@ class Agent:
         if raw is None:
             started = time.monotonic()
             if tty:
-                rc, out, err = run_tty(executable, cmd, term, self.shell_env)
+                rc, out, err = run_tty(executable, cmd, term, self.shell_env, session)
             else:
-                rc, out, err = run_shell(executable, cmd, stdin, self.shell_env)
+                rc, out, err = run_shell(executable, cmd, None if stdin_null else stdin, self.shell_env, session)
             timing["run"] = elapsed_ms(started)
             mode = "shell"
             self.log("exec mode=shell rc=%d cmd_bytes=%d" % (rc, len(cmd.encode("utf-8", "replace"))))
@@ -839,7 +938,7 @@ class Agent:
         return payload, raw, digest
 
     def run_payload(self, payload, raw, timing, executable="/bin/sh", python=None, env=None, cmd=None, become=False,
-                    script=None, tty=None, digest=None):
+                    script=None, tty=None, digest=None, session="ssh", stdin_null=False):
         started = time.monotonic()
         fds = []
         tty_name = None
@@ -860,6 +959,8 @@ class Agent:
                 tty_name = os.ttyname(slave)
             fds.extend(os.pipe())
             fds.extend(os.pipe() if tty is not None else (-1, -1))
+            changes = {} if become else self.shell_changes_for(executable, python)
+            execs, ignored = NO_EXEC if become or cmd is None else self.execs(executable, cmd, python, script, session)
             sys.stdout.flush()
             sys.stderr.flush()
             mask = block_stop_signals()
@@ -874,7 +975,8 @@ class Agent:
                     os.close(fd)
             raise NotStarted("%s: %s" % (type(e).__name__, e))
         if pid == 0:
-            self.exec_child(code, zip_path, fds, started, env, script, tty, tty_name, mask)
+            self.exec_child(code, zip_path, fds, started, env, script, tty, tty_name, mask, changes, stdin_null,
+                            ignored if execs else None)
         set_signal_mask(mask)
         out, err, mode, status = collect_child(pid, fds, tty)
         timing["run"] = elapsed_ms(started)
@@ -883,29 +985,63 @@ class Agent:
             timing["child_prepare"] = float(prepared)
         except ValueError:
             pass
-        if os.WIFSIGNALED(status) and cmd is not None and not become and shell_execs(executable, cmd, python, script):
-            rc, note = SSH_SESSION_KILLED, b""
+        if os.WIFSIGNALED(status) and execs:
+            rc, note = killed_status(os.WTERMSIG(status), os.WCOREDUMP(status), session, python)
         else:
             rc, note = wait_status(status, executable, python)
         if tty is not None:
             return rc, out + note.replace(b"\n", b"\r\n"), err, mode or "failed"
         return rc, out, err + note, mode or "failed"
 
-    def exec_child(self, code, zip_path, fds, started, env, script, tty, tty_name, mask):
+    def execs(self, executable, cmd, python, script, session):
+        shape = exec_shape(executable, cmd, python, script)
+        if shape is None:
+            return NO_EXEC
+        if isinstance(session, dict):
+            shape += (session["shell"],)
+        if shape not in self.exec_probes:
+            if len(self.exec_probes) >= 64:
+                self.exec_probes.clear()
+            execs, ignored = probe_exec(*shape[:3])
+            if execs and len(shape) > 3:
+                execs = leads_session(session)
+            self.exec_probes[shape] = execs, ignored
+        return self.exec_probes[shape]
+
+    def shell_changes_for(self, executable, python):
+        key = (executable, python)
+        if key not in self.shell_changes:
+            self.shell_changes[key] = shell_env_changes(executable, python or sys.executable, self.shell_env)
+        return self.shell_changes[key]
+
+    def exec_child(self, code, zip_path, fds, started, env, script, tty, tty_name, mask, changes=None,
+                   stdin_null=False, exec_ignores=None):
         out_r, out_w, err_r, err_w, mode_r, mode_w, status_r, status_w = fds
         status = 70
         try:
             restore_signals()
+            if exec_ignores is not None:
+                ignore_signals(exec_ignores)
             set_signal_mask(mask)
             reseed_random()
+            for name, value in (changes or {}).items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
             if env:
                 os.environ.update(env)
             os.close(out_r)
             os.close(mode_r)
             if tty is None:
+                if exec_ignores is not None:
+                    os.setsid()
                 os.close(err_r)
-                empty, writer = os.pipe()
-                os.close(writer)
+                if stdin_null:
+                    empty = os.open(os.devnull, os.O_RDONLY)
+                else:
+                    empty, writer = os.pipe()
+                    os.close(writer)
                 os.dup2(empty, 0)
                 os.dup2(out_w, 1)
                 os.dup2(err_w, 2)
@@ -954,6 +1090,8 @@ class Agent:
             except BaseException:
                 kind, value, tb = sys.exc_info()
                 tb = tb.tb_next or tb
+                if zip_path is not None:
+                    hide_sources(zip_path + "/")
                 sys.excepthook(kind, value.with_traceback(tb), tb)
                 status = 1
                 interrupted = issubclass(kind, KeyboardInterrupt) and sys.version_info >= (3, 8)
@@ -1234,18 +1372,18 @@ def runnable(path):
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
-def run_shell(executable, cmd, stdin, env=None):
+def run_shell(executable, cmd, stdin, env=None, session="ssh"):
     try:
-        proc = subprocess.Popen([executable, "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, close_fds=True, env=env, preexec_fn=default_exec_signals)
+        proc = subprocess.Popen([executable, "-c", cmd], stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, close_fds=True, env=env, preexec_fn=default_exec_signals,
+                                start_new_session=leads_session(session))
     except (OSError, ValueError) as e:
         raise OpError("could not start %s: %s" % (executable, e))
     out, err = proc.communicate(stdin)
-    return session_status(proc.returncode), out, err
-
-
-def session_status(rc):
-    return SSH_SESSION_KILLED if rc < 0 else rc
+    if proc.returncode < 0:
+        rc, note = killed_status(-proc.returncode, False, session)
+        return rc, out, err + note
+    return proc.returncode, out, err
 
 
 def default_exec_signals():
@@ -1255,7 +1393,7 @@ def default_exec_signals():
             signal.signal(getattr(signal, name), signal.SIG_DFL)
 
 
-def run_tty(executable, cmd, term, env=None):
+def run_tty(executable, cmd, term, env=None, session="ssh"):
     try:
         master, slave = os.openpty()
     except OSError as e:
@@ -1297,8 +1435,10 @@ def run_tty(executable, cmd, term, env=None):
     set_signal_mask(mask)
     os.close(slave)
     out, status = drain_tty(master, pid)
-    rc = SSH_SESSION_KILLED if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
-    return rc, out, b""
+    if os.WIFSIGNALED(status):
+        rc, note = killed_status(os.WTERMSIG(status), os.WCOREDUMP(status), session)
+        return rc, out + note.replace(b"\n", b"\r\n"), b""
+    return os.WEXITSTATUS(status), out, b""
 
 
 def drain_tty(master, pid):

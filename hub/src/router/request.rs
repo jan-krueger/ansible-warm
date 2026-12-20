@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::validate::{check_env, check_script, check_tty};
+use super::validate::{check_env, check_remote_path, check_script, check_tty};
 use super::{Reply, invalid};
-use crate::agent::{self, Become, ExecSpec, Tty};
+use crate::agent::{self, Become, ExecSpec, Session, Tty};
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
@@ -51,7 +51,8 @@ pub struct Container {
     pub workdir: Option<String>,
     #[serde(default)]
     pub privileged: bool,
-    pub shell: String,
+    #[serde(default)]
+    pub shell: Option<String>,
 }
 
 impl Target {
@@ -80,6 +81,8 @@ pub enum ClientRequest {
         ssh: Option<String>,
         #[serde(default)]
         python: Option<String>,
+        #[serde(default)]
+        argv: Option<Vec<String>>,
     },
     Exec(ExecRequest),
     Resolve {
@@ -120,6 +123,10 @@ impl ClientRequest {
 pub struct ExecRequest {
     pub target: Target,
     pub cmd: String,
+    #[serde(default)]
+    pub session: Session,
+    #[serde(default)]
+    pub stdin_null: bool,
     pub python: Option<String>,
     #[serde(default)]
     pub script: Option<String>,
@@ -149,12 +156,20 @@ impl ExecRequest {
         {
             return Err(invalid("invalid executable"));
         }
+        if self.stdin_null && (!stdin.is_empty() || self.tty) {
+            return Err(invalid("stdin_null needs no stdin and no tty"));
+        }
+        if let Session::Shell(shell) = &self.session {
+            check_remote_path(shell).map_err(|_| invalid("invalid session shell"))?;
+        }
         check_script(self.script.as_deref(), python, stdin).map_err(invalid)
     }
 
     pub(super) fn spec(&self) -> ExecSpec<'_> {
         ExecSpec {
             cmd: &self.cmd,
+            session: &self.session,
+            stdin_null: self.stdin_null,
             python: self.python.as_deref(),
             script: self.script.as_deref(),
             executable: self.executable.as_deref(),
@@ -168,6 +183,7 @@ impl ExecRequest {
 
 pub(super) struct Launch<'a> {
     pub command: &'a str,
+    pub argv: Option<&'a [String]>,
     pub failure_key: &'a str,
 }
 
@@ -194,6 +210,47 @@ mod tests {
         )
         .unwrap();
         assert!(launch.converses());
+        let exec = |session: &str| {
+            serde_json::from_str::<ClientRequest>(&format!(
+                r#"{{"op":"exec","target":{{"via":{{"ssh":{{"control_path":"/c","host":"h"}}}},"become_user":null}},
+                    "cmd":"true","python":null,"executable":null,"session":{session}}}"#
+            ))
+        };
+        for (wire, session) in [
+            (r#""ssh""#, Session::Ssh),
+            (r#""exec""#, Session::Exec),
+            (
+                r#"{"shell":"/bin/bash"}"#,
+                Session::Shell("/bin/bash".into()),
+            ),
+        ] {
+            match exec(wire).unwrap() {
+                ClientRequest::Exec(e) => {
+                    assert_eq!(e.session, session);
+                    assert!(e.check(b"").is_ok());
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        match serde_json::from_str::<ClientRequest>(
+            r#"{"op":"exec","target":{"via":{"ssh":{"control_path":"/c","host":"h"}},"become_user":null},
+                "cmd":"true","python":null,"executable":null,"stdin_null":true}"#,
+        )
+        .unwrap()
+        {
+            ClientRequest::Exec(e) => {
+                assert!(e.check(b"").is_ok());
+                assert!(e.check(b"data").is_err());
+            }
+            other => panic!("{other:?}"),
+        }
+        match exec(r#"{"shell":"bash"}"#).unwrap() {
+            ClientRequest::Exec(e) => assert!(e.check(b"").is_err()),
+            other => panic!("{other:?}"),
+        }
+        for wire in [r#""tty""#, r#"{"shell":"/bin/sh","x":1}"#] {
+            assert!(exec(wire).is_err(), "{wire}");
+        }
         let docker: ClientRequest = serde_json::from_str(
             r#"{"op":"launch","target":{"via":{"container":{"engine":"docker","executable":"docker","name":"web",
                 "user":"app","env":{"A":"1"},"shell":"/bin/sh"}},"become_user":null,"become_key":null},

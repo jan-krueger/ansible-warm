@@ -26,7 +26,7 @@ pub use prompt::BecomeTalk;
 use prompt::{Answer, BecomeOutput, Marker, parse_answer};
 use stage0::EXIT_INTEGRITY;
 pub use stage0::{AGENT_SOURCE, agent_sha256, stage0, valid_interpreter};
-pub use wire::{AgentHello, AgentResult};
+pub use wire::{AgentHello, AgentResult, Session};
 use wire::{HubToAgentHello, RemoteError, WireLimits, clean_result, placeholder_hello};
 #[cfg(test)]
 use wire::{MAX_REASON, TIMING_ENTRIES, clean_timing, plain_text};
@@ -96,6 +96,8 @@ impl From<JsonError> for AgentError {
 #[derive(Debug, Clone, Copy)]
 pub struct ExecSpec<'a> {
     pub cmd: &'a str,
+    pub session: &'a Session,
+    pub stdin_null: bool,
     pub python: Option<&'a str>,
     pub script: Option<&'a str>,
     pub executable: Option<&'a str>,
@@ -108,10 +110,14 @@ pub struct Tty<'a> {
     pub term: Option<&'a str>,
 }
 
+static SSH_SESSION: Session = Session::Ssh;
+
 impl<'a> ExecSpec<'a> {
     pub fn new(cmd: &'a str) -> Self {
         Self {
             cmd,
+            session: &SSH_SESSION,
+            stdin_null: false,
             python: None,
             script: None,
             executable: None,
@@ -660,6 +666,8 @@ impl Agent {
     ) -> Result<Output, AgentError> {
         let ExecSpec {
             cmd,
+            session,
+            stdin_null,
             python,
             script,
             executable,
@@ -681,6 +689,14 @@ impl Agent {
             "term": tty.and_then(|t| t.term),
             "become": self.became,
         });
+        if let Some(h) = header.as_object_mut() {
+            if *session != Session::Ssh {
+                h.insert("session".into(), serde_json::json!(session));
+            }
+            if stdin_null {
+                h.insert("stdin_null".into(), true.into());
+            }
+        }
         if let (Some(script), Some(h)) = (script, header.as_object_mut()) {
             h.insert("script".into(), script.into());
         }

@@ -213,6 +213,41 @@ class PayloadTests(unittest.TestCase):
             self.assertEqual(run()[0], 255)
         self.assertEqual(agent_mod.run_shell("/bin/sh", "sh -c 'kill -9 $$'; echo $?", b"")[:2], (0, b"137\n"))
 
+    def test_a_killed_shell_is_reported_the_way_the_transport_reports_it(self):
+        self.assertEqual(agent_mod.run_shell("/bin/sh", "kill -9 $$", b"", None, "exec"), (137, b"", b""))
+        self.assertEqual(agent_mod.run_tty("/bin/sh", "kill -9 $$", None, None, "exec")[0], 137)
+        wrapped = subprocess.run(["/bin/sh", "-c", "/bin/sh -c 'kill -9 $$'"], stderr=subprocess.PIPE)
+        rc, out, err = agent_mod.run_shell("/bin/sh", "kill -9 $$", b"", None, {"shell": "/bin/sh"})
+        expected = 128 - wrapped.returncode if wrapped.returncode < 0 else wrapped.returncode
+        self.assertEqual((rc, out, err), (expected, b"", wrapped.stderr))
+
+    def test_a_shell_without_stdin_reads_dev_null(self):
+        self.assertEqual(agent_mod.run_shell("/bin/sh", "readlink /proc/self/fd/0", None)[1], b"/dev/null\n")
+        self.assertTrue(agent_mod.run_shell("/bin/sh", "readlink /proc/self/fd/0", b"")[1].startswith(b"pipe:"))
+
+    def test_a_shell_leads_its_session_when_the_engine_started_it(self):
+        lead = "[ $$ = $(cut -d' ' -f6 /proc/$$/stat) ] && echo leader || echo member"
+        self.assertEqual(agent_mod.run_shell("/bin/sh", lead, b"", None, "exec")[1], b"leader\n")
+        self.assertEqual(agent_mod.run_shell("/bin/sh", lead, b"", None, "ssh")[1], b"member\n")
+        outer = subprocess.run(["/bin/sh", "-c", "/bin/sh -c %s" % shlex.quote(lead)], stdout=subprocess.PIPE,
+                               start_new_session=True)
+        self.assertEqual(agent_mod.run_shell("/bin/sh", lead, b"", None, {"shell": "/bin/sh"})[1], outer.stdout)
+
+    def test_only_known_sessions_are_accepted(self):
+        for session in ("ssh", "exec", {"shell": "/bin/sh"}):
+            self.assertTrue(agent_mod.valid_session(session), session)
+        for session in ("tty", None, ["exec"], {"shell": "sh"}, {"shell": "/bin/sh", "x": 1}, {"shell": 1}):
+            self.assertFalse(agent_mod.valid_session(session), session)
+
+    @unittest.skipUnless(os.path.exists("/bin/bash"), "needs bash")
+    def test_what_the_shell_changes_in_the_environment_is_learned(self):
+        env = {"PATH": os.environ["PATH"], "SHLVL": "3", "KEEP": "1"}
+        changes = agent_mod.shell_env_changes("/bin/bash", sys.executable, env)
+        self.assertEqual(changes.get("SHLVL"), "4")
+        self.assertNotIn("KEEP", changes)
+        self.assertNotIn("PATH", changes)
+        self.assertEqual(agent_mod.shell_env_changes("/bin/missing-shell", sys.executable, env), {})
+
     def test_a_shell_that_cannot_start_is_reported_as_not_run(self):
         with self.assertRaises(agent_mod.OpError):
             agent_mod.run_shell("/bin/missing-shell", "true", b"")
@@ -277,6 +312,27 @@ class PayloadTests(unittest.TestCase):
                                      "become": True}, payload)
         self.assertEqual((result["mode"], result["rc"]), ("warm", 143))
 
+    def test_a_module_the_shell_would_exec_starts_like_the_shell_left_it(self):
+        payload = build_custom(
+            "import os, signal\n"
+            "print(os.getsid(0) == os.getpid(), signal.getsignal(signal.SIGQUIT) == signal.SIG_IGN)\n")
+        for cmd in (sys.executable, sys.executable + " && sleep 0"):
+            for shell in [s for s in ("/bin/sh", "/bin/bash") if os.path.exists(s)]:
+                vanilla_run = subprocess.run([shell, "-c", cmd], input=payload, stdout=subprocess.PIPE,
+                                             start_new_session=True, preexec_fn=agent_mod.default_exec_signals)
+                result, out, _ = self.exec_op({"cmd": cmd, "python": sys.executable, "executable": shell,
+                                               "session": "exec"}, payload)
+                self.assertEqual((result["mode"], out), ("warm", vanilla_run.stdout), (cmd, shell))
+
+    def test_the_exec_probe_sees_what_the_exec_would_see(self):
+        self.assertEqual(agent_mod.exec_shape("/bin/sh", "A=1 /usr/bin/python3 && sleep 0", "/usr/bin/python3"),
+                         ("/bin/sh", "A=1 ", " && sleep 0"))
+        self.assertIsNone(agent_mod.exec_shape("/bin/sh", "/usr/bin/python3 -u", "/usr/bin/python3"))
+        self.assertEqual(agent_mod.probe_exec("/bin/sh", "", " && sleep 0"), agent_mod.NO_EXEC)
+        self.assertEqual(agent_mod.probe_exec("/bin/missing-shell"), agent_mod.NO_EXEC)
+        execs, ignored = agent_mod.probe_exec("/bin/sh", "trap '' USR1; exec ")
+        self.assertEqual((execs, signal.SIGUSR1 in ignored), (True, True))
+
     def test_module_tracebacks_match_vanilla(self):
         payload = build_custom(FAILING)
         result, out, err = self.exec_op({"cmd": sys.executable, "python": sys.executable}, payload)
@@ -285,7 +341,7 @@ class PayloadTests(unittest.TestCase):
         zips = re.compile(rb"/\S+?\.zip/")
 
         def frames(text):
-            return [zips.sub(b"<zip>/", line) for line in text.splitlines() if not line.startswith(b"    ")]
+            return [zips.sub(b"<zip>/", line) for line in text.splitlines()]
 
         self.assertEqual((result["rc"], out, frames(err)), (proc.returncode, proc.stdout, frames(proc.stderr)))
 
@@ -561,8 +617,7 @@ class PayloadTests(unittest.TestCase):
         self.assertIn("RuntimeError: marker-error", text)
         self.assertIn('.zip/ansible/modules/probe.py", line 3, in boom', text)
         source_line = 'raise RuntimeError("marker-error")'
-        if source_line in proc.stderr.decode():
-            self.assertIn(source_line, text)
+        self.assertEqual(source_line in text, source_line in proc.stderr.decode())
 
     def test_syntax_errors_fail_like_vanilla(self):
         payload = build_custom("def broken(:\n")
@@ -604,8 +659,9 @@ class PayloadTests(unittest.TestCase):
     def test_a_module_file_runs_warm_and_sees_what_python_gives_a_script(self):
         self.run_payload(build_payload("v1"))
         path = self.script_payload()
-        proc = subprocess.run([sys.executable, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              env=agent_mod.launch_environ())
+        proc = subprocess.run(["/bin/sh", "-c", "%s %s" % (sys.executable, path)], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=agent_mod.launch_environ(), start_new_session=True,
+                              preexec_fn=agent_mod.default_exec_signals)
         result, out, err = self.exec_op(self.script_header(path), b"")
         self.assertEqual(result["mode"], "warm", err)
         self.assertEqual((result["rc"], out, err), (proc.returncode, proc.stdout, proc.stderr))

@@ -1,0 +1,1 @@
+{"op": "launch", "target": {"via": {"container": {"engine": "podman", "executable": "/usr/bin/podman", "name": "web", "engine_args": [], "user": null, "env": {}, "workdir": null, "privileged": false}}, "become_user": null, "become_key": null, "audit": false}, "command": "python3 -c x", "argv": ["python3", "-c", "x"], "become": null, "expected_user": null, "timeout": 10}

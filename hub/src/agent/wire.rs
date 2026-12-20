@@ -25,6 +25,15 @@ pub(super) struct HubToAgentHello<'a> {
     pub audit: bool,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Session {
+    #[default]
+    Ssh,
+    Exec,
+    Shell(String),
+}
+
 #[derive(Serialize, Debug)]
 pub(super) struct WireLimits {
     pub json: u32,

@@ -27,7 +27,7 @@ pub use request::{ClientRequest, Container, Engine, ExecRequest, Target, Via};
 use resolve::ResolveCache;
 use ssh_args::session_args;
 pub use validate::{MAX_STDIN, check_target};
-use validate::{check_remote_path, check_ssh};
+use validate::{check_argv, check_remote_path, check_ssh};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_LAUNCH_TIMEOUT: u64 = 30;
@@ -211,6 +211,7 @@ impl Hub {
                 timeout,
                 ssh,
                 python,
+                argv,
             } => {
                 let opts = AgentOptions {
                     expected_user,
@@ -235,8 +236,12 @@ impl Hub {
                         return invalid("become needs a client that answers prompts");
                     }
                 };
+                if let Some(Err(message)) = argv.as_deref().map(check_argv) {
+                    return invalid(message);
+                }
                 let launch = Launch {
                     command: &command,
+                    argv: argv.as_deref(),
                     failure_key: python.as_deref().unwrap_or(&command),
                 };
                 self.launch_via(ssh.as_deref(), &target, &launch, talk, &opts)
@@ -346,6 +351,7 @@ impl Hub {
     ) -> Reply {
         let launch = Launch {
             command,
+            argv: None,
             failure_key: command,
         };
         self.launch_via(None, target, &launch, talk, opts).await
@@ -399,7 +405,10 @@ impl Hub {
                     launch.command,
                 )
             }
-            Via::Container(c) => container_argv(c, launch.command),
+            Via::Container(c) => match container_argv(c, launch.command, launch.argv) {
+                Ok(argv) => argv,
+                Err(message) => return invalid(message),
+            },
         };
         self.make_room(target);
         log_debug!("launching agent for {}", target.name());
@@ -535,7 +544,11 @@ fn ssh_argv(
     argv
 }
 
-fn container_argv(c: &Container, command: &str) -> Vec<OsString> {
+fn container_argv(
+    c: &Container,
+    command: &str,
+    words: Option<&[String]>,
+) -> Result<Vec<OsString>, &'static str> {
     let docker = c.engine == Engine::Docker;
     let mut argv: Vec<OsString> = vec![c.executable.clone().into()];
     argv.extend(c.engine_args.iter().map(OsString::from));
@@ -555,15 +568,14 @@ fn container_argv(c: &Container, command: &str) -> Vec<OsString> {
     if c.privileged {
         argv.push("--privileged".into());
     }
-    argv.extend([
-        "-i".into(),
-        "--".into(),
-        c.name.clone().into(),
-        c.shell.clone().into(),
-        "-c".into(),
-        command.into(),
-    ]);
-    argv
+    argv.extend(["-i".into(), "--".into(), c.name.clone().into()]);
+    match (&c.shell, words) {
+        (Some(shell), None) => argv.extend([shell.into(), "-c".into(), command.into()]),
+        (None, Some(words)) => argv.extend(words.iter().map(OsString::from)),
+        (Some(_), Some(_)) => return Err("argv is only for a container without a shell"),
+        (None, None) => return Err("a container without a shell needs argv"),
+    }
+    Ok(argv)
 }
 
 fn need_launch() -> Reply {
@@ -673,7 +685,7 @@ mod tests {
             env: [("A".to_string(), "1 2".to_string())].into(),
             workdir: Some("/srv".into()),
             privileged: true,
-            shell: "/bin/sh".into(),
+            shell: Some("/bin/sh".into()),
         }
     }
 
@@ -683,7 +695,7 @@ mod tests {
             argv.into_iter().map(|a| a.into_string().unwrap()).collect()
         };
         assert_eq!(
-            words(container_argv(&container(Engine::Docker), "stage0")),
+            words(container_argv(&container(Engine::Docker), "stage0", None).unwrap()),
             [
                 "/usr/bin/docker",
                 "--host",
@@ -713,7 +725,7 @@ mod tests {
             ..container(Engine::Podman)
         };
         assert_eq!(
-            words(container_argv(&container(Engine::Podman), "x")),
+            words(container_argv(&container(Engine::Podman), "x", None).unwrap()),
             [
                 "/usr/bin/docker",
                 "--host",
@@ -735,7 +747,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            words(container_argv(&plain, "x")),
+            words(container_argv(&plain, "x", None).unwrap()),
             [
                 "/usr/bin/docker",
                 "exec",
@@ -747,6 +759,26 @@ mod tests {
                 "x"
             ]
         );
+        let bare = Container {
+            shell: None,
+            ..plain.clone()
+        };
+        let argv = ["python3".to_string(), "-c".into(), "x y".into()];
+        assert_eq!(
+            words(container_argv(&bare, "ignored", Some(&argv)).unwrap()),
+            [
+                "/usr/bin/docker",
+                "exec",
+                "-i",
+                "--",
+                "web",
+                "python3",
+                "-c",
+                "x y"
+            ]
+        );
+        assert!(container_argv(&bare, "x", None).is_err());
+        assert!(container_argv(&plain, "x", Some(&argv)).is_err());
     }
 
     #[tokio::test]
@@ -836,6 +868,8 @@ mod tests {
         let req = ClientRequest::Exec(ExecRequest {
             target: target(),
             cmd: "true".into(),
+            session: Default::default(),
+            stdin_null: false,
             python: None,
             script: None,
             executable: None,
@@ -870,6 +904,8 @@ mod tests {
             let req = ClientRequest::Exec(ExecRequest {
                 target: target(),
                 cmd: "true".into(),
+                session: Default::default(),
+                stdin_null: false,
                 python: python.map(String::from),
                 script: None,
                 executable: None,
@@ -885,6 +921,8 @@ mod tests {
         let req = ClientRequest::Exec(ExecRequest {
             target: target(),
             cmd: "true".into(),
+            session: Default::default(),
+            stdin_null: false,
             python: Some("python3".into()),
             script: None,
             executable: None,
@@ -977,6 +1015,7 @@ mod tests {
             timeout: None,
             ssh: Some(ssh.into()),
             python: None,
+            argv: None,
         };
         let reply = hub.handle(launch(&ours), b"").await;
         assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
@@ -1219,6 +1258,7 @@ mod tests {
             timeout: None,
             ssh: None,
             python: Some(python.into()),
+            argv: None,
         };
         let codes = [
             ("exit 127 # first", "python3", ErrorCode::BootstrapFailed),
@@ -1249,6 +1289,8 @@ mod tests {
         let exec = ClientRequest::Exec(ExecRequest {
             target: target(),
             cmd: "head -c 3000000 /dev/zero; echo done >&2".into(),
+            session: Default::default(),
+            stdin_null: false,
             python: None,
             script: None,
             executable: None,
@@ -1292,6 +1334,8 @@ mod tests {
             ClientRequest::Exec(ExecRequest {
                 target: host(h),
                 cmd: "true".into(),
+                session: Default::default(),
+                stdin_null: false,
                 python: None,
                 script: None,
                 executable: None,
@@ -1342,6 +1386,8 @@ mod tests {
             ClientRequest::Exec(ExecRequest {
                 target: t,
                 cmd: "true".into(),
+                session: Default::default(),
+                stdin_null: false,
                 python: None,
                 script: None,
                 executable: None,
@@ -1388,6 +1434,8 @@ mod tests {
             ClientRequest::Exec(ExecRequest {
                 target: target(),
                 cmd: "true".into(),
+                session: Default::default(),
+                stdin_null: false,
                 python: None,
                 script: None,
                 executable: None,
@@ -1411,6 +1459,8 @@ mod tests {
         let req = ClientRequest::Exec(ExecRequest {
             target: target(),
             cmd: "true".into(),
+            session: Default::default(),
+            stdin_null: false,
             python: None,
             script: None,
             executable: None,
@@ -1430,6 +1480,8 @@ mod tests {
             ClientRequest::Exec(ExecRequest {
                 target: host(h),
                 cmd: "true".into(),
+                session: Default::default(),
+                stdin_null: false,
                 python: None,
                 script: None,
                 executable: None,
@@ -1489,6 +1541,8 @@ mod tests {
         let exec = ClientRequest::Exec(ExecRequest {
             target: target(),
             cmd: format!("touch {}; sleep 5", started.display()),
+            session: Default::default(),
+            stdin_null: false,
             python: None,
             script: None,
             executable: None,
