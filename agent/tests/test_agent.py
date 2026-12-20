@@ -347,6 +347,42 @@ class PayloadTests(unittest.TestCase):
         result, out, err = self.exec_op({"cmd": "cat >/dev/null", "python": sys.executable}, b"#!/bin/sh\necho\n")
         self.assertEqual((result["mode"], result.get("reason")), ("shell", "not an AnsiballZ payload"))
 
+    def dedup_request(self, payload, known=False):
+        start = payload.index(b"zip_data='") + len(b"zip_data='")
+        end = payload.index(b"'", start)
+        raw = base64.b64decode(payload[start:end])
+        spec = {"sha256": sha(payload), "prefix": start, "suffix": len(payload) - end}
+        if known:
+            spec["parts"] = [["r", sha(raw)]]
+            data = payload[:start] + payload[end:]
+        else:
+            spec["parts"] = [["n", sha(raw), len(raw)]]
+            spec["keep"] = sha(raw)
+            data = payload[:start] + raw + payload[end:]
+        return {"cmd": "/bin/sh -c 'cat >/dev/null'", "python": sys.executable, "dedup": spec}, data
+
+    def test_a_deduplicated_module_runs_warm_first_in_full_then_by_reference(self):
+        payload = build_payload("v1")
+        expected = self.exec_op({"cmd": "/bin/sh -c 'cat >/dev/null'", "python": sys.executable}, payload)
+        for known in (False, True):
+            result, out, err = self.exec_op(*self.dedup_request(payload, known))
+            self.assertEqual((result["mode"], result["rc"], out, err), ("warm", expected[0]["rc"]) + expected[1:],
+                             known)
+            self.assertIn("rebuild", result["timing"])
+
+    def test_a_dedup_mismatch_is_refused_and_forgets_every_blob(self):
+        payload = build_payload("v1")
+        self.exec_op(*self.dedup_request(payload))
+        self.assertTrue(self.agent.blobs)
+        header, data = self.dedup_request(payload, known=True)
+        header["dedup"]["sha256"] = "0" * 64
+        with self.assertRaises(agent_mod.DedupMismatch) as caught:
+            self.exec_op(header, data)
+        self.assertEqual(caught.exception.code, "dedup_mismatch")
+        self.assertEqual((self.agent.blobs, self.agent.blob_bytes), ({}, 0))
+        with self.assertRaises(agent_mod.DedupMismatch):
+            self.exec_op(*self.dedup_request(payload, known=True))
+
     def test_failed_warm_setup_runs_the_module_in_the_shell(self):
         self.run_payload(build_payload("v1"))
         good = build_custom("print('hi')\n")
