@@ -16,8 +16,12 @@ pub(super) const SESSION_CONFIG_DROPPED: &[&str] = &[
     "sessiontype",
     "stdinnull",
 ];
-pub(super) fn session_args(args: &[String]) -> Result<Vec<String>, String> {
-    let mut kept = Vec::new();
+pub(super) enum SshArg {
+    Flag(char),
+    Option(char, String),
+}
+
+pub(super) fn parse_ssh_args(args: &[String], parsed: &mut Vec<SshArg>) -> Result<(), String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if !arg.starts_with('-') || arg == "-" || arg == "--" || arg.contains('\0') {
@@ -28,9 +32,7 @@ pub(super) fn session_args(args: &[String]) -> Result<Vec<String>, String> {
                 if !SSH_FLAGS.contains(c) {
                     return Err(format!("unexpected ssh argument {}", one_line(arg)));
                 }
-                if !SESSION_FLAGS_DROPPED.contains(c) {
-                    kept.push(format!("-{c}"));
-                }
+                parsed.push(SshArg::Flag(c));
                 continue;
             }
             let rest = &arg[i + c.len_utf8()..];
@@ -44,13 +46,33 @@ pub(super) fn session_args(args: &[String]) -> Result<Vec<String>, String> {
             if value.contains('\0') {
                 return Err(format!("ssh option -{c} has a NUL byte"));
             }
-            let dropped = SESSION_OPTIONS_DROPPED.contains(c)
-                || (c == 'o' && SESSION_CONFIG_DROPPED.contains(&config_keyword(&value)?.as_str()));
-            if !dropped {
-                kept.push(format!("-{c}"));
-                kept.push(value);
-            }
+            parsed.push(SshArg::Option(c, value));
             break;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn session_args(args: &[String]) -> Result<Vec<String>, String> {
+    let mut parsed = Vec::new();
+    parse_ssh_args(args, &mut parsed)?;
+    let mut kept = Vec::new();
+    for arg in parsed {
+        match arg {
+            SshArg::Flag(c) => {
+                if !SESSION_FLAGS_DROPPED.contains(c) {
+                    kept.push(format!("-{c}"));
+                }
+            }
+            SshArg::Option(c, value) => {
+                let dropped = SESSION_OPTIONS_DROPPED.contains(c)
+                    || (c == 'o'
+                        && SESSION_CONFIG_DROPPED.contains(&config_keyword(&value)?.as_str()));
+                if !dropped {
+                    kept.push(format!("-{c}"));
+                    kept.push(value);
+                }
+            }
         }
     }
     Ok(kept)

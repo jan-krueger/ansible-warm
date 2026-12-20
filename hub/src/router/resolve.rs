@@ -4,7 +4,7 @@ use std::sync::PoisonError;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use super::ssh_args::SSH_ARG_OPTIONS;
+use super::ssh_args::{SshArg, parse_ssh_args};
 use super::validate::{MAX_PATH, check_host, check_ssh, check_ssh_args, printable};
 use super::{CHECK_TIMEOUT, Hub, Reply, invalid};
 use crate::messages::ErrorCode;
@@ -20,28 +20,16 @@ fn config_value(output: &str, key: &str) -> Option<String> {
 
 type ConfigState = Vec<Option<(i64, i64, u64, u64)>>;
 pub(super) type ResolveCache = HashMap<Vec<String>, (ConfigState, Result<Value, String>)>;
-fn config_state(argv: &[String]) -> ConfigState {
-    let mut files = Vec::new();
-    let mut args = argv.iter().skip(2);
-    while let Some(arg) = args.next() {
-        if arg == "--" || !arg.starts_with('-') {
-            break;
-        }
-        for (i, c) in arg.char_indices().skip(1) {
-            if SSH_ARG_OPTIONS.contains(c) {
-                let rest = &arg[i + c.len_utf8()..];
-                let value = if rest.is_empty() {
-                    args.next().cloned()
-                } else {
-                    Some(rest.to_string())
-                };
-                if c == 'F' {
-                    files.extend(value.map(std::path::PathBuf::from));
-                }
-                break;
-            }
-        }
-    }
+fn config_state(args: &[String]) -> ConfigState {
+    let mut parsed = Vec::new();
+    let _ = parse_ssh_args(args, &mut parsed);
+    let mut files: Vec<std::path::PathBuf> = parsed
+        .into_iter()
+        .filter_map(|arg| match arg {
+            SshArg::Option('F', path) => Some(path.into()),
+            _ => None,
+        })
+        .collect();
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     if files.is_empty() {
         files.extend(home.iter().map(|h| h.join(".ssh/config")));
@@ -83,10 +71,10 @@ impl Hub {
             return invalid(message);
         }
         let program = self.ssh(ssh.as_deref());
+        let state = config_state(&args);
         let mut argv = vec![program.to_string_lossy().into_owned(), "-G".to_string()];
         argv.extend(args);
         argv.extend(["--".into(), host]);
-        let state = config_state(&argv);
         let cached = {
             let cache = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
             cache
@@ -126,6 +114,41 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_files_given_with_f_are_watched_in_every_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let watched = |args: &[String]| {
+            let before = config_state(args);
+            for name in ["a", "b", "c", "d"] {
+                std::fs::write(file(name), name).unwrap();
+            }
+            let after = config_state(args);
+            for name in ["a", "b", "c", "d"] {
+                std::fs::remove_file(file(name)).unwrap();
+            }
+            before
+                .iter()
+                .zip(&after)
+                .take(2)
+                .map(|(b, a)| b != a)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            watched(&["-F".into(), file("a"), format!("-qF{}", file("b"))]),
+            [true, true]
+        );
+        assert_eq!(
+            watched(&[
+                format!("-F{}", file("c")),
+                "-Z".into(),
+                "-F".into(),
+                file("d")
+            ]),
+            [true, false]
+        );
+    }
 
     #[test]
     fn control_path_host_and_log_level_are_read_from_ssh_config_output() {
