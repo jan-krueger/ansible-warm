@@ -4,6 +4,7 @@ import inspect
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import struct
@@ -57,6 +58,7 @@ class FakeHub:
         self.server.bind(self.path)
         self.server.listen(1)
         self.behaviour = behaviour
+        self.frames = []
         self.thread = threading.Thread(target=self.serve, daemon=True)
         self.thread.start()
 
@@ -74,6 +76,8 @@ class FakeHub:
             request = received[1]
             while True:
                 f = read_frame(conn)
+                if f is not None:
+                    self.frames.append((f[0], len(f[2])))
                 if f is None or f[0] in (warm.STDIN_END, warm.REQUEST):
                     break
             try:
@@ -322,6 +326,15 @@ class HubClientTests(unittest.TestCase):
                     self.assertEqual(caught.exception.code, code, body)
                 finally:
                     hub.close()
+
+    def test_stdin_is_sent_in_chunks_of_the_hubs_data_limit(self):
+        hub = FakeHub(answer_error, {"data": 1000})
+        self.addCleanup(hub.close)
+        client = warm.HubClient(hub.path)
+        self.addCleanup(client.close)
+        with self.assertRaises(warm.HubError):
+            client.call({"op": "exec", "cmd": "true"}, b"x" * 2500)
+        self.assertEqual(hub.frames, [(warm.STDIN, 1000), (warm.STDIN, 1000), (warm.STDIN, 500), (warm.STDIN_END, 0)])
 
     def test_hub_errors_pass_through_and_keep_the_client(self):
         e, client = self.call(answer_error, {"op": "exec", "cmd": "true"})
@@ -574,9 +587,73 @@ class VersionTests(unittest.TestCase):
 
 
 class UnwrapTests(unittest.TestCase):
+    def setUp(self):
+        from ansible.plugins.loader import shell_loader
+        self.stub = types.SimpleNamespace(_shell=shell_loader.get("sh"))
+
+    def unwrap(self, cmd):
+        return warm.Connection._warm_unwrap(self.stub, cmd)
+
+    def test_the_shell_wrapper_ansible_builds_is_taken_apart(self):
+        inner = "echo 'it''s' > /tmp/x"
+        self.assertEqual(self.unwrap("/bin/sh -c %s" % shlex.quote(inner)), ("/bin/sh", inner, False))
+        sleeping = self.stub._shell.append_command(inner, "sleep 0")
+        self.assertEqual(self.unwrap("/bin/bash -c %s" % shlex.quote(sleeping)), ("/bin/bash", inner, True))
+
+    def test_anything_but_the_exact_wrapper_is_run_as_it_is(self):
+        for cmd in ("sh -c 'echo hi'", "/bin/sh -c  'echo hi'", "/bin/sh -c \"echo hi\"", "/bin/sh -x 'echo hi'",
+                    "/bin/sh -c 'echo hi' extra"):
+            self.assertEqual(self.unwrap(cmd), (None, cmd, False), cmd)
+        self.assertEqual(self.unwrap("/bin/sh -c 'echo hi &&  sleep 0'"), ("/bin/sh", "echo hi &&  sleep 0", False))
+
     def test_a_command_shlex_cannot_split_is_left_to_plain_ssh(self):
         for cmd in ("/bin/echo hi # don't", "/bin/sh -c 'unbalanced"):
             self.assertEqual(warm.Connection._warm_unwrap(types.SimpleNamespace(), cmd), (None, cmd, False))
+
+
+class BecomeRecorderTests(unittest.TestCase):
+    def test_the_become_wrapper_is_remembered_with_the_command_it_wraps(self):
+        from ansible.plugins.loader import shell_loader
+        become = become_loader.get("sudo")
+        become.set_options(direct={"become_user": "root"})
+        built = {}
+        recorder = warm._BecomeRecorder(become, built)
+        shell = shell_loader.get("sh")
+        wrapped = recorder.build_become_command("echo hi", shell)
+        self.assertNotEqual(wrapped, "echo hi")
+        self.assertEqual(built, {wrapped: "echo hi"})
+        self.assertEqual(recorder.build_become_command("", shell), "")
+        self.assertEqual(len(built), 1)
+        recorder.prompt = "[sudo via ansible] password:"
+        self.assertEqual(become.prompt, "[sudo via ansible] password:")
+        self.assertEqual(recorder.name, "sudo")
+
+
+class RelaunchTests(unittest.TestCase):
+    def call(self, codes):
+        calls, launches = [], []
+
+        class Client:
+            def call(self, request, data):
+                calls.append(request)
+                if codes:
+                    raise warm.HubError(codes.pop(0), "from the hub")
+                return {"rc": 0}, b"", b""
+
+        stub = types.SimpleNamespace(_warm_host=lambda: "web1",
+                                     _warm_launch=lambda client, target, python: launches.append(python))
+        result = warm.Connection._warm_call(stub, Client(), {"host": "web1"}, "/usr/bin/python3", {"op": "exec"}, b"")
+        return result[1], len(calls), launches
+
+    def test_a_missing_or_retired_agent_is_launched_and_the_call_sent_once_more(self):
+        for code in ("need_launch", "agent_retired"):
+            self.assertEqual(self.call([code]), (({"rc": 0}, b"", b""), 2, ["/usr/bin/python3"]), code)
+
+    def test_other_errors_and_a_second_refusal_are_not_retried(self):
+        for codes in (["busy"], ["need_launch", "need_launch"]):
+            with self.assertRaises(warm.HubError) as caught:
+                self.call(list(codes))
+            self.assertEqual(caught.exception.code, codes[-1])
 
 
 class LaunchTests(unittest.TestCase):
