@@ -100,6 +100,23 @@ from ansible.plugins.connection import ssh as ssh_connection
 from ansible.plugins.loader import become_loader, connection_loader
 from ansible.utils.display import Display
 from ansible.utils.path import unfrackpath
+import yaml
+
+
+def _register_options(module_name):
+    parts = module_name.split(".")
+    if len(parts) != 6 or parts[0] != "ansible_collections":
+        return
+    if C.config.get_configuration_definitions("connection", module_name):
+        return
+    from ansible_collections.jan_krueger.warm.plugins.doc_fragments import ssh_options
+    options = ssh_options.mark_collection(ssh_options.ssh_option_definitions(), ".".join(parts[1:3]))
+    options.update(yaml.load(DOCUMENTATION, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))["options"])
+    C.config.initialize_plugin_configuration_definitions("connection", module_name, options)
+
+
+_register_options(__name__)
+
 
 display = Display()
 

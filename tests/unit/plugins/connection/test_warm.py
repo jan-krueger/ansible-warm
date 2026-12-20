@@ -7,6 +7,8 @@ import re
 import shutil
 import socket
 import struct
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -94,6 +96,58 @@ def answer_error(conn, request):
 
 def answer_other_request(conn, request):
     conn.sendall(frame(warm.RESULT, request + 7, b"{}"))
+
+
+OPTION_CHECK = r"""
+import json, sys
+from ansible import constants as C
+from ansible.plugins import loader
+from ansible.plugins.loader import connection_loader
+if hasattr(loader, "init_plugin_loader"):
+    loader.init_plugin_loader()
+else:
+    loader._configure_collection_loader()
+if sys.argv[1] == "playbook":
+    list(connection_loader.all(class_only=True))
+known_at_load = {}
+load_config_defs = type(connection_loader)._load_config_defs
+def spy(self, name, module, path):
+    known_at_load.setdefault(name, bool(C.config.get_configuration_definitions("connection", name)))
+    return load_config_defs(self, name, module, path)
+type(connection_loader)._load_config_defs = spy
+plugin = connection_loader.get("jan_krueger.warm.ssh", class_only=True)
+type(connection_loader)._load_config_defs = load_config_defs
+module = sys.modules[plugin.__module__]
+ours = C.config.get_configuration_definitions("connection", plugin.__module__)
+connection_loader._load_config_defs("warm_yaml_reference", module, module.__file__)
+reference = C.config.get_configuration_definitions("connection", "warm_yaml_reference")
+def plain(value):
+    if isinstance(value, dict):
+        return {str(k): plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [plain(v) for v in value]
+    if isinstance(value, (bool, int, float)) or value is None:
+        return value
+    return str(value)
+print(json.dumps([known_at_load.get(plugin.__module__), plain(dict(ours)), plain(dict(reference))], sort_keys=True))
+"""
+
+
+class OptionDefinitionTests(unittest.TestCase):
+    def definitions(self, how):
+        env = dict(os.environ, ANSIBLE_COLLECTIONS_PATH=COLLECTIONS)
+        out = subprocess.run([sys.executable, "-c", OPTION_CHECK, how], env=env, cwd="/", check=True,
+                             stdout=subprocess.PIPE).stdout
+        return json.loads(out.decode().strip().splitlines()[-1])
+
+    def test_the_options_registered_at_import_are_the_ones_ansible_reads_from_the_docs(self):
+        for how in ("playbook", "adhoc"):
+            known_at_load, ours, reference = self.definitions(how)
+            self.assertIs(known_at_load, True, how)
+            self.assertIn("warm_enabled", ours)
+            self.assertIn("control_path", ours)
+            self.assertEqual(ours, reference, how)
+            self.assertNotRegex(json.dumps(ours), r"\{\{|\{%")
 
 
 class TransportTests(unittest.TestCase):
