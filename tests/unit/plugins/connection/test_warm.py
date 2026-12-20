@@ -203,6 +203,35 @@ class SessionErrorTests(unittest.TestCase):
                                  raises(lambda: vanilla._handle_error(0, b"ssh", (255, out, err), False, "web1")))
 
 
+class LogFormatTests(unittest.TestCase):
+    def test_the_lines_the_test_scripts_look_for_match_what_the_plugin_logs(self):
+        root = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")
+        lines = {
+            "agent": warm.LOG_AGENT % ("web1", "root", "3.11.2", "5ms"),
+            "shell": warm.LOG_SHELL_SPEED % "LANG needs a fresh interpreter",
+            "plain": warm.LOG_PLAIN % ("exec", "busy", "3ms"),
+        }
+        expected = {
+            "tests/differential/run.sh": [
+                (r"ansible-warm: ((exec|put|fetch) via plain ssh|module ran in the shell at vanilla speed)",
+                 ("shell", "plain")),
+                (r"ansible-warm: agent for web1 as ", ("agent",)),
+                (r" total=[^ ]*$", ("plain",)),
+            ],
+            "tests/smoke/run.sh": [
+                (r"ansible-warm: .* via plain ssh", ("plain",)),
+                (r"ansible-warm: agent for web1 as root ", ("agent",)),
+            ],
+        }
+        for script, patterns in expected.items():
+            with open(os.path.join(root, script)) as f:
+                text = f.read()
+            for pattern, kinds in patterns:
+                self.assertIn(pattern.replace("web1", "$host").replace(" as root ", " as $who "), text, script)
+                for kind in kinds:
+                    self.assertRegex(lines[kind], pattern, kind)
+
+
 class HubClientTests(unittest.TestCase):
     def call(self, behaviour, header, stdin=b""):
         hub = FakeHub(behaviour)

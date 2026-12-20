@@ -178,6 +178,9 @@ STDERR = 6
 RESULT = 7
 ERROR = 8
 HUB_START_WAIT = 3.0
+LOG_AGENT = "ansible-warm: agent for %s as %s (python %s) in %s"
+LOG_SHELL_SPEED = "ansible-warm: module ran in the shell at vanilla speed: %s"
+LOG_PLAIN = "ansible-warm: %s via plain ssh (%s) total=%s"
 
 
 
@@ -808,7 +811,7 @@ class Connection(ConnectionBase):
             result = client.call(request)[0]
         finally:
             request.pop("become", None)
-        display.vvv("ansible-warm: agent for %s as %s (python %s) in %s" % (
+        display.vvv(LOG_AGENT % (
             self._warm_host(), result.get("user"), result.get("python"), _ms(started)), host=self._warm_host())
         if _unprotected(result):
             display.warning("ansible-warm: the agent for %s as %s could not hide its memory from other processes "
@@ -878,12 +881,10 @@ class Connection(ConnectionBase):
                 result.get("mode"), result.get("rc"), _ms(started), _ms(self._warm_created, started),
                 _ms(self._warm_entered, started), _timing(result, len(in_data or b""))), host=self._warm_host())
             if python and result.get("mode") == "shell" and result.get("reason"):
-                display.vvv("ansible-warm: module ran in the shell at vanilla speed: %s" % result["reason"],
-                            host=self._warm_host())
+                display.vvv(LOG_SHELL_SPEED % result["reason"], host=self._warm_host())
             elif in_data is not None and python is None:
-                display.vvv("ansible-warm: module ran in the shell at vanilla speed: interpreter %r is not one the "
-                            "agent runs (warm_agent_python is %s)" % (command, self.get_option("warm_agent_python")),
-                            host=self._warm_host())
+                display.vvv(LOG_SHELL_SPEED % "interpreter %r is not one the agent runs (warm_agent_python is %s)" % (
+                    command, self.get_option("warm_agent_python")), host=self._warm_host())
             _ssh_session_error(result["rc"], out, err + note, self._play_context.no_log, in_data, self._warm_host())
             return result["rc"], out, err + note
         except HubError as e:
@@ -991,8 +992,7 @@ class Connection(ConnectionBase):
 
     def _warm_plain(self, op, started):
         if self.get_option("warm_enabled"):
-            display.vvv("ansible-warm: %s via plain ssh (%s) total=%s" % (op, self._warm_why, _ms(started)),
-                        host=self._warm_host())
+            display.vvv(LOG_PLAIN % (op, self._warm_why, _ms(started)), host=self._warm_host())
         self._warm_why = None
 
     def reset(self):
