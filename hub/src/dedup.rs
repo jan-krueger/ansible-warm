@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::sync::Mutex;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -10,6 +11,64 @@ use crate::agent::sha256_hex;
 pub const MIN_BLOB: usize = 128;
 pub const STORE_LIMIT: usize = 64 * 1024 * 1024;
 pub const MAX_SPEC: usize = 48 * 1024;
+pub const RECENT_ZIPS: usize = 16;
+pub const RECENT_BYTES: usize = 4 * 1024 * 1024;
+
+pub static RECENT: Mutex<Recent> = Mutex::new(Recent::new());
+
+pub struct Recent {
+    zips: VecDeque<(Zeroizing<Vec<u8>>, String)>,
+    bytes: usize,
+}
+
+impl std::fmt::Debug for Recent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recent")
+            .field("zips", &self.zips.len())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl Default for Recent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Recent {
+    pub const fn new() -> Self {
+        Self {
+            zips: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    fn hash_of(&mut self, text: &[u8]) -> Option<String> {
+        let at = self
+            .zips
+            .iter()
+            .position(|(seen, _)| seen.as_slice() == text)?;
+        let entry = self.zips.remove(at)?;
+        let hash = entry.1.clone();
+        self.zips.push_front(entry);
+        Some(hash)
+    }
+
+    fn remember(&mut self, text: &[u8], hash: String) {
+        if text.len() > RECENT_BYTES || self.zips.iter().any(|(seen, _)| seen.as_slice() == text) {
+            return;
+        }
+        while self.zips.len() >= RECENT_ZIPS || self.bytes + text.len() > RECENT_BYTES {
+            match self.zips.pop_back() {
+                Some((old, _)) => self.bytes -= old.len(),
+                None => break,
+            }
+        }
+        self.bytes += text.len();
+        self.zips.push_front((Zeroizing::new(text.to_vec()), hash));
+    }
+}
 
 const EOCD_SIG: u32 = 0x0605_4b50;
 const CENTRAL_SIG: u32 = 0x0201_4b50;
@@ -44,7 +103,7 @@ pub fn locate_zip(payload: &[u8]) -> Option<Located> {
                 && line.ends_with(tail)
             {
                 let body = line.get(head.len()..line.len() - tail.len())?;
-                if body.iter().all(|b| is_base64(*b)) {
+                if body.iter().fold(true, |ok, b| ok & is_base64(*b)) {
                     if found.is_some() {
                         return None;
                     }
@@ -133,29 +192,48 @@ pub struct Encoded {
     pub new_blobs: Vec<(String, usize)>,
 }
 
-pub fn encode(payload: &[u8], known: &HashSet<String>, mut budget: usize) -> Option<Encoded> {
+fn reference(payload: &[u8], loc: &Located, zip_hash: String) -> Option<Encoded> {
+    let mut stdin = Zeroizing::new(Vec::with_capacity(payload.len() - (loc.end - loc.start)));
+    stdin.extend_from_slice(payload.get(..loc.start)?);
+    stdin.extend_from_slice(payload.get(loc.end..)?);
+    let spec = json!({
+        "sha256": sha256_hex(payload),
+        "prefix": loc.start,
+        "suffix": payload.len() - loc.end,
+        "parts": [["r", zip_hash]],
+    });
+    Some(Encoded {
+        spec,
+        stdin,
+        new_blobs: Vec::new(),
+    })
+}
+
+pub fn encode(
+    payload: &[u8],
+    known: &HashSet<String>,
+    mut budget: usize,
+    recent: &Mutex<Recent>,
+) -> Option<Encoded> {
     let loc = locate_zip(payload)?;
-    let zip = Zeroizing::new(STANDARD.decode(payload.get(loc.start..loc.end)?).ok()?);
-    if Zeroizing::new(STANDARD.encode(&*zip)).as_bytes() != payload.get(loc.start..loc.end)? {
+    let text = payload.get(loc.start..loc.end)?;
+    let seen = recent.lock().ok().and_then(|mut r| r.hash_of(text));
+    if let Some(zip_hash) = seen.filter(|h| known.contains(h)) {
+        return reference(payload, &loc, zip_hash);
+    }
+    let zip = Zeroizing::new(STANDARD.decode(text).ok()?);
+    if Zeroizing::new(STANDARD.encode(&*zip)).as_bytes() != text {
         return None;
     }
     let zip_hash = sha256_hex(&zip);
+    if let Ok(mut r) = recent.lock() {
+        r.remember(text, zip_hash.clone());
+    }
+    if known.contains(&zip_hash) {
+        return reference(payload, &loc, zip_hash);
+    }
     let mut stdin = Zeroizing::new(Vec::with_capacity(payload.len()));
     stdin.extend_from_slice(payload.get(..loc.start)?);
-    if known.contains(&zip_hash) {
-        stdin.extend_from_slice(payload.get(loc.end..)?);
-        let spec = json!({
-            "sha256": sha256_hex(payload),
-            "prefix": loc.start,
-            "suffix": payload.len() - loc.end,
-            "parts": [["r", zip_hash]],
-        });
-        return Some(Encoded {
-            spec,
-            stdin,
-            new_blobs: Vec::new(),
-        });
-    }
     let regions = data_regions(&zip)?;
     let mut parts: Vec<Value> = Vec::new();
     let mut inline = 0usize;
@@ -277,11 +355,11 @@ mod tests {
 
     #[test]
     fn second_payload_references_shared_blobs() {
-        let first = encode(&python_payload("a"), &HashSet::new(), STORE_LIMIT).unwrap();
+        let first = encode(&python_payload("a"), &HashSet::new(), STORE_LIMIT, &fresh()).unwrap();
         assert_eq!(first.new_blobs.len(), 3);
         let known: HashSet<String> = first.new_blobs.iter().map(|(h, _)| h.clone()).collect();
         let second_payload = python_payload("b");
-        let second = encode(&second_payload, &known, STORE_LIMIT).unwrap();
+        let second = encode(&second_payload, &known, STORE_LIMIT, &fresh()).unwrap();
         let refs = second.spec["parts"]
             .as_array()
             .unwrap()
@@ -296,19 +374,65 @@ mod tests {
     #[test]
     fn known_zip_is_sent_as_one_reference() {
         let payload = python_payload("a");
-        let first = encode(&payload, &HashSet::new(), STORE_LIMIT).unwrap();
+        let recent = fresh();
+        let first = encode(&payload, &HashSet::new(), STORE_LIMIT, &recent).unwrap();
         assert!(first.spec["keep"].is_string());
         let known: HashSet<String> = first.new_blobs.iter().map(|(h, _)| h.clone()).collect();
-        let again = encode(&payload, &known, STORE_LIMIT).unwrap();
+        let again = encode(&payload, &known, STORE_LIMIT, &recent).unwrap();
         assert_eq!(again.spec["parts"].as_array().unwrap().len(), 1);
         assert_eq!(again.spec["parts"][0][1], first.spec["keep"]);
         let loc = locate_zip(&payload).unwrap();
         assert_eq!(again.stdin.len(), payload.len() - (loc.end - loc.start));
     }
 
+    fn fresh() -> Mutex<Recent> {
+        Mutex::new(Recent::new())
+    }
+
+    #[test]
+    fn a_recent_zip_gives_the_same_encoding_as_a_fresh_look() {
+        let payload = python_payload("a");
+        let first = encode(&payload, &HashSet::new(), STORE_LIMIT, &fresh()).unwrap();
+        let known: HashSet<String> = first.new_blobs.iter().map(|(h, _)| h.clone()).collect();
+        let recent = fresh();
+        encode(&payload, &HashSet::new(), STORE_LIMIT, &recent).unwrap();
+        let cached = encode(&payload, &known, STORE_LIMIT, &recent).unwrap();
+        let uncached = encode(&payload, &known, STORE_LIMIT, &fresh()).unwrap();
+        assert_eq!(cached.spec, uncached.spec);
+        assert_eq!(*cached.stdin, *uncached.stdin);
+        let other = python_payload("b");
+        let loc = locate_zip(&other).unwrap();
+        assert!(
+            recent
+                .lock()
+                .unwrap()
+                .hash_of(&other[loc.start..loc.end])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_recent_zips_stay_within_their_limits() {
+        let mut recent = Recent::new();
+        for i in 0..RECENT_ZIPS + 4 {
+            recent.remember(format!("zip {i}").as_bytes(), format!("hash {i}"));
+        }
+        assert_eq!(recent.zips.len(), RECENT_ZIPS);
+        assert_eq!(recent.hash_of(b"zip 3"), None);
+        assert_eq!(recent.hash_of(b"zip 4").as_deref(), Some("hash 4"));
+        recent.remember(&vec![b'A'; RECENT_BYTES], "big".into());
+        assert_eq!(recent.zips.len(), 1);
+        assert_eq!(recent.bytes, RECENT_BYTES);
+        recent.remember(b"small", "small".into());
+        assert_eq!(recent.zips.len(), 1);
+        assert_eq!(recent.hash_of(b"small").as_deref(), Some("small"));
+        recent.remember(&vec![b'A'; RECENT_BYTES + 1], "too big".into());
+        assert_eq!(recent.hash_of(b"small").as_deref(), Some("small"));
+    }
+
     #[test]
     fn budget_limits_new_blobs() {
-        let e = encode(&python_payload("a"), &HashSet::new(), 0).unwrap();
+        let e = encode(&python_payload("a"), &HashSet::new(), 0, &fresh()).unwrap();
         assert!(e.new_blobs.is_empty());
         assert!(
             e.spec["parts"]
@@ -325,7 +449,8 @@ mod tests {
             encode(
                 b"#!/usr/bin/python3\nprint(1)\n",
                 &HashSet::new(),
-                STORE_LIMIT
+                STORE_LIMIT,
+                &fresh()
             )
             .is_none()
         );

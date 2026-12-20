@@ -746,7 +746,7 @@ impl Agent {
         {
             let budget = dedup::STORE_LIMIT.saturating_sub(self.known_bytes);
             let started = std::time::Instant::now();
-            let encoded = dedup::encode(stdin, &self.known, budget);
+            let encoded = dedup::encode(stdin, &self.known, budget, &dedup::RECENT);
             let encode_ms = elapsed_ms(started);
             if let Some(enc) = encoded {
                 if let Some(h) = header.as_object_mut() {
