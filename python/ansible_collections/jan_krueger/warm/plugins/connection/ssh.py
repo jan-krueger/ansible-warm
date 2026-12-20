@@ -263,6 +263,10 @@ def _peer_uid(sock, path):
     return struct.unpack("iII", data)[1]
 
 
+class _Fallback(Exception):
+    pass
+
+
 class HubError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
@@ -530,7 +534,6 @@ class Connection(ConnectionBase):
         self._warm_target_cache = None
         self._warm_run = kwargs.get("ansible_playbook_pid")
         self._warm_note = None
-        self._warm_why = None
 
     @property
     def _play_context(self):
@@ -713,8 +716,7 @@ class Connection(ConnectionBase):
             self._warm_target_cache = (cp, ssh_args)
         cp, ssh_args = self._warm_target_cache
         if not cp or not os.path.exists(cp):
-            self._warm_why = "no ssh master yet"
-            return None
+            raise _Fallback("no ssh master yet")
         return {"control_path": cp, "host": self._warm_host(), "become_user": become_user, "become_key": become_key,
                 "audit": bool(self.get_option("warm_audit")), "ssh_args": ssh_args}
 
@@ -829,36 +831,29 @@ class Connection(ConnectionBase):
 
     def _warm_fast_exec(self, cmd, in_data, sudoable=True):
         if not self.get_option("warm_enabled"):
-            return None
+            raise _Fallback("warm_enabled is off")
         if getattr(self._shell, "_IS_WINDOWS", False):
-            self._warm_why = "windows shell"
-            return None
+            raise _Fallback("windows shell")
         executable, inner, sleep = self._warm_unwrap(cmd)
         if executable is None:
-            self._warm_why = "not run through a shell"
-            return None
+            raise _Fallback("not run through a shell")
         become_user = None
         if inner in self._warm_built:
             if self.become.name != "sudo":
-                self._warm_why = "become method %s" % self.become.name
-                return None
+                raise _Fallback("become method %s" % self.become.name)
             become_user = self.become.get_option("become_user") or "root"
             inner = self._warm_built[inner]
             executable = getattr(self._shell, "executable", None) or "/bin/sh"
         client = self._warm_client()
         if client is None:
-            self._warm_why = "no hub"
-            return None
+            raise _Fallback("no hub")
         try:
             become_key = None
             if become_user is not None:
                 become_key = self._warm_become_key(client)
                 if become_key is None:
-                    self._warm_why = "the hub cannot key become"
-                    return None
+                    raise _Fallback("the hub cannot key become")
             target = self._warm_target(client, become_user, become_key)
-            if target is None:
-                return None
             env, command, script = None, inner, None
             if in_data is not None:
                 env, command = _split_env(self._shell, inner)
@@ -898,7 +893,7 @@ class Connection(ConnectionBase):
             _ssh_session_error(result["rc"], out, err + note, self._play_context.no_log, in_data, self._warm_host())
             return result["rc"], out, err + note
         except HubError as e:
-            return self._warm_handle_error(e)
+            self._warm_handle_error(e)
 
     def _warm_call(self, client, target, python, request, data):
         started = time.monotonic()
@@ -928,55 +923,44 @@ class Connection(ConnectionBase):
             display.warning("ansible-warm: no agent on %s, using plain ssh: %s" % (self._warm_host(), e))
         else:
             display.vvv("ansible-warm: using plain ssh (%s: %s)" % (e.code, e), host=self._warm_host())
-        self._warm_why = e.code
-        return None
+        raise _Fallback(e.code)
 
     def exec_command(self, cmd, in_data=None, sudoable=True):
         super().exec_command(cmd, in_data=in_data, sudoable=sudoable)
         self._warm_entered = time.monotonic()
-        result = self._warm_fast_exec(cmd, in_data, sudoable)
-        if result is not None:
-            return result
-        started = time.monotonic()
         try:
-            return self._warm_delegate.exec_command(cmd, in_data=in_data, sudoable=sudoable)
-        finally:
-            self._warm_plain("exec", started)
+            return self._warm_fast_exec(cmd, in_data, sudoable)
+        except _Fallback as e:
+            why = str(e)
+        return self._warm_plain("exec", why, self._warm_delegate.exec_command, cmd, in_data=in_data,
+                                sudoable=sudoable)
 
     def put_file(self, in_path, out_path):
         super().put_file(in_path, out_path)
-        if self._warm_fast_put(in_path, out_path):
-            return None
-        started = time.monotonic()
         try:
-            return self._warm_delegate.put_file(in_path, out_path)
-        finally:
-            self._warm_plain("put", started)
+            return self._warm_fast_put(in_path, out_path)
+        except _Fallback as e:
+            why = str(e)
+        return self._warm_plain("put", why, self._warm_delegate.put_file, in_path, out_path)
 
     def _warm_fast_put(self, in_path, out_path):
         if not self.get_option("warm_enabled"):
-            return False
+            raise _Fallback("warm_enabled is off")
         if getattr(self._shell, "_IS_WINDOWS", False):
-            self._warm_why = "windows shell"
-            return False
+            raise _Fallback("windows shell")
         if not os.path.isabs(out_path):
-            self._warm_why = "relative path"
-            return False
+            raise _Fallback("relative path")
         try:
-            if os.path.getsize(in_path) > int(self.get_option("warm_put_max")):
-                self._warm_why = "larger than warm_put_max"
-                return False
+            size = os.path.getsize(in_path)
         except OSError:
-            self._warm_why = "unreadable source"
-            return False
+            raise _Fallback("unreadable source")
+        if size > int(self.get_option("warm_put_max")):
+            raise _Fallback("larger than warm_put_max")
         client = self._warm_client()
         if client is None:
-            self._warm_why = "no hub"
-            return False
+            raise _Fallback("no hub")
         try:
             target = self._warm_target(client, None)
-            if target is None:
-                return False
             with open(in_path, "rb") as f:
                 data = f.read()
                 mode = stat.S_IMODE(os.fstat(f.fileno()).st_mode)
@@ -984,34 +968,32 @@ class Connection(ConnectionBase):
             started, (result, _, _) = self._warm_call(client, target, None, request, data)
             display.vvvv("ansible-warm: put %dB total=%s %s" % (
                 len(data), _ms(started), _timing(result, len(data))), host=self._warm_host())
-            return True
+            return None
         except HubError as e:
             if e.code == "failed":
                 raise AnsibleError("failed to transfer file to %s: %s" % (out_path, e))
             self._warm_handle_error(e)
-            return False
 
     def fetch_file(self, in_path, out_path):
         super().fetch_file(in_path, out_path)
-        self._warm_why = "fetch is not offloaded"
+        return self._warm_plain("fetch", "fetch is not offloaded", self._warm_delegate.fetch_file, in_path, out_path)
+
+    def _warm_plain(self, op, why, call, *args, **kwargs):
         started = time.monotonic()
         try:
-            return self._warm_delegate.fetch_file(in_path, out_path)
+            return call(*args, **kwargs)
         finally:
-            self._warm_plain("fetch", started)
-
-    def _warm_plain(self, op, started):
-        if self.get_option("warm_enabled"):
-            display.vvv(LOG_PLAIN % (op, self._warm_why, _ms(started)), host=self._warm_host())
-        self._warm_why = None
+            if self.get_option("warm_enabled"):
+                display.vvv(LOG_PLAIN % (op, why, _ms(started)), host=self._warm_host())
 
     def reset(self):
         client = self._warm_client(start=False) if self.get_option("warm_enabled") else None
         if client is not None:
             try:
                 target = self._warm_target(client, None)
-                if target is not None:
-                    client.call({"op": "reset", "control_path": target["control_path"], "host": target["host"]})
+                client.call({"op": "reset", "control_path": target["control_path"], "host": target["host"]})
+            except _Fallback:
+                pass
             except HubError as e:
                 display.vvv("ansible-warm: reset failed: %s" % e, host=self._warm_host())
         return self._warm_delegate.reset()

@@ -832,6 +832,25 @@ class Stub:
         return "web1"
 
 
+class PlainTests(unittest.TestCase):
+    def test_plain_ssh_runs_the_call_and_logs_why_even_when_it_fails(self):
+        logged = []
+        stub = types.SimpleNamespace(get_option={"warm_enabled": True}.get, _warm_host=lambda: "web1")
+        saved = warm.display.vvv
+        warm.display.vvv = lambda message, host=None: logged.append(message.split(" total=")[0])
+        try:
+            self.assertEqual(warm.Connection._warm_plain(stub, "put", "relative path", lambda a, b: (a, b), 1, b=2),
+                             (1, 2))
+            with self.assertRaises(ZeroDivisionError):
+                warm.Connection._warm_plain(stub, "exec", "no hub", lambda: 1 / 0)
+            stub.get_option = {"warm_enabled": False}.get
+            warm.Connection._warm_plain(stub, "fetch", "fetch is not offloaded", lambda: None)
+        finally:
+            warm.display.vvv = saved
+        self.assertEqual(logged, ["ansible-warm: put via plain ssh (relative path)",
+                                  "ansible-warm: exec via plain ssh (no hub)"])
+
+
 class ErrorHandlingTests(unittest.TestCase):
     def test_lost_exec_fails_the_task_instead_of_running_it_again(self):
         with self.assertRaises(AnsibleConnectionFailure):
@@ -843,14 +862,15 @@ class ErrorHandlingTests(unittest.TestCase):
 
         options = {"warm_enabled": True, "warm_put_max": 1 << 20}
         stub = types.SimpleNamespace(get_option=options.get, _warm_client=lambda: object(), _warm_target=resolve_fails,
-                                     _warm_why=None, _warm_host=lambda: "web1", _shell=None)
+                                     _warm_host=lambda: "web1", _shell=None)
         stub._warm_handle_error = lambda e: warm.Connection._warm_handle_error(stub, e)
         with tempfile.NamedTemporaryFile() as f:
-            self.assertFalse(warm.Connection._warm_fast_put(stub, f.name, "/tmp/x"))
-        self.assertEqual(stub._warm_why, "resolve_failed")
+            with self.assertRaisesRegex(warm._Fallback, "^resolve_failed$"):
+                warm.Connection._warm_fast_put(stub, f.name, "/tmp/x")
 
     def test_unavailable_hub_falls_back_to_plain_ssh(self):
-        self.assertIsNone(warm.Connection._warm_handle_error(Stub(), warm.HubError("unavailable", "x")))
+        with self.assertRaisesRegex(warm._Fallback, "^unavailable$"):
+            warm.Connection._warm_handle_error(Stub(), warm.HubError("unavailable", "x"))
 
 
 class BecomeKeyTests(unittest.TestCase):
@@ -956,9 +976,11 @@ class RealPluginTests(unittest.TestCase):
             self.assertEqual(getattr(c, name), getattr(d, name), name)
         self.assertFalse(c.allow_executable)
         self.assertEqual(c.module_implementation_preferences[0], ".ps1")
-        self.assertIsNone(c._warm_fast_exec("/bin/sh -c 'true'", None))
-        self.assertEqual(c._warm_why, "windows shell")
-        self.assertFalse(c._warm_fast_put(__file__, "/tmp/x"))
+        fallback = sys.modules[type(c).__module__]._Fallback
+        with self.assertRaisesRegex(fallback, "^windows shell$"):
+            c._warm_fast_exec("/bin/sh -c 'true'", None)
+        with self.assertRaisesRegex(fallback, "^windows shell$"):
+            c._warm_fast_put(__file__, "/tmp/x")
 
     def test_a_replaced_play_context_reaches_the_ssh_delegate(self):
         c = self.connection()
