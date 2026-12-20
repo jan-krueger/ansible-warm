@@ -3,10 +3,10 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
@@ -19,46 +19,25 @@ use crate::secret::Secret;
 use crate::util::{elapsed_ms, sha256_hex};
 use crate::{log_debug, log_info};
 
-pub const AGENT_SOURCE: &[u8] = include_bytes!("../../agent/ansible_warm_agent.py");
+mod prompt;
+mod stage0;
+mod wire;
+
+use prompt::{BecomeState, Step};
+use stage0::EXIT_INTEGRITY;
+pub use stage0::{AGENT_SOURCE, agent_sha256, stage0, valid_interpreter};
+pub use wire::{AgentHello, AgentResult};
+use wire::{HubToAgentHello, RemoteError, WireLimits, clean_result, placeholder_hello};
+#[cfg(test)]
+use wire::{MAX_REASON, TIMING_ENTRIES, clean_timing, plain_text};
+
 pub const PROTO: u32 = 1;
-const EXIT_INTEGRITY: i32 = 97;
 const EXIT_SSH: i32 = 255;
 const MAX_OUTPUT: usize = 512 * 1024 * 1024;
 const STDERR_TAIL: usize = 4096;
 const STDERR_BUDGET: usize = 1 << 20;
-const BECOME_OUTPUT: usize = 64 * 1024;
 const WRITE_BUFFER: usize = 2 * 1024 * 1024;
 const KNOWN_CAPABILITIES: &[&str] = &["exec", "put", "dedup", "script"];
-
-pub fn agent_sha256() -> &'static str {
-    static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| sha256_hex(AGENT_SOURCE))
-}
-
-pub fn valid_interpreter(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= 256
-        && !path.starts_with('-')
-        && path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'))
-}
-
-pub fn stage0(interpreter: &str, source: &[u8]) -> Result<String, AgentError> {
-    if !valid_interpreter(interpreter) {
-        return Err(AgentError::Bootstrap(format!(
-            "invalid interpreter path {interpreter:?}"
-        )));
-    }
-    let n = source.len();
-    let hash = sha256_hex(source);
-    let code = format!(
-        "import sys,hashlib;d=sys.stdin.buffer.read({n});\
-         (len(d)=={n} and hashlib.sha256(d).hexdigest()==\"{hash}\") or sys.exit({EXIT_INTEGRITY});\
-         exec(compile(d,\"ansible-warm-agent\",\"exec\"),{{\"__name__\":\"ansible_warm_agent\"}})"
-    );
-    Ok(format!("{interpreter} -c '{code}'"))
-}
 
 #[derive(Debug)]
 pub enum AgentError {
@@ -108,86 +87,6 @@ impl From<JsonError> for AgentError {
     fn from(e: JsonError) -> Self {
         Self::Json(e)
     }
-}
-
-#[derive(Deserialize, Debug, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct AgentHello {
-    pub proto: u32,
-    pub agent_version: String,
-    pub python: String,
-    pub executable: String,
-    pub platform: String,
-    pub uid: u32,
-    pub user: String,
-    pub pid: u32,
-    pub dumpable: bool,
-    pub capabilities: Vec<String>,
-}
-
-#[derive(Serialize, Debug)]
-struct HubToAgentHello<'a> {
-    proto: u32,
-    agent_sha256: &'a str,
-    limits: WireLimits,
-    audit: bool,
-}
-
-#[derive(Serialize, Debug)]
-struct WireLimits {
-    json: u32,
-    data: u32,
-}
-
-#[derive(Deserialize, Debug, Default, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct AgentResult {
-    pub rc: Option<i32>,
-    pub mode: Option<String>,
-    pub reason: Option<String>,
-    pub size: Option<u64>,
-    pub sha256: Option<String>,
-    pub timing: Option<BTreeMap<String, f64>>,
-}
-
-const TIMING_ENTRIES: usize = 8;
-const MAX_REASON: usize = 512;
-
-fn plain_text(text: &str, max: usize) -> bool {
-    !text.is_empty() && text.len() <= max && text.bytes().all(|b| (0x20..0x7f).contains(&b))
-}
-const TIMING_NAME: usize = 24;
-
-fn clean_result(mut result: AgentResult) -> AgentResult {
-    result.mode = result.mode.take().filter(|m| plain_text(m, TIMING_NAME));
-    result.reason = result.reason.take().filter(|r| plain_text(r, MAX_REASON));
-    result.timing = result
-        .timing
-        .take()
-        .map(clean_timing)
-        .filter(|t| !t.is_empty());
-    result
-}
-
-fn clean_timing(timing: BTreeMap<String, f64>) -> BTreeMap<String, f64> {
-    timing
-        .into_iter()
-        .filter(|(name, ms)| {
-            !name.is_empty()
-                && name.len() <= TIMING_NAME
-                && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-                && ms.is_finite()
-                && (0.0..=86_400_000.0).contains(ms)
-        })
-        .take(TIMING_ENTRIES)
-        .collect()
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
-struct RemoteError {
-    code: String,
-    message: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -844,170 +743,6 @@ impl Agent {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Step {
-    Wait,
-    Answer,
-    Done,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum PromptScan {
-    #[default]
-    LineStart,
-    Matching(usize),
-    Elsewhere,
-}
-
-impl PromptScan {
-    fn feed(&mut self, bytes: &[u8], prompt: &[u8]) -> bool {
-        for &c in bytes {
-            if c == b'\n' {
-                *self = Self::LineStart;
-                continue;
-            }
-            let k = match *self {
-                Self::LineStart if c.is_ascii_whitespace() => continue,
-                Self::LineStart => 0,
-                Self::Matching(k) => k,
-                Self::Elsewhere => continue,
-            };
-            *self = if prompt.get(k) == Some(&c) {
-                Self::Matching(k + 1)
-            } else {
-                Self::Elsewhere
-            };
-            if *self == Self::Matching(prompt.len()) {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-#[derive(Debug, Default)]
-struct BecomeState {
-    out: Vec<u8>,
-    err: Vec<u8>,
-    line_start: usize,
-    lines_seen: usize,
-    out_checked: usize,
-    err_checked: usize,
-    prompt_out: (usize, PromptScan),
-    prompt_err: (usize, PromptScan),
-    answered: bool,
-}
-
-impl BecomeState {
-    fn push_out(&mut self, chunk: &[u8]) -> Result<(), AgentError> {
-        push_limited(&mut self.out, chunk)
-    }
-
-    fn push_err(&mut self, chunk: &[u8]) -> Result<(), AgentError> {
-        push_limited(&mut self.err, chunk)
-    }
-
-    fn check_failures(&mut self, b: &Become, out_end: usize) -> Result<(), AgentError> {
-        let (out_from, err_from) = (self.out_checked, self.err_checked);
-        self.out_checked = out_end;
-        self.err_checked = self.err.len();
-        let out = self.out.get(..out_end).unwrap_or_default();
-        let seen = |needles: &[String]| {
-            needles.iter().filter(|n| !n.is_empty()).any(|n| {
-                let n = n.as_bytes();
-                contains_from(&self.err, err_from, n) || contains_from(out, out_from, n)
-            })
-        };
-        if seen(&b.fail) {
-            return Err(AgentError::BecomeIncorrect);
-        }
-        if seen(&b.missing) {
-            return Err(AgentError::BecomeMissing);
-        }
-        Ok(())
-    }
-
-    fn step(&mut self, b: &Become) -> Result<Step, AgentError> {
-        let marker = b.success.as_bytes();
-        while let Some(i) = self
-            .out
-            .get(self.lines_seen..)
-            .and_then(|new| new.iter().position(|c| *c == b'\n'))
-        {
-            let end = self.lines_seen + i + 1;
-            let line = self.out.get(self.line_start..end).unwrap_or_default();
-            if !marker.is_empty() && line.trim_ascii() == marker {
-                self.check_failures(b, self.line_start)?;
-                return if self.out.len() == end {
-                    Ok(Step::Done)
-                } else {
-                    Err(AgentError::Handshake(
-                        "unexpected output after the become marker".into(),
-                    ))
-                };
-            }
-            self.line_start = end;
-            self.lines_seen = end;
-        }
-        self.lines_seen = self.out.len();
-        self.check_failures(b, self.out.len())?;
-        let Some(prompt) = b.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
-            return Ok(Step::Wait);
-        };
-        let mut prompted = false;
-        for (buf, (pos, scan)) in [
-            (&self.err, &mut self.prompt_err),
-            (&self.out, &mut self.prompt_out),
-        ] {
-            prompted |= scan.feed(buf.get(*pos..).unwrap_or_default(), prompt.as_bytes());
-            *pos = buf.len();
-        }
-        if !prompted {
-            return Ok(Step::Wait);
-        }
-        if self.answered {
-            return Err(AgentError::BecomeIncorrect);
-        }
-        self.answered = true;
-        self.prompt_err.1 = PromptScan::LineStart;
-        self.prompt_out.1 = PromptScan::LineStart;
-        Ok(Step::Answer)
-    }
-}
-
-fn push_limited(buf: &mut Vec<u8>, chunk: &[u8]) -> Result<(), AgentError> {
-    if buf.len() + chunk.len() > BECOME_OUTPUT {
-        return Err(AgentError::Handshake(
-            "too much output during become".into(),
-        ));
-    }
-    buf.extend_from_slice(chunk);
-    Ok(())
-}
-
-fn contains_from(haystack: &[u8], from: usize, needle: &[u8]) -> bool {
-    let start = from.saturating_sub(needle.len().saturating_sub(1));
-    !needle.is_empty()
-        && haystack
-            .get(start..)
-            .is_some_and(|h| h.windows(needle.len()).any(|w| w == needle))
-}
-
-fn placeholder_hello() -> AgentHello {
-    AgentHello {
-        proto: 0,
-        agent_version: String::new(),
-        python: String::new(),
-        executable: String::new(),
-        platform: String::new(),
-        uid: 0,
-        user: String::new(),
-        pid: 0,
-        dumpable: true,
-        capabilities: Vec::new(),
-    }
-}
-
 fn describe(status: ExitStatus) -> String {
     match status.code() {
         Some(127) => "status 127 (command not found)".into(),
@@ -1050,9 +785,9 @@ pub mod fuzz {
     use super::{AgentHello, AgentResult, Become, BecomeState, RemoteError, Step, clean_result};
     use crate::json;
 
-    pub const MAX_REASON: usize = super::MAX_REASON;
-    pub const TIMING_ENTRIES: usize = super::TIMING_ENTRIES;
-    pub const TIMING_NAME: usize = super::TIMING_NAME;
+    pub const MAX_REASON: usize = super::wire::MAX_REASON;
+    pub const TIMING_ENTRIES: usize = super::wire::TIMING_ENTRIES;
+    pub const TIMING_NAME: usize = super::wire::TIMING_NAME;
 
     pub fn result(body: &[u8]) -> Option<AgentResult> {
         json::parse::<AgentResult>(body).ok().map(clean_result)
@@ -1573,7 +1308,7 @@ esac
 exit 1
 "#;
 
-    fn become_spec(password: Option<&str>) -> Become {
+    pub(super) fn become_spec(password: Option<&str>) -> Become {
         Become {
             success: "BECOME-SUCCESS-k1".into(),
             prompt: Some("[sudo via ansible, key=k1] password:".into()),
@@ -1606,80 +1341,6 @@ exit 1
         let r = Agent::spawn(&argv, &opts, Some(&become_spec(password))).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         (r, std::fs::read(&log).unwrap())
-    }
-
-    fn feed(st: &mut BecomeState, b: &Become, out: &[u8], err: &[u8]) -> Result<Step, AgentError> {
-        let mut step = Ok(Step::Wait);
-        for c in out {
-            st.push_out(std::slice::from_ref(c))?;
-            step = st.step(b);
-            if !matches!(step, Ok(Step::Wait)) {
-                return step;
-            }
-        }
-        for c in err {
-            st.push_err(std::slice::from_ref(c))?;
-            step = st.step(b);
-            if !matches!(step, Ok(Step::Wait)) {
-                return step;
-            }
-        }
-        step
-    }
-
-    #[test]
-    fn become_output_is_matched_byte_by_byte_like_whole_lines() {
-        let b = become_spec(Some("pw"));
-        let cases: &[(&[u8], &[u8], &str)] = &[
-            (b"", b"  [sudo via ansible, key=k1] password:", "Ok(Answer)"),
-            (
-                b"",
-                b"motd [sudo via ansible, key=k1] password:",
-                "Ok(Wait)",
-            ),
-            (b"noise\nBECOME-SUCCESS-k1\n", b"", "Ok(Done)"),
-            (b"xBECOME-SUCCESS-k1\n", b"", "Ok(Wait)"),
-            (b"", b"sudo: a password is required\n", "Err(BecomeMissing)"),
-            (b"Sorry, try again.", b"", "Err(BecomeIncorrect)"),
-        ];
-        for (out, err, expected) in cases {
-            let got = format!("{:?}", feed(&mut BecomeState::default(), &b, out, err));
-            assert!(got.starts_with(expected), "{got} for {out:?} {err:?}");
-        }
-        let mut st = BecomeState::default();
-        st.push_out(b"BECOME-SUCCESS-k1\nextra").unwrap();
-        assert!(matches!(st.step(&b), Err(AgentError::Handshake(_))));
-        let mut st = BecomeState::default();
-        st.push_out(b"Sorry, try again.\nBECOME-SUCCESS-k1\n")
-            .unwrap();
-        assert!(matches!(st.step(&b), Err(AgentError::BecomeIncorrect)));
-        let mut st = BecomeState::default();
-        assert_eq!(
-            feed(&mut st, &b, b"", b"[sudo via ansible, key=k1] password:").unwrap(),
-            Step::Answer
-        );
-        assert!(matches!(
-            feed(&mut st, &b, b"", b"\n[sudo via ansible, key=k1] password:"),
-            Err(AgentError::BecomeIncorrect)
-        ));
-    }
-
-    #[test]
-    fn dripped_become_output_takes_linear_time() {
-        let b = become_spec(None);
-        let mut st = BecomeState::default();
-        let started = std::time::Instant::now();
-        for i in 0..BECOME_OUTPUT / 2 {
-            let c = if i % 4000 == 3999 { b'\n' } else { b'x' };
-            st.push_out(&[c]).unwrap();
-            st.push_err(&[c]).unwrap();
-            assert_eq!(st.step(&b).unwrap(), Step::Wait);
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
     }
 
     #[tokio::test]
@@ -1878,19 +1539,6 @@ exit 1
         ];
         let r = Agent::spawn(&argv, &AgentOptions::default(), Some(&become_spec(None))).await;
         assert!(r.is_err());
-    }
-
-    #[test]
-    fn marker_must_be_a_whole_line() {
-        let b = become_spec(None);
-        let mut st = BecomeState::default();
-        st.push_out(b"xBECOME-SUCCESS-k1\n").unwrap();
-        assert_eq!(st.step(&b).unwrap(), Step::Wait);
-        let mut st = BecomeState::default();
-        st.push_out(b"motd\nBECOME-SUCCESS-k1").unwrap();
-        assert_eq!(st.step(&b).unwrap(), Step::Wait);
-        st.push_out(b"\r\n").unwrap();
-        assert_eq!(st.step(&b).unwrap(), Step::Done);
     }
 
     #[test]
