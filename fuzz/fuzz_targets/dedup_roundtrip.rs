@@ -1,6 +1,7 @@
 #![no_main]
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 use ansible_warm_hub::agent::sha256_hex;
 use ansible_warm_hub::dedup;
@@ -86,13 +87,15 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut store = HashMap::new();
     let mut known = HashSet::new();
+    let recent = Mutex::new(dedup::Recent::new());
     for (round, suffix) in [b")\n".as_slice(), b"# second\n".as_slice()]
         .into_iter()
         .enumerate()
     {
         let p = payload(prefix, zip, suffix);
-        let Some(enc) = dedup::encode(&p, &known, budget) else {
-            assert!(round == 0 || dedup::encode(&p, &HashSet::new(), budget).is_none());
+        let Some(enc) = dedup::encode(&p, &known, budget, &recent) else {
+            let fresh = Mutex::new(dedup::Recent::new());
+            assert!(round == 0 || dedup::encode(&p, &HashSet::new(), budget, &fresh).is_none());
             return;
         };
         let rebuilt = rebuild(&mut store, &enc.spec, &enc.stdin);
