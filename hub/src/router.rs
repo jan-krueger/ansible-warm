@@ -409,8 +409,7 @@ impl Hub {
                     return need_launch();
                 };
                 let started = Instant::now();
-                agent.stream_output(output);
-                let result = agent.exec(&req.spec(), stdin).await;
+                let result = agent.exec_streaming(&req.spec(), stdin, output).await;
                 let hub_ms = elapsed_ms(started);
                 settle(
                     &mut guard,

@@ -287,17 +287,30 @@ pub struct Agent {
     known_bytes: usize,
     used: std::time::Instant,
     born: std::time::Instant,
-    output: Option<OutputSink>,
     prompted: bool,
     became: bool,
-    tty_lead: bool,
-    output_budget: usize,
     pub hello: AgentHello,
 }
 
 const TTY_LEAD: &[u8] = b"\r\n";
 
 pub type OutputSink = mpsc::Sender<(FrameType, Zeroizing<Vec<u8>>)>;
+
+struct CallMode {
+    sink: Option<OutputSink>,
+    budget: usize,
+    tty_lead: bool,
+}
+
+impl CallMode {
+    fn collect(budget: usize) -> Self {
+        Self {
+            sink: None,
+            budget,
+            tty_lead: false,
+        }
+    }
+}
 
 impl Agent {
     pub async fn spawn(
@@ -353,11 +366,8 @@ impl Agent {
             broken: false,
             known: HashSet::new(),
             known_bytes: 0,
-            output: None,
             prompted: false,
             became: become_.is_some(),
-            tty_lead: false,
-            output_budget: MAX_OUTPUT,
             used: std::time::Instant::now(),
             born: std::time::Instant::now(),
             hello: placeholder_hello(),
@@ -534,10 +544,11 @@ impl Agent {
         id
     }
 
-    pub async fn call(
+    async fn call(
         &mut self,
         header: &serde_json::Value,
         stdin: Option<&[u8]>,
+        mode: &mut CallMode,
     ) -> Result<Output, AgentError> {
         if self.broken {
             return Err(AgentError::Broken);
@@ -556,7 +567,7 @@ impl Agent {
                 )),
             };
         }
-        let result = self.call_inner(header, stdin).await;
+        let result = self.call_inner(header, stdin, mode).await;
         self.broken = matches!(&result, Err(e) if !matches!(e, AgentError::Remote { .. }));
         self.used = std::time::Instant::now();
         result
@@ -585,19 +596,19 @@ impl Agent {
     }
 
     async fn deliver(
-        &self,
         out: &mut Output,
         kind: FrameType,
         data: Zeroizing<Vec<u8>>,
+        mode: &CallMode,
     ) -> Result<(), AgentError> {
-        if let Some(sink) = &self.output {
+        if let Some(sink) = &mode.sink {
             return sink
                 .send((kind, data))
                 .await
                 .map_err(|_| AgentError::Protocol("the client went away".into()));
         }
         let total = out.stdout.len() + out.stderr.len() + data.len();
-        if total > self.output_budget {
+        if total > mode.budget {
             return Err(AgentError::Protocol("output exceeds the limit".into()));
         }
         let target = if kind == FrameType::Stdout {
@@ -616,6 +627,7 @@ impl Agent {
         &mut self,
         header: &serde_json::Value,
         stdin: Option<&[u8]>,
+        mode: &mut CallMode,
     ) -> Result<Output, AgentError> {
         let id = self.allocate_request();
         let body = json::encode(header)?;
@@ -653,25 +665,26 @@ impl Agent {
                     f.kind, f.request
                 )));
             }
-            if self.tty_lead
+            if mode.tty_lead
                 && matches!(
                     f.kind,
                     FrameType::Stdout | FrameType::Stderr | FrameType::Result
                 )
             {
-                self.tty_lead = false;
+                mode.tty_lead = false;
                 delivered = true;
-                self.deliver(
+                Self::deliver(
                     &mut out,
                     FrameType::Stdout,
                     Zeroizing::new(TTY_LEAD.to_vec()),
+                    mode,
                 )
                 .await?;
             }
             match f.kind {
                 FrameType::Stdout | FrameType::Stderr => {
                     delivered = true;
-                    self.deliver(&mut out, f.kind, f.body).await?;
+                    Self::deliver(&mut out, f.kind, f.body, mode).await?;
                 }
                 FrameType::Result => {
                     out.result = clean_result(json::parse(&f.body)?);
@@ -694,16 +707,22 @@ impl Agent {
         }
     }
 
-    pub fn stream_output(&mut self, sink: Option<OutputSink>) {
-        self.output = sink;
+    pub async fn exec(&mut self, spec: &ExecSpec<'_>, stdin: &[u8]) -> Result<Output, AgentError> {
+        self.exec_streaming(spec, stdin, None).await
     }
 
-    pub async fn exec(&mut self, spec: &ExecSpec<'_>, stdin: &[u8]) -> Result<Output, AgentError> {
-        self.tty_lead = spec.tty.is_some() && self.prompted;
-        let out = self.exec_unchecked(spec, stdin).await;
-        self.output = None;
-        self.tty_lead = false;
-        let out = out?;
+    pub async fn exec_streaming(
+        &mut self,
+        spec: &ExecSpec<'_>,
+        stdin: &[u8],
+        sink: Option<OutputSink>,
+    ) -> Result<Output, AgentError> {
+        let mut mode = CallMode {
+            sink,
+            budget: MAX_OUTPUT,
+            tty_lead: spec.tty.is_some() && self.prompted,
+        };
+        let out = self.exec_unchecked(spec, stdin, &mut mode).await?;
         if !out.result.rc.is_some_and(|rc| (-255..=255).contains(&rc)) {
             self.broken = true;
             return Err(AgentError::Protocol(
@@ -717,6 +736,7 @@ impl Agent {
         &mut self,
         spec: &ExecSpec<'_>,
         stdin: &[u8],
+        mode: &mut CallMode,
     ) -> Result<Output, AgentError> {
         let ExecSpec {
             cmd,
@@ -762,9 +782,9 @@ impl Agent {
                     if let Some(h) = header.as_object_mut() {
                         h.remove("dedup");
                     }
-                    return self.call(&header, Some(stdin)).await;
+                    return self.call(&header, Some(stdin), mode).await;
                 }
-                match self.call(&header, Some(&enc.stdin)).await {
+                match self.call(&header, Some(&enc.stdin), mode).await {
                     Ok(mut out) => {
                         out.encode_ms = encode_ms;
                         log_debug!(
@@ -790,7 +810,7 @@ impl Agent {
                 }
             }
         }
-        self.call(&header, Some(stdin)).await
+        self.call(&header, Some(stdin), mode).await
     }
 
     fn fits_json_frame(&self, header: &serde_json::Value) -> bool {
@@ -805,10 +825,9 @@ impl Agent {
         mode: Option<u32>,
     ) -> Result<AgentResult, AgentError> {
         let header = serde_json::json!({ "op": "put", "path": path, "mode": mode });
-        self.output_budget = 0;
-        let out = self.call(&header, Some(data)).await;
-        self.output_budget = MAX_OUTPUT;
-        let out = out?;
+        let out = self
+            .call(&header, Some(data), &mut CallMode::collect(0))
+            .await?;
         let expected = sha256_hex(data);
         if out.result.sha256.as_deref() != Some(expected.as_str())
             || out.result.size != Some(data.len() as u64)
@@ -1787,14 +1806,14 @@ exit 1
         let piped = agent.exec(&ExecSpec::new("echo ok"), b"").await.unwrap();
         assert_eq!(piped.stdout, b"ok\n");
         let (sink, mut queue): (OutputSink, _) = mpsc::channel(8);
-        agent.stream_output(Some(sink));
         let silent = agent
-            .exec(
+            .exec_streaming(
                 &ExecSpec {
                     tty: Some(Tty { term: None }),
                     ..ExecSpec::new("exit 3")
                 },
                 b"",
+                Some(sink),
             )
             .await
             .unwrap();
