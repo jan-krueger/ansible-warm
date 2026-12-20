@@ -1,11 +1,14 @@
 # ansible-warm
 
-A faster `ssh` connection for Ansible. Instead of a new ssh session, `sudo`
-or `su`, and Python start-up for every task, it keeps one Python agent per host and
-user running for the whole play.
+Faster `ssh`, `docker` and `podman` connections for Ansible. Instead of a
+new ssh session or `docker exec`, `sudo` or `su`, and Python start-up for
+every task, it keeps one Python agent per host or container and user running
+for the whole play.
 
-- Login, keys, jump hosts and `ssh_args` stay `ansible.builtin.ssh`.
-- Anything it cannot run exactly like `ansible.builtin.ssh` falls back to it.
+- Each plugin wraps the one it replaces: `ansible.builtin.ssh`,
+  `community.docker.docker` or `containers.podman.podman`. Login, keys, jump
+  hosts and engine options stay theirs.
+- Anything it cannot run exactly like the wrapped plugin falls back to it.
 - Public Ansible interfaces only. ansible-core 2.12 to `devel`.
 
 > Version 0.1. Try it on test systems first.
@@ -36,8 +39,14 @@ pipelining = True
 Or `ansible-playbook -c jan_krueger.warm.ssh`, or
 `ansible_connection: jan_krueger.warm.ssh` in the inventory.
 
+Containers: `ansible_connection: jan_krueger.warm.docker` (needs
+`community.docker` 3.13 or later) or `jan_krueger.warm.podman` (needs
+`containers.podman` 1.18.1 or later), with the same inventory variables as
+the collection's plugin. With an older collection the plugin runs the
+collection's plugin unchanged.
+
 - Check: `-vvv` shows `ansible-warm: agent for HOST as USER (python X) in Nms`.
-- Off: `ANSIBLE_WARM_ENABLED=false` makes it plain `ansible.builtin.ssh`.
+- Off: `ANSIBLE_WARM_ENABLED=false` makes each plugin the one it wraps.
 
 ## Demo
 
@@ -73,7 +82,7 @@ small when a task's own work dominates, such as installing packages.
 
 [Mitogen](https://mitogen.networkgenomics.com/ansible_detailed.html) is
 faster on most of these roles and supports more: connection types such as
-docker, kubectl and lxd, and the `doas` become method.
+kubectl and lxd, and the `doas` become method.
 ansible-warm makes other trade-offs:
 
 - **Only a connection plugin.** It works with every strategy, including
@@ -86,7 +95,7 @@ ansible-warm makes other trade-offs:
   Ansible.
 - **Public interfaces only.** Nothing in Ansible is patched, and CI tests
   ansible-core `devel` to catch changes early.
-- **Anything not recognised falls back** to `ansible.builtin.ssh`, and a
+- **Anything not recognised falls back** to the wrapped plugin, and a
   differential test suite compares results with it.
 
 Pick Mitogen for the most speed or its connection types, and ansible-warm to
@@ -128,6 +137,9 @@ sequenceDiagram
     end
 ```
 
+For docker and podman, the hub starts each agent with `docker exec -i` or
+`podman exec -i` instead of over an ssh master.
+
 Nothing is installed on the host. Hub and agents exit with `ansible-playbook`.
 
 ## Compatibility
@@ -136,9 +148,10 @@ Nothing is installed on the host. Hub and agents exit with `ansible-playbook`.
 |---|---|
 | ansible-core | 2.12 to `devel`; CI tests 2.12, 2.16, 2.19, 2.20, `devel` |
 | Controller | Linux, macOS |
-| Managed hosts | Linux with Python 3; tested 3.7 to 3.13 |
-| Become methods | `sudo` and `su`; others fall back to `ansible.builtin.ssh` |
-| Falls back to `ansible.builtin.ssh` | Windows hosts, anything not recognised exactly |
+| Connections | `ssh`; `docker` with `community.docker` 3.13 or later; `podman` with `containers.podman` 1.18.1 or later |
+| Managed hosts | Linux with Python 3; tested 3.7 to 3.13; containers: Debian, Alpine |
+| Become methods | `sudo` and `su`; others fall back to the wrapped plugin |
+| Falls back to the wrapped plugin | Windows hosts, anything not recognised exactly |
 | Pipelining | Recommended. Without it modules still run warm, but Ansible's extra commands per task remain |
 
 A differential test suite runs the same tasks both ways and compares the
@@ -147,14 +160,16 @@ results. Remaining differences: [docs/known-differences.md](docs/known-differenc
 ## Security
 
 - Hub: unix socket only, in a `0700` directory, own user only.
-- Agents: only the pipes of their ssh sessions; no sockets, no ports.
+- Agents: only the pipes of their ssh session or `docker`/`podman exec`; no
+  sockets, no ports.
 - Credentials: login never passes through warm. A `become` password goes
   once to the `sudo` or `su` that starts the agent, and only after the become
-  plugin recognised its prompt, as with `ansible.builtin.ssh`; never logged or
-  stored.
+  plugin recognised its prompt, as with `ansible.builtin.ssh` and
+  `community.docker.docker`; never logged or stored. Like
+  `containers.podman.podman`, the podman plugin never sends one.
 - Auditing: `sudo` and `su` log one command per host and user, not per task.
   `warm_audit` logs every operation to the host's syslog.
-- Lifetime: agents exit with their ssh session, the hub with
+- Lifetime: agents exit with their ssh session or `exec`, the hub with
   `ansible-playbook` or after 10 idle minutes.
 - Residual risk: with `kernel.yama.ptrace_scope=0`, a process of the login
   user could hijack the session and use the root agent during a run (plain
@@ -163,7 +178,7 @@ results. Remaining differences: [docs/known-differences.md](docs/known-differenc
 
 ## Options
 
-All `ansible.builtin.ssh` options, plus:
+Each plugin takes all options of the plugin it wraps, plus:
 
 | Option | Environment | Default | |
 |---|---|---|---|
@@ -171,11 +186,12 @@ All `ansible.builtin.ssh` options, plus:
 | `warm_hub` | `ANSIBLE_WARM_HUB` | `ansible-warm-hub` | Hub executable; next to Ansible's Python, then `PATH` |
 | `warm_socket_dir` | `ANSIBLE_WARM_SOCKET_DIR` | `$XDG_RUNTIME_DIR/ansible-warm` or `~/.ansible/warm` | Hub socket directory |
 | `warm_agent_python` | `ANSIBLE_WARM_AGENT_PYTHON` | `auto` | Agent interpreter; `auto` = the task's |
-| `warm_put_max` | `ANSIBLE_WARM_PUT_MAX` | 16 MiB | Larger files go through `ansible.builtin.ssh` |
+| `warm_put_max` | `ANSIBLE_WARM_PUT_MAX` | 16 MiB | Larger files go through the wrapped plugin |
 | `warm_audit` | `ANSIBLE_WARM_AUDIT` | `false` | Log each operation to syslog |
 
 In `ansible.cfg`: section `[warm_connection]`, key without `warm_`
-(`audit = true`). Details: `ansible-doc -t connection jan_krueger.warm.ssh`.
+(`audit = true`). Details: `ansible-doc -t connection jan_krueger.warm.ssh`
+(or `.docker`, `.podman`).
 
 ## Development
 
@@ -183,10 +199,10 @@ In `ansible.cfg`: section `[warm_connection]`, key without `warm_`
 |---|---|
 | `hub/` | Rust hub |
 | `agent/` | Python agent |
-| `python/` | Collection with the connection plugin |
-| `lab/` | Docker Compose lab: controller, jump host, targets with and without a `sudo` password, `su` |
+| `python/` | Collection with the connection plugins |
+| `lab/` | Docker Compose lab: controller, jump host, targets with and without a `sudo` password, `su`; privileged docker and podman engines with Debian, Alpine and Python containers |
 | `tests/check.sh` | Unit tests and linters |
-| `tests/differential/run.sh` | Compares results with `ansible.builtin.ssh` in the lab |
+| `tests/differential/run.sh` | Compares results with the wrapped plugins in the lab |
 
 ```sh
 lab/lab.sh up
