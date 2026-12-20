@@ -140,7 +140,7 @@ def spy(self, name, module, path):
     known_at_load.setdefault(name, bool(C.config.get_configuration_definitions("connection", name)))
     return load_config_defs(self, name, module, path)
 type(connection_loader)._load_config_defs = spy
-plugin = connection_loader.get("jan_krueger.warm.ssh", class_only=True)
+plugin = connection_loader.get(sys.argv[2], class_only=True)
 type(connection_loader)._load_config_defs = load_config_defs
 module = sys.modules[plugin.__module__]
 ours = C.config.get_configuration_definitions("connection", plugin.__module__)
@@ -159,9 +159,9 @@ print(json.dumps([known_at_load.get(plugin.__module__), plain(dict(ours)), plain
 
 
 class OptionDefinitionTests(unittest.TestCase):
-    def definitions(self, how):
+    def definitions(self, how, plugin="jan_krueger.warm.ssh"):
         env = dict(os.environ, ANSIBLE_COLLECTIONS_PATH=COLLECTIONS)
-        out = subprocess.run([sys.executable, "-c", OPTION_CHECK, how], env=env, cwd="/", check=True,
+        out = subprocess.run([sys.executable, "-c", OPTION_CHECK, how, plugin], env=env, cwd="/", check=True,
                              stdout=subprocess.PIPE).stdout
         return json.loads(out.decode().strip().splitlines()[-1])
 
@@ -173,6 +173,14 @@ class OptionDefinitionTests(unittest.TestCase):
             self.assertIn("control_path", ours)
             self.assertEqual(ours, reference, how)
             self.assertNotRegex(json.dumps(ours), r"\{\{|\{%")
+
+    def test_the_container_plugins_register_the_warm_options_without_their_collections(self):
+        for plugin in ("jan_krueger.warm.docker", "jan_krueger.warm.podman"):
+            for how in ("playbook", "adhoc"):
+                known_at_load, ours, reference = self.definitions(how, plugin)
+                self.assertIs(known_at_load, True, (plugin, how))
+                self.assertIn("warm_enabled", ours)
+                self.assertEqual(ours, reference, (plugin, how))
 
 
 class TransportTests(unittest.TestCase):
@@ -240,7 +248,7 @@ class LogFormatTests(unittest.TestCase):
         }
         expected = {
             "tests/differential/run.sh": [
-                (r"ansible-warm: ((exec|put|fetch) via plain ssh|module ran in the shell at vanilla speed)",
+                (r"ansible-warm: ((exec|put|fetch) via plain (ssh|docker|podman)|module ran in the shell at vanilla speed)",
                  ("shell", "plain")),
                 (r"ansible-warm: agent for web1 as ", ("agent",)),
                 (r" total=[^ ]*$", ("plain",)),
@@ -631,7 +639,7 @@ class BecomeRecorderTests(unittest.TestCase):
         shell = shell_loader.get("sh")
         wrapped = recorder.build_become_command("echo hi", shell)
         self.assertNotEqual(wrapped, "echo hi")
-        self.assertEqual(built, {wrapped: "echo hi"})
+        self.assertEqual(built, {wrapped: shared._Built("echo hi", become.success, False)})
         self.assertEqual(recorder.build_become_command("", shell), "")
         self.assertEqual(len(built), 1)
         recorder.prompt = "[sudo via ansible] password:"
@@ -681,7 +689,7 @@ class LaunchTests(unittest.TestCase):
                                      _warm_delegate=types.SimpleNamespace(get_option={"timeout": 10}.get),
                                      _warm_ssh_executable=lambda: None)
         stub._warm_timeout = lambda: warm.Connection._warm_timeout(stub)
-        stub._warm_launch_fields = lambda: warm.Connection._warm_launch_fields(stub)
+        stub._warm_launch_fields = lambda command: warm.Connection._warm_launch_fields(stub, command)
         stub._warm_agent_python = lambda payload: warm.Connection._warm_agent_python(stub, payload)
         warm.Connection._warm_launch(stub, Client(), {"become_user": None}, "/usr/bin/python3")
         self.assertEqual([c["op"] for c in calls], ["stage0", "launch"])
@@ -876,7 +884,9 @@ class ErrorHandlingTests(unittest.TestCase):
 
         options = {"warm_enabled": True, "warm_put_max": 1 << 20}
         stub = types.SimpleNamespace(get_option=options.get, _warm_client=lambda: object(), _warm_target=resolve_fails,
-                                     _warm_host=lambda: "web1", _shell=None, _WARM_PLAIN="ssh")
+                                     _warm_host=lambda: "web1", _shell=None, _WARM_PLAIN="ssh", _WARM_PUT_MODE=True,
+                                     _warm_unavailable=lambda: None, _warm_put_path=lambda path: path)
+        stub._warm_ready = lambda: warm.Connection._warm_ready(stub)
         stub._warm_handle_error = lambda e: warm.Connection._warm_handle_error(stub, e)
         with tempfile.NamedTemporaryFile() as f:
             with self.assertRaisesRegex(shared._Fallback, "^resolve_failed$"):
@@ -1135,3 +1145,166 @@ class RealPluginTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+docker = importlib.import_module("ansible_collections.jan_krueger.warm.plugins.connection.docker")
+podman = importlib.import_module("ansible_collections.jan_krueger.warm.plugins.connection.podman")
+
+
+class CollectionVersionTests(unittest.TestCase):
+    def root(self, name, text):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        with open(os.path.join(root, name), "w") as f:
+            f.write(text)
+        return root
+
+    def test_the_version_comes_from_the_manifest_or_from_galaxy_yml(self):
+        self.assertEqual(shared._collection_version(self.root(
+            "MANIFEST.json", json.dumps({"collection_info": {"version": "3.13.10"}}))), (3, 13, 10))
+        self.assertEqual(shared._collection_version(self.root("galaxy.yml", "version: 1.18.1-dev0\n")), (1, 18, 1))
+        self.assertIsNone(shared._collection_version(self.root("galaxy.yml", "version: next\n")))
+        self.assertIsNone(shared._collection_version(self.root("README", "")))
+
+
+class DockerConversationTests(unittest.TestCase):
+    def talk(self, plugin, *chunks):
+        conversation = docker._DockerConversation(plugin, PlayContext(), 10)
+        return [conversation(kind, data)["become"] for kind, data in chunks], conversation
+
+    def test_the_password_is_written_once_for_the_prompt_like_community_docker(self):
+        plugin = become("sudo", become_pass="pw")
+        said, conversation = self.talk(plugin, (shared.STDERR, b"motd\n"), (shared.STDERR, plugin.prompt.encode()),
+                                       (shared.STDOUT, plugin.success.encode() + b"\n"))
+        self.assertEqual(said, ["wait", "password", "success"])
+        first = docker._DockerConversation(plugin, PlayContext(), 10)
+        self.assertEqual(first(shared.STDERR, plugin.prompt.encode()), {"become": "password", "password": "pw"})
+
+    def test_output_is_examined_as_a_whole_across_frames(self):
+        plugin = become("sudo", become_pass="pw")
+        prompt = plugin.prompt.encode()
+        said, _ = self.talk(plugin, (shared.STDOUT, prompt[:5]), (shared.STDERR, prompt[5:]))
+        self.assertEqual(said, ["wait", "password"])
+
+    def test_the_marker_before_any_prompt_needs_no_password(self):
+        plugin = become("sudo", become_pass="pw")
+        self.assertEqual(self.talk(plugin, (shared.STDOUT, plugin.success.encode() + b"\n"))[0], ["success"])
+
+    def test_what_community_docker_would_not_answer_is_left_to_it(self):
+        sudo = become("sudo", become_pass="pw")
+        self.assertEqual(self.talk(sudo, (shared.STDERR, sudo.prompt.encode()),
+                                   (shared.STDERR, b"Sorry, try again.\n" + sudo.prompt.encode()))[0],
+                         ["password", "abandon"])
+        self.assertEqual(self.talk(become("su"), (shared.STDERR, b"Password: "))[0], ["abandon"])
+
+    def test_only_a_conversation_with_a_password_has_a_timeout(self):
+        self.assertFalse(self.talk(become("sudo"))[1].waiting)
+        plugin = become("sudo", become_pass="pw")
+        said, conversation = self.talk(plugin)
+        self.assertTrue(conversation.waiting)
+        self.assertEqual(conversation.timeout, 10)
+        conversation(shared.STDERR, plugin.prompt.encode())
+        self.assertFalse(conversation.waiting)
+
+    def test_the_timeout_reports_the_output_like_community_docker(self):
+        plugin = become("sudo", become_pass="pw")
+        _, conversation = self.talk(plugin, (shared.STDOUT, b"motd\n"))
+        e = conversation.timed_out()
+        self.assertIs(type(e), shared.AnsibleError)
+        self.assertEqual(str(e), str(shared.AnsibleError("timeout waiting for privilege escalation password prompt:\nmotd\n")))
+
+
+class ContainerResultTests(unittest.TestCase):
+    def test_docker_keeps_the_marker_line_when_no_password_is_set(self):
+        without = shared._Built("id", "BECOME-SUCCESS-K", False)
+        with_password = shared._Built("id", "BECOME-SUCCESS-K", True)
+        self.assertEqual(docker.Connection._warm_result(None, 0, b"root\n", b"", None, without),
+                         (0, b"BECOME-SUCCESS-K\nroot\n", b""))
+        self.assertEqual(docker.Connection._warm_result(None, 0, b"root\n", b"", None, with_password), (0, b"root\n", b""))
+        self.assertEqual(docker.Connection._warm_result(None, 0, b"x", b"", None, None), (0, b"x", b""))
+
+    def podman(self):
+        module = types.ModuleType("fake_podman_plugin")
+        module.PodmanConnectionError = type("PodmanConnectionError", (AnsibleConnectionFailure,), {})
+        delegate_class = type("Connection", (), {"__module__": module.__name__})
+        sys.modules[module.__name__] = module
+        self.addCleanup(sys.modules.pop, module.__name__)
+        stub = types.SimpleNamespace(_warm_delegate=delegate_class(), _warm_host=lambda: "web")
+        return stub, module.PodmanConnectionError
+
+    def test_podman_always_keeps_the_marker_line(self):
+        stub, _ = self.podman()
+        built = shared._Built("id", "BECOME-SUCCESS-K", True)
+        self.assertEqual(podman.Connection._warm_result(stub, 0, b"root\n", b"", None, built),
+                         (0, b"BECOME-SUCCESS-K\nroot\n", b""))
+
+    def test_podman_turns_a_failure_that_reads_like_a_missing_container_into_its_error(self):
+        stub, error = self.podman()
+        with self.assertRaises(error) as caught:
+            podman.Connection._warm_result(stub, 1, b"", b"that file Does Not Exist\n", None, None)
+        self.assertEqual(str(caught.exception), "Command execution failed: Container 'web' not found")
+        self.assertIs(stub._warm_delegate._connected, False)
+        self.assertEqual(podman.Connection._warm_result(stub, 0, b"", b"does not exist", None, None),
+                         (0, b"", b"does not exist"))
+
+
+class ContainerTargetTests(unittest.TestCase):
+    def docker_target(self, play_user="pcuser", **options):
+        options.setdefault("remote_addr", "web")
+        d = types.SimpleNamespace(get_option=options.get, docker_cmd="/usr/bin/docker")
+        pc = PlayContext()
+        pc.remote_user = play_user
+        stub = types.SimpleNamespace(_warm_delegate=d, _play_context=pc, get_option=lambda name: False)
+        stub._warm_host = lambda: options["remote_addr"]
+        return docker.Connection._warm_target(stub, None, "root", "key")
+
+    def test_docker_targets_carry_what_community_docker_passes_to_docker_exec(self):
+        target = self.docker_target(docker_extra_args="--log-level warn", extra_env={"A": "1"}, working_dir="/srv",
+                                    privileged=True)
+        self.assertEqual(target, {"via": {"container": {
+            "engine": "docker", "executable": "/usr/bin/docker", "name": "web",
+            "engine_args": ["--log-level", "warn"], "user": "pcuser", "env": {"A": "1"}, "workdir": "/srv",
+            "privileged": True, "shell": "/bin/sh"}}, "become_user": "root", "become_key": "key", "audit": False})
+        self.assertEqual(self.docker_target(remote_user="app")["via"]["container"]["user"], "app")
+        self.assertIsNone(self.docker_target(play_user=None)["via"]["container"]["user"])
+
+    def test_a_killed_command_is_reported_the_way_each_engine_reports_it(self):
+        pc = PlayContext()
+        pc.executable = "/bin/bash"
+        stub = types.SimpleNamespace(_play_context=pc)
+        self.assertEqual(docker.Connection._warm_exec_fields(stub, False, None), {"session": {"shell": "/bin/bash"}})
+        self.assertEqual(docker.Connection._warm_exec_fields(stub, True, b"x"), {"session": "exec"})
+        self.assertEqual(podman.Connection._warm_exec_fields(stub, False, b"x"), {"session": "exec", "stdin_null": False})
+        self.assertEqual(podman.Connection._warm_exec_fields(stub, False, None), {"session": "exec", "stdin_null": True})
+        self.assertEqual(warm.Connection._warm_exec_fields(stub, False, None), {})
+
+    def test_podman_agents_start_from_the_words_containers_podman_would_run(self):
+        self.assertEqual(podman.Connection._warm_launch_fields(None, "sudo -u root /bin/sh -c 'echo x; python3'"),
+                         {"argv": ["sudo", "-u", "root", "/bin/sh", "-c", "echo x; python3"]})
+
+    def test_a_non_string_extra_env_value_is_left_to_community_docker(self):
+        with self.assertRaises(shared._Fallback):
+            self.docker_target(extra_env={"A": 1})
+
+    def test_docker_puts_only_normalised_paths_and_podman_puts_none(self):
+        self.assertEqual(docker.Connection._warm_put_path(None, "/tmp/x"), "/tmp/x")
+        for path in ("/tmp/./x", "/tmp/a/../x", "/tmp//x"):
+            with self.assertRaises(shared._Fallback):
+                docker.Connection._warm_put_path(None, path)
+        with self.assertRaises(shared._Fallback):
+            podman.Connection._warm_put_path(None, "/tmp/x")
+        self.assertIs(docker.Connection._WARM_PUT_MODE, False)
+
+    def test_podman_settings_the_agent_cannot_honour_turn_it_off(self):
+        for options, why in (({"privilege_escalation_method": "sudo", "container_timeout": 0},
+                              "privilege_escalation_method sudo"),
+                             ({"privilege_escalation_method": "auto", "container_timeout": 5}, "container_timeout is set"),
+                             ({"privilege_escalation_method": "none", "container_timeout": 0}, None)):
+            stub = types.SimpleNamespace(_warm_off=None, _warm_delegate=types.SimpleNamespace(get_option=options.get))
+            self.assertEqual(podman.Connection._warm_unavailable(stub), why)
+
+
+class ContainerTransportTests(unittest.TestCase):
+    def test_action_plugins_see_the_upstream_transports(self):
+        self.assertEqual(docker.Connection.transport, "community.docker.docker")
+        self.assertEqual(podman.Connection.transport, "containers.podman.podman")

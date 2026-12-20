@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import collections
+import functools
 import hashlib
 import hmac
 import json
@@ -21,6 +23,9 @@ from ansible.plugins.connection import ConnectionBase
 from ansible.plugins.loader import become_loader, connection_loader
 from ansible.release import __version__ as ansible_version
 from ansible.utils.display import Display
+import yaml
+
+from ansible_collections.jan_krueger.warm.plugins.doc_fragments.warm_options import ModuleDocFragment as _WarmOptions
 
 
 def _plain(value):
@@ -62,6 +67,51 @@ def mark_collection(options, collection):
         if isinstance(option.get("suboptions"), dict):
             mark_collection(option["suboptions"], collection)
     return options
+
+
+def register_options(module_name, definitions):
+    parts = module_name.split(".")
+    if len(parts) != 6 or parts[0] != "ansible_collections":
+        return
+    if C.config.get_configuration_definitions("connection", module_name):
+        return
+    options = mark_collection(definitions, ".".join(parts[1:3]))
+    options.update(yaml.load(_WarmOptions.DOCUMENTATION, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))["options"])
+    C.config.initialize_plugin_configuration_definitions("connection", module_name, options)
+
+
+def upstream_definitions(name):
+    cls = connection_loader.get(name, class_only=True)
+    if cls is None:
+        return {}
+    for key in (cls.__module__, getattr(cls, "_load_name", None), name):
+        definitions = key and C.config.get_configuration_definitions("connection", key)
+        if definitions:
+            return _plain(dict(definitions))
+    return {}
+
+
+def _collection_version(root):
+    try:
+        with open(os.path.join(root, "MANIFEST.json"), "rb") as f:
+            version = json.load(f)["collection_info"]["version"]
+    except (OSError, ValueError, KeyError, TypeError):
+        try:
+            with open(os.path.join(root, "galaxy.yml"), "rb") as f:
+                version = yaml.safe_load(f)["version"]
+        except (OSError, yaml.YAMLError, KeyError, TypeError):
+            return None
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", str(version))
+    return tuple(int(n) for n in match.groups()) if match else None
+
+
+@functools.lru_cache(maxsize=None)
+def upstream_version(name):
+    cls = connection_loader.get(name, class_only=True)
+    path = getattr(sys.modules.get(cls.__module__) if cls else None, "__file__", None)
+    if not path:
+        return None
+    return _collection_version(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(path)))))
 
 
 display = Display()
@@ -388,6 +438,9 @@ class HubClient:
             self.sock.close()
 
 
+_Built = collections.namedtuple("_Built", "cmd success expect_prompt")
+
+
 class _BecomeRecorder:
     def __init__(self, plugin, built):
         object.__setattr__(self, "_plugin", plugin)
@@ -402,7 +455,7 @@ class _BecomeRecorder:
     def build_become_command(self, cmd, shell):
         out = self._plugin.build_become_command(cmd, shell)
         if out != cmd:
-            self._warm_built[out] = cmd
+            self._warm_built[out] = _Built(cmd, self._plugin.success, bool(self._plugin.expect_prompt()))
         return out
 
 
@@ -410,6 +463,7 @@ class WarmConnection(ConnectionBase):
     _WARM_PLAIN = None
     _WARM_TARGET_OPTIONS = ()
     _WARM_BECOME_METHODS = ()
+    _WARM_PUT_MODE = True
 
     def _warm_delegate_name(self):
         raise NotImplementedError
@@ -426,14 +480,29 @@ class WarmConnection(ConnectionBase):
     def _warm_conversation(self, become, timeout):
         raise NotImplementedError
 
-    def _warm_launch_fields(self):
+    def _warm_launch_fields(self, command):
         return {}
 
     def _warm_tty(self, client, request, in_data, sudoable):
         return b""
 
-    def _warm_check_result(self, rc, out, err, in_data):
-        pass
+    def _warm_unavailable(self):
+        return None
+
+    def _warm_bare_executable(self):
+        return None
+
+    def _warm_exec_fields(self, bare, in_data):
+        return {}
+
+    def _warm_result(self, rc, out, err, in_data, became):
+        return rc, out, err
+
+    def _warm_put_path(self, out_path):
+        return out_path
+
+    def _warm_put_failed(self, e, out_path):
+        raise AnsibleError("failed to transfer file to %s: %s" % (out_path, e))
 
     def __init__(self, play_context, *args, **kwargs):
         self._warm_created = time.monotonic()
@@ -651,10 +720,9 @@ class WarmConnection(ConnectionBase):
             "command": stage0,
             "become": None,
             "expected_user": None,
-            "timeout": timeout + 20,
+            "timeout": int(timeout or 10) + 20,
             "python": python,
         }
-        request.update(self._warm_launch_fields())
         if target["become_user"] is not None:
             b = self._warm_fresh_become()
             if b is None:
@@ -663,6 +731,7 @@ class WarmConnection(ConnectionBase):
             request["become"] = {"success": b.success}
             request["expected_user"] = target["become_user"]
             conversation = self._warm_conversation(b, timeout)
+        request.update(self._warm_launch_fields(request["command"]))
         started = time.monotonic()
         result = client.call(request, converse=conversation)[0]
         display.vvv(LOG_AGENT % (
@@ -671,20 +740,30 @@ class WarmConnection(ConnectionBase):
             display.warning("ansible-warm: the agent for %s as %s could not hide its memory from other processes "
                             "of that user (prctl PR_SET_DUMPABLE failed)" % (self._warm_host(), result.get("user")))
 
-    def _warm_fast_exec(self, cmd, in_data, sudoable=True):
+    def _warm_ready(self):
         if not self.get_option("warm_enabled"):
             raise _Fallback("warm_enabled is off")
+        unavailable = self._warm_unavailable()
+        if unavailable:
+            raise _Fallback(unavailable)
         if getattr(self._shell, "_IS_WINDOWS", False):
             raise _Fallback("windows shell")
+
+    def _warm_fast_exec(self, cmd, in_data, sudoable=True):
+        self._warm_ready()
         executable, inner, sleep = self._warm_unwrap(cmd)
+        fields = self._warm_exec_fields(executable is None, in_data)
         if executable is None:
-            raise _Fallback("not run through a shell")
-        become_user = None
+            executable = self._warm_bare_executable()
+            if executable is None:
+                raise _Fallback("not run through a shell")
+        become_user = became = None
         if inner in self._warm_built:
             if self.become.name not in self._WARM_BECOME_METHODS:
                 raise _Fallback("become method %s" % self.become.name)
             become_user = self.become.get_option("become_user") or "root"
-            inner = self._warm_built[inner]
+            became = self._warm_built[inner]
+            inner = became.cmd
             executable = getattr(self._shell, "executable", None) or "/bin/sh"
         client = self._warm_client()
         if client is None:
@@ -715,6 +794,7 @@ class WarmConnection(ConnectionBase):
             }
             if env and python:
                 request["env"] = env
+            request.update(fields)
             if script:
                 request["script"] = script
             note = self._warm_tty(client, request, in_data, sudoable)
@@ -727,8 +807,7 @@ class WarmConnection(ConnectionBase):
             elif in_data is not None and python is None:
                 display.vvv(LOG_SHELL_SPEED % "interpreter %r is not one the agent runs (warm_agent_python is %s)" % (
                     command, self.get_option("warm_agent_python")), host=self._warm_host())
-            self._warm_check_result(result["rc"], out, err + note, in_data)
-            return result["rc"], out, err + note
+            return self._warm_result(result["rc"], out, err + note, in_data, became)
         except HubError as e:
             self._warm_handle_error(e)
 
@@ -781,12 +860,10 @@ class WarmConnection(ConnectionBase):
         return self._warm_plain("put", why, self._warm_delegate.put_file, in_path, out_path)
 
     def _warm_fast_put(self, in_path, out_path):
-        if not self.get_option("warm_enabled"):
-            raise _Fallback("warm_enabled is off")
-        if getattr(self._shell, "_IS_WINDOWS", False):
-            raise _Fallback("windows shell")
+        self._warm_ready()
         if not os.path.isabs(out_path):
             raise _Fallback("relative path")
+        out_path = self._warm_put_path(out_path)
         try:
             size = os.path.getsize(in_path)
         except OSError:
@@ -800,7 +877,7 @@ class WarmConnection(ConnectionBase):
             target = self._warm_target(client, None)
             with open(in_path, "rb") as f:
                 data = f.read()
-                mode = stat.S_IMODE(os.fstat(f.fileno()).st_mode)
+                mode = stat.S_IMODE(os.fstat(f.fileno()).st_mode) if self._WARM_PUT_MODE else None
             request = {"op": "put", "target": target, "path": out_path, "mode": mode}
             started, (result, _, _) = self._warm_call(client, target, None, request, data)
             display.vvvv("ansible-warm: put %dB total=%s %s" % (
@@ -808,7 +885,7 @@ class WarmConnection(ConnectionBase):
             return None
         except HubError as e:
             if e.code == "failed":
-                raise AnsibleError("failed to transfer file to %s: %s" % (out_path, e))
+                self._warm_put_failed(e, out_path)
             self._warm_handle_error(e)
 
     def fetch_file(self, in_path, out_path):

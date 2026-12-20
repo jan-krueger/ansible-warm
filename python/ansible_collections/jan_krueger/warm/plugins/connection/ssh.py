@@ -8,72 +8,7 @@ description:
   - Anything the agent cannot do exactly like ssh is handed to ansible.builtin.ssh.
 extends_documentation_fragment:
   - jan_krueger.warm.ssh_options
-options:
-  warm_enabled:
-    description: Use the agent. When false, the plugin behaves exactly like ansible.builtin.ssh.
-    type: bool
-    default: true
-    env:
-      - name: ANSIBLE_WARM_ENABLED
-    ini:
-      - section: warm_connection
-        key: enabled
-    vars:
-      - name: ansible_warm_enabled
-  warm_hub:
-    description:
-      - Path or name of the ansible-warm-hub executable.
-      - The default is looked for next to the Python that runs Ansible first, then on C(PATH).
-    default: ansible-warm-hub
-    env:
-      - name: ANSIBLE_WARM_HUB
-    ini:
-      - section: warm_connection
-        key: hub
-    vars:
-      - name: ansible_warm_hub
-  warm_socket_dir:
-    description:
-      - Private directory for the hub socket. Created with mode 0700 and refused when
-        other users can enter it.
-      - Defaults to C($XDG_RUNTIME_DIR/ansible-warm), else C(~/.ansible/warm).
-    env:
-      - name: ANSIBLE_WARM_SOCKET_DIR
-    ini:
-      - section: warm_connection
-        key: socket_dir
-  warm_agent_python:
-    description: Interpreter for the agent. C(auto) uses the task's interpreter when it is known, else C(python3).
-    default: auto
-    env:
-      - name: ANSIBLE_WARM_AGENT_PYTHON
-    ini:
-      - section: warm_connection
-        key: agent_python
-    vars:
-      - name: ansible_warm_agent_python
-  warm_put_max:
-    description: Files larger than this many bytes are transferred by ansible.builtin.ssh.
-    type: int
-    default: 16777216
-    env:
-      - name: ANSIBLE_WARM_PUT_MAX
-    ini:
-      - section: warm_connection
-        key: put_max
-    vars:
-      - name: ansible_warm_put_max
-  warm_audit:
-    description: Have the agent log each operation to the target's syslog (authpriv).
-    type: bool
-    default: false
-    env:
-      - name: ANSIBLE_WARM_AUDIT
-    ini:
-      - section: warm_connection
-        key: audit
-    vars:
-      - name: ansible_warm_audit
+  - jan_krueger.warm.warm_options
 """
 
 import hashlib
@@ -87,10 +22,9 @@ from ansible.module_utils.common.text.converters import to_bytes, to_native, to_
 from ansible.plugins.connection import ssh as ssh_connection
 from ansible.plugins.loader import connection_loader
 from ansible.utils.path import unfrackpath
-import yaml
 
 from ansible_collections.jan_krueger.warm.plugins.plugin_utils.warm import (
-    STDERR, STDOUT, WarmConnection, HubError, _ANSIBLE, _Fallback, _plain, display, mark_collection,
+    STDERR, STDOUT, WarmConnection, HubError, _ANSIBLE, _Fallback, _plain, display, register_options,
 )
 
 
@@ -99,18 +33,7 @@ def ssh_option_definitions():
     return _plain(dict(C.config.get_configuration_definitions("connection", "ssh")))
 
 
-def _register_options(module_name):
-    parts = module_name.split(".")
-    if len(parts) != 6 or parts[0] != "ansible_collections":
-        return
-    if C.config.get_configuration_definitions("connection", module_name):
-        return
-    options = mark_collection(ssh_option_definitions(), ".".join(parts[1:3]))
-    options.update(yaml.load(DOCUMENTATION, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))["options"])
-    C.config.initialize_plugin_configuration_definitions("connection", module_name, options)
-
-
-_register_options(__name__)
+register_options(__name__, ssh_option_definitions())
 
 
 _BECOME_TIMEOUT = AnsibleConnectionFailure if _ANSIBLE >= (2, 19) else AnsibleError
@@ -259,7 +182,7 @@ class Connection(WarmConnection):
     def _warm_conversation(self, become, timeout):
         return _BecomeConversation(become, self._play_context, timeout)
 
-    def _warm_launch_fields(self):
+    def _warm_launch_fields(self, command):
         return {"ssh": self._warm_ssh_executable()}
 
     def _warm_tty(self, client, request, in_data, sudoable):
@@ -271,8 +194,9 @@ class Connection(WarmConnection):
             request["term"] = os.environ["TERM"]
         return note
 
-    def _warm_check_result(self, rc, out, err, in_data):
+    def _warm_result(self, rc, out, err, in_data, became):
         _ssh_session_error(rc, out, err, self._play_context.no_log, in_data, self._warm_host())
+        return rc, out, err
 
     def _warm_ssh_args(self):
         d = self._warm_delegate
