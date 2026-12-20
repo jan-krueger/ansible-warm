@@ -12,12 +12,45 @@ services:
     cap_add: [NET_ADMIN]
     environment:
       LAB_DELAY: ${LAB_DELAY:-22ms}
+      DOCKER_HOST: unix:///sockets/docker.sock
+      CONTAINER_HOST: unix:///sockets/podman.sock
+      PATH: /opt/ansible/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/state/bin
     volumes:
       - ./.state:/state
       - ./ansible:/lab/ansible:ro
       - ..:/src:ro
+      - engine-sockets:/sockets
     working_dir: /lab/ansible
     networks: [edge]
+
+  docker-engine:
+    image: docker:27-dind
+    privileged: true
+    command: ["dockerd", "--host=unix:///sockets/docker.sock"]
+    environment:
+      DOCKER_TLS_CERTDIR: ""
+    volumes:
+      - engine-sockets:/sockets
+      - docker-data:/var/lib/docker
+    healthcheck:
+      test: ["CMD", "docker", "--host=unix:///sockets/docker.sock", "info"]
+      interval: 2s
+      retries: 30
+    networks: [engines]
+
+  podman-engine:
+    image: quay.io/podman/stable:v6.2.1
+    privileged: true
+    init: true
+    command: ["podman", "system", "service", "--time=0", "unix:///sockets/podman.sock"]
+    volumes:
+      - engine-sockets:/sockets
+      - podman-data:/var/lib/containers
+    healthcheck:
+      test: ["CMD", "test", "-S", "/sockets/podman.sock"]
+      interval: 2s
+      retries: 30
+    networks: [engines]
 
   jump:
     <<: *host
@@ -95,3 +128,9 @@ networks:
   edge: {}
   internal:
     internal: true
+  engines: {}
+
+volumes:
+  engine-sockets: {}
+  docker-data: {}
+  podman-data: {}

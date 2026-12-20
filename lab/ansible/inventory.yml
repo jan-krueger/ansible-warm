@@ -22,3 +22,35 @@ all:
             target-py37: {}
             target-py38: {}
             target-py313: {}
+    containers:
+      vars:
+        ansible_user: root
+      children:
+        docker_targets:
+          vars:
+            ansible_connection: "{{ lookup('env', 'LAB_DOCKER_CONNECTION') or 'community.docker.docker' }}"
+          hosts:
+            warm-docker-debian12: {}
+            warm-docker-alpine:
+              ansible_user: app
+            warm-docker-py37:
+              ansible_python_interpreter: /usr/local/bin/python3
+            warm-docker-py313:
+              ansible_python_interpreter: /usr/local/bin/python3
+              ansible_user: ops
+              ansible_become_password: lab-container-password
+              probe_password: true
+        podman_targets:
+          vars:
+            ansible_connection: "{{ lookup('env', 'LAB_PODMAN_CONNECTION') or 'containers.podman.podman' }}"
+          hosts:
+            warm-podman-debian12: {}
+            warm-podman-alpine:
+              ansible_user: app
+            warm-podman-py37:
+              ansible_python_interpreter: /usr/local/bin/python3
+            warm-podman-py313:
+              ansible_python_interpreter: /usr/local/bin/python3
+              ansible_user: app
+              ansible_become_password: lab-container-password
+              probe_password: true

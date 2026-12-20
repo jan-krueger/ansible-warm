@@ -1,9 +1,15 @@
 ^reset the work directory: exec via plain ssh \(no ssh master yet\)$
-^raw: exec via plain ssh \(not run through a shell\)$
-^(module|raw) with a missing shell executable: exec via plain ssh \(failed\)$
+^raw: exec via plain (ssh|podman) \(not run through a shell\)$
+^(module|raw) with a missing shell executable: exec via plain (ssh|docker|podman) \(failed\)$
 ^env with a startup variable in the task environment: module ran in the shell at vanilla speed: LANG needs a fresh interpreter$
-^fetch: fetch via plain ssh \(fetch is not offloaded\)$
+^fetch: fetch via plain (ssh|docker|podman) \(fetch is not offloaded\)$
 ^command after a connection reset: exec via plain ssh \(no ssh master yet\)$
-^copy above the warm put limit: put via plain ssh \(larger than warm_put_max\)$
+^copy above the warm put limit: put via plain (ssh|docker) \(larger than warm_put_max\)$
 ^delegated command: (exec|put) via plain ssh \(busy\)$
 ^su without a password: exec via plain ssh \(no hub\)$
+^.*: put via plain podman \(put is not offloaded\)$
+^docker extra_env with a number: (exec|put) via plain docker \(extra_env has a value that is not a string\)$
+^podman privilege escalation by the plugin: (exec|put) via plain podman \(privilege_escalation_method sudo\)$
+^podman with a container timeout: (exec|put) via plain podman \(container_timeout is set\)$
+^wrong become password: exec via plain docker \(become_unclear\)$
+^module killed under bash: exec via plain (docker|podman) \(failed\)$

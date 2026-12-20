@@ -13,10 +13,16 @@ for version in "${versions[@]}"; do
   fi
   echo "== ansible-core $label"
   case "$release" in
-    2.1[2-6]) hosts=targets,target-py37 ;;
-    2.1[7-9]) hosts=targets,target-py38,target-py313 ;;
-    *) hosts=targets,target-py313 ;;
+    2.1[2-6]) hosts=targets,target-py37,containers ;;
+    2.1[7-9]) hosts='targets,target-py38,target-py313,containers,!*-py37' ;;
+    *) hosts='targets,target-py313,containers,!*-py37' ;;
   esac
-  "$here/../with-ansible.sh" "$version" env DIFF_HOSTS="$hosts" sh /src/tests/differential/run.sh || status=1
+  case "$release" in
+    2.1[2-5]) collections=docker-3.13.10+podman-1.18.1 ;;
+    2.1[6-9]) collections=docker-4.8.11+podman-1.21.2 ;;
+    *) collections=docker-5.4.2+podman-1.21.2 ;;
+  esac
+  "$here/../with-ansible.sh" "$version" env DIFF_HOSTS="$hosts" DIFF_COLLECTIONS="/state/collections/$collections" \
+    sh /src/tests/differential/run.sh || status=1
 done
 exit $status

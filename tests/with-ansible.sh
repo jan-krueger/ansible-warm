@@ -31,7 +31,8 @@ if [ "$version" = lab ]; then
 fi
 exec docker run --rm --network ansible-warm-lab_edge \
   -v "ansible-warm-venv-$version-py$python:/venv" -v "$lab/.state:/state" \
-  -v "$lab/ansible:/lab/ansible:ro" -v "$root:/src:ro" \
+  -v "$lab/ansible:/lab/ansible:ro" -v "$root:/src:ro" -v ansible-warm-lab_engine-sockets:/sockets \
+  -e DOCKER_HOST=unix:///sockets/docker.sock -e CONTAINER_HOST=unix:///sockets/podman.sock \
   -e SPEC="$(spec_for "$version")" "$image" sh -c '
     export DEBIAN_FRONTEND=noninteractive
     apt-get -qq update >/dev/null && apt-get -qq install -y --no-install-recommends openssh-client procps >/dev/null 2>&1
@@ -40,5 +41,5 @@ exec docker run --rm --network ansible-warm-lab_edge \
       python3 -m venv /venv && /venv/bin/pip -q install "$SPEC" >/tmp/pip.log 2>&1 || { tail -3 /tmp/pip.log; exit 1; }
     fi
     sed -i "1s|^#!python\$|#!/venv/bin/python3|" /venv/bin/ansible*
-    export PATH=/venv/bin:$PATH
+    export PATH=/venv/bin:$PATH:/state/bin
     exec "$@"' with-ansible "$@"

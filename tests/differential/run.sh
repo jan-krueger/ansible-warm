@@ -18,10 +18,12 @@ for pipelining in ${PIPELINING:-True False}; do
     rm -rf "$run" && mkdir -p "$run"
     (
       export ANSIBLE_CALLBACKS_ENABLED=record ANSIBLE_CALLBACK_PLUGINS="$here/callback_plugins" \
-        ANSIBLE_LIBRARY="$here/library" ANSIBLE_PIPELINING=$pipelining DIFF_RECORD="$run.jsonl"
+        ANSIBLE_LIBRARY="$here/library" ANSIBLE_PIPELINING=$pipelining DIFF_RECORD="$run.jsonl" \
+        ANSIBLE_COLLECTIONS_PATH="${DIFF_COLLECTIONS:+$DIFF_COLLECTIONS:}/root/.ansible/collections:/usr/share/ansible/collections"
       if [ $mode = warm ]; then
         export ANSIBLE_TRANSPORT=jan_krueger.warm.ssh ANSIBLE_WARM_HUB="$hub" \
-          ANSIBLE_COLLECTIONS_PATH=/src/python:/root/.ansible/collections:/usr/share/ansible/collections
+          LAB_DOCKER_CONNECTION=jan_krueger.warm.docker LAB_PODMAN_CONNECTION=jan_krueger.warm.podman \
+          ANSIBLE_COLLECTIONS_PATH="/src/python:$ANSIBLE_COLLECTIONS_PATH"
       fi
       ansible-playbook -vvv "$here/probes.yml" -e run_root="$run" -e diff_hosts="${DIFF_HOSTS:-targets}" > "$run.log" 2>&1
       rc=$?
@@ -29,7 +31,7 @@ for pipelining in ${PIPELINING:-True False}; do
       [ $rc -eq 0 ] || { grep -A3 "^fatal:" "$run.log" | grep -v "^--" | head -8 | sed 's/^/   /'; exit 1; }
       if [ $mode = warm ]; then
         awk '/^TASK \[/ { t = $0; sub(/^TASK \[/, "", t); sub(/\] \**$/, "", t) }
-             /ansible-warm: ((exec|put|fetch) via plain ssh|module ran in the shell at vanilla speed)|\[WARNING\]: ansible-warm/ {
+             /ansible-warm: ((exec|put|fetch) via plain (ssh|docker|podman)|module ran in the shell at vanilla speed)|\[WARNING\]: ansible-warm/ {
                l = $0; w = (l ~ /\[WARNING\]/); sub(/.*ansible-warm: /, "", l); sub(/ total=[^ ]*$/, "", l)
                print t ": " (w ? "warning: " : "") l }' "$run.log" > "$run.fallbacks"
         sort "$run.fallbacks" | uniq -c | sed 's/^/   /'

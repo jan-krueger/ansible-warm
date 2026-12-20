@@ -270,7 +270,72 @@
           become: true
           vars:
             ansible_become_password: wrong-password
-          when: inventory_hostname == 'target-b'
+          when: inventory_hostname == 'target-b' or probe_password | default(false)
+
+        - name: docker options
+          when: inventory_hostname in groups['docker_targets'] | default([])
+          block:
+            - name: docker extra_env and working_dir
+              ansible.builtin.shell: echo "probe=${WARM_PROBE-unset} pwd=$(pwd)"; env | cut -d= -f1
+              vars:
+                ansible_docker_extra_env:
+                  WARM_PROBE: "from extra_env, with spaces"
+                ansible_docker_working_dir: /tmp
+
+            - name: env with docker extra_env and working_dir as root
+              probe_env:
+              become: true
+              vars:
+                ansible_docker_extra_env:
+                  WARM_PROBE: from extra_env
+                ansible_docker_working_dir: /tmp
+
+            - name: docker privileged
+              ansible.builtin.shell: grep -E '^Cap(Eff|Bnd)' /proc/self/status
+              vars:
+                ansible_docker_privileged: true
+
+            - name: docker extra_env with a number
+              ansible.builtin.command: echo hello
+              ignore_unreachable: true
+              vars:
+                ansible_docker_extra_env:
+                  WARM_PROBE: 1
+
+            - name: docker copy to a path with dots
+              ansible.builtin.copy:
+                content: "dots\n"
+                dest: "{{ work }}/./dots/../dots.txt"
+
+            - name: copy into a missing directory
+              ansible.builtin.copy:
+                content: "missing\n"
+                dest: "{{ work }}/missing/file.txt"
+
+        - name: podman options
+          when: inventory_hostname in groups['podman_targets'] | default([])
+          block:
+            - name: podman extra_env and working_directory
+              ansible.builtin.shell: echo "probe=${WARM_PROBE-unset} pwd=$(pwd)"; env | cut -d= -f1
+              vars:
+                ansible_podman_extra_env:
+                  WARM_PROBE: 1
+                ansible_podman_working_directory: /tmp
+
+            - name: podman privilege escalation by the plugin
+              ansible.builtin.command: id -un
+              become: true
+              vars:
+                ansible_podman_privilege_escalation: sudo
+
+            - name: podman with a container timeout
+              ansible.builtin.command: echo hello
+              vars:
+                ansible_podman_timeout: 30
+
+            - name: podman command whose error output names a missing thing
+              ansible.builtin.shell: echo "that file does not exist" >&2; exit 1
+              ignore_unreachable: true
 
         - name: su
           when: inventory_hostname == 'target-b'

@@ -6,6 +6,7 @@ import sys
 
 VOLATILE_KEYS = {"start", "end", "delta", "atime", "mtime", "ctime", "inode", "ansible_job_id", "results_file"}
 VOLATILE_AT = re.compile(r"^(results\[[0-9]+\]\.)?(stat\.|diff\.(before|after)\.)?$")
+VOLATILE_STAT = re.compile(r"^(results\[[0-9]+\]\.)?stat\.$")
 END_TASK = "final listing"
 VOLATILE_ENV = {"SSH_CLIENT", "SSH_CONNECTION", "XDG_SESSION_ID"}
 TEMP_NAME = re.compile(r"(\.|tmp)[A-Za-z0-9_]{8}")
@@ -15,12 +16,21 @@ SUBSTITUTIONS = [
     (re.compile(r"/tmp/ansible_[A-Za-z0-9_.]+_payload_[A-Za-z0-9_]+"), "<payload-dir>"),
     (re.compile(r"\bj[0-9]+\.[0-9]+\b"), "<job>"),
     (re.compile(r"/dev/pts/[0-9]+"), "/dev/pts/<n>"),
+    (re.compile(r"socket:\[[0-9]+\]"), "socket:[<inode>]"),
+    (re.compile(r"\[sudo via ansible, key=[a-z]+\]"), "[sudo via ansible, key=<key>]"),
 ]
 KNOWN = [
-    (r"^env ", r"^env\.SUDO_COMMAND$", "the agent's sudo command line, not the task's"),
-    (r"^env ", r"^env\._$", "set by the shell that started the agent"),
-    (r"^env ", r"^parent$", "modules are forked by the agent, not started by /bin/sh"),
-    (r"", r"^_ansible_delegated_vars\.ansible_connection$", "the connection plugin's name"),
+    (r"", r"^env ", r"^env\.SUDO_COMMAND$", "the agent's sudo command line, not the task's"),
+    (r"", r"^env ", r"^env\._$", "set by the shell that started the agent"),
+    (r"", r"^env ", r"^parent$", "modules are forked by the agent, not started by /bin/sh"),
+    (r"^warm-(docker|podman)-alpine$", r"^env ", r"^same_group_as_parent$",
+     "a module busybox execs has its parent outside the container"),
+    (r"", r"", r"^_ansible_delegated_vars\.ansible_connection$", "the connection plugin's name"),
+    (r"^warm-podman-", r"^(module killed under bash|module with a missing shell executable)$",
+     r"^(rc|module_stderr|module_stdout|msg)$",
+     "both runs go through containers.podman; podman-remote races with the module on stdin"),
+    (r"^warm-(docker|podman)-alpine$", r"^behaviour as root$", r"^results\[1\]\.module_stderr$",
+     "become, and a module killed by a signal: busybox under sudo execs the module"),
 ]
 
 
@@ -29,6 +39,8 @@ def normalize(value, path, run_roots):
         out = {}
         for key, item in value.items():
             if key in VOLATILE_KEYS and VOLATILE_AT.match(path + "." if path else ""):
+                continue
+            if key == "version" and VOLATILE_STAT.match(path + "."):
                 continue
             if path == "env" and key in VOLATILE_ENV:
                 item = "<session>"
@@ -74,9 +86,9 @@ def walk(a, b, path):
         yield path, a, b
 
 
-def known(task, path):
-    for task_re, path_re, reason in KNOWN:
-        if re.search(task_re, task) and re.search(path_re, path):
+def known(host, task, path):
+    for host_re, task_re, path_re, reason in KNOWN:
+        if re.search(host_re, host) and re.search(task_re, task) and re.search(path_re, path):
             return reason
     return None
 
@@ -106,7 +118,7 @@ def main():
         a = dict(vanilla[key]["result"], __status=vanilla[key]["status"])
         b = dict(warm[key]["result"], __status=warm[key]["status"])
         for path, x, y in walk(a, b, ""):
-            reason = known(task, path)
+            reason = known(host, task, path)
             if reason:
                 accepted += 1
                 continue
