@@ -173,6 +173,22 @@ class SessionErrorTests(unittest.TestCase):
         warm._ssh_session_error(255, b"Traceback (most recent call last):\n", b"", False)
         warm._ssh_session_error(254, b"", b"boom", False)
 
+    def test_status_255_is_judged_like_this_ansible_judges_it(self):
+        from ansible.plugins.connection import ssh as vanilla
+
+        def raises(check):
+            try:
+                check()
+            except AnsibleConnectionFailure:
+                return True
+            return False
+
+        trace = b"Traceback (most recent call last):\n"
+        for out, err in ((b"", b"boom"), (trace, b""), (b"", trace), (b"PHP Parse error: x", b"")):
+            with self.subTest(out=out, err=err):
+                self.assertEqual(raises(lambda: warm._ssh_session_error(255, out, err, False)),
+                                 raises(lambda: vanilla._handle_error(0, b"ssh", (255, out, err), False, "web1")))
+
 
 class HubClientTests(unittest.TestCase):
     def call(self, behaviour, header, stdin=b""):

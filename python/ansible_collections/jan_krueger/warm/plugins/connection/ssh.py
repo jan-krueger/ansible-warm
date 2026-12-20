@@ -98,6 +98,7 @@ from ansible.module_utils.common.text.converters import to_bytes, to_native, to_
 from ansible.plugins.connection import ConnectionBase
 from ansible.plugins.connection import ssh as ssh_connection
 from ansible.plugins.loader import become_loader, connection_loader
+from ansible.release import __version__ as ansible_version
 from ansible.utils.display import Display
 from ansible.utils.path import unfrackpath
 import yaml
@@ -431,14 +432,17 @@ class _BecomeRecorder:
         return out
 
 
+_NOT_SSH_ERRORS_IN_STDERR = tuple(int(p) for p in ansible_version.split(".")[:2]) >= (2, 13)
+
+
 def _ssh_session_error(rc, out, err, no_log, in_data=None, host=None):
     if rc != 255:
         return
     if in_data:
         raise AnsibleConnectionFailure('Data could not be sent to remote host "%s". Make sure this host can be reached '
                                        'over ssh: %s' % (host, to_native(err)))
-    signatures = getattr(ssh_connection, "b_NOT_SSH_ERRORS", (b"Traceback (most recent call last):",))
-    if any(s in out or s in err for s in signatures):
+    streams = (out, err) if _NOT_SSH_ERRORS_IN_STDERR else (out,)
+    if any(s in stream for s in ssh_connection.b_NOT_SSH_ERRORS for stream in streams):
         return
     msg = "Failed to connect to the host via ssh:"
     if no_log:
