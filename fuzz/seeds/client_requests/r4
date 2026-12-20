@@ -1,1 +1,1 @@
-{"op": "put", "target": {"control_path": "/tmp/cp", "host": "web1", "become_user": null}, "path": "/tmp/x", "mode": 420}
+{"op": "put", "target": {"via": {"ssh": {"control_path": "/tmp/cp", "host": "web1"}}, "become_user": null}, "path": "/tmp/x", "mode": 420}

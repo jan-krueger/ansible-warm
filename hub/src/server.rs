@@ -390,7 +390,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let launch = br#"{"op":"launch","target":{"control_path":"/tmp/cp","host":"h","become_user":null,"become_key":null,"audit":false},"command":"python3","become":null,"expected_user":null,"timeout":10}"#;
+            let launch = br#"{"op":"launch","target":{"via":{"ssh":{"control_path":"/tmp/cp","host":"h"}},"become_user":null,"become_key":null,"audit":false},"command":"python3","become":null,"expected_user":null,"timeout":10}"#;
             frame::write_frame(&mut client_w, FrameType::Request, 1, launch, &limits)
                 .await
                 .unwrap();
@@ -408,7 +408,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
-    const BECOME_TARGET: &str = r#"{"control_path":"/tmp/cp","host":"h","become_user":"root","become_key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+    const BECOME_TARGET: &str = r#"{"via":{"ssh":{"control_path":"/tmp/cp","host":"h"}},"become_user":"root","become_key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
 
     fn become_launch(command: &str, timeout: u64) -> String {
         format!(
@@ -576,8 +576,7 @@ mod tests {
         }
     }
 
-    const TARGET: &str =
-        r#"{"control_path":"/tmp/cp","host":"h","become_user":null,"become_key":null}"#;
+    const TARGET: &str = r#"{"via":{"ssh":{"control_path":"/tmp/cp","host":"h"}},"become_user":null,"become_key":null}"#;
 
     async fn hello<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(r: &mut R, w: &mut W) {
         let limits = Limits::default();

@@ -54,6 +54,7 @@ pub enum AgentError {
     Remote { code: String, message: String },
     BecomeIncorrect,
     BecomeMissing,
+    BecomeUnclear,
     Broken,
     Gone,
 }
@@ -71,6 +72,7 @@ impl fmt::Display for AgentError {
             Self::Remote { code, message } => write!(f, "agent error {code}: {message}"),
             Self::BecomeIncorrect => write!(f, "incorrect become password"),
             Self::BecomeMissing => write!(f, "missing become password"),
+            Self::BecomeUnclear => write!(f, "the become outcome was not recognised"),
             Self::Broken => write!(f, "agent channel is no longer usable"),
             Self::Gone => write!(f, "the agent had already exited"),
         }
@@ -393,6 +395,7 @@ impl Agent {
                 },
                 Answer::Incorrect => return Err(AgentError::BecomeIncorrect),
                 Answer::Missing => return Err(AgentError::BecomeMissing),
+                Answer::Abandon => return Err(AgentError::BecomeUnclear),
             }
         }
     }
@@ -416,11 +419,12 @@ impl Agent {
             match ask(talk, FrameType::Stderr, chunk).await {
                 Ok(Answer::Incorrect) => return AgentError::BecomeIncorrect,
                 Ok(Answer::Missing) => return AgentError::BecomeMissing,
+                Ok(Answer::Abandon) => return AgentError::BecomeUnclear,
                 Ok(_) => {}
                 Err(e) => return e,
             }
         }
-        AgentError::Bootstrap("connection closed during become".into())
+        AgentError::BecomeUnclear
     }
 
     async fn explain(&mut self, e: AgentError) -> AgentError {
@@ -1420,7 +1424,37 @@ exit 1
             "{:?}",
             started.elapsed()
         );
-        assert!(e.to_string().contains("sudo: not found"), "{e}");
+        assert!(matches!(e, AgentError::BecomeUnclear), "{e}");
+    }
+
+    #[tokio::test]
+    async fn the_client_can_abandon_a_become_it_does_not_recognise() {
+        let argv: Vec<OsString> = vec![
+            "sh".into(),
+            "-c".into(),
+            "echo 'su: incorrect password' >&2; sleep 5".into(),
+        ];
+        let (output, mut questions): (OutputSink, _) = mpsc::channel(4);
+        let (answer, answers) = mpsc::channel(1);
+        let talk = BecomeTalk {
+            success: "BECOME-SUCCESS-k1".into(),
+            output,
+            answers,
+        };
+        tokio::spawn(async move {
+            while questions.recv().await.is_some() {
+                let body = br#"{"become":"abandon"}"#.to_vec();
+                if answer.send(Zeroizing::new(body)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        let e = Agent::spawn(&argv, &AgentOptions::default(), Some(talk))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, AgentError::BecomeUnclear), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[tokio::test]

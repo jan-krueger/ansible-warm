@@ -12,10 +12,8 @@ pub(super) fn superseded_by(old: &Target, new: &Target) -> bool {
     old.become_user.is_some()
         && old.become_user == new.become_user
         && old.become_key != new.become_key
-        && old.control_path == new.control_path
-        && old.host == new.host
+        && old.via == new.via
         && old.audit == new.audit
-        && old.ssh_args == new.ssh_args
 }
 
 pub const AGENT_IDLE: Duration = Duration::from_secs(600);
@@ -67,7 +65,7 @@ impl Hub {
             if expired {
                 log_info!(
                     "closing the agent for {}: broken, idle or at its maximum lifetime",
-                    target.host
+                    target.name()
                 );
                 *guard = None;
             }
@@ -96,7 +94,7 @@ impl Hub {
         for (_, target, mut guard) in idle.into_iter().take(excess) {
             log_info!(
                 "closing the idle agent for {} to stay within {} agents",
-                target.host,
+                target.name(),
                 self.max_agents
             );
             *guard = None;
@@ -114,7 +112,7 @@ impl Hub {
             if guard.take().is_some() {
                 log_info!(
                     "closing the agent for {} as {}: the become settings changed",
-                    other.host,
+                    other.name(),
                     other.become_user.as_deref().unwrap_or("?")
                 );
             }

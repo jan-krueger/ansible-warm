@@ -22,6 +22,7 @@ pub(super) enum Answer {
     Success,
     Incorrect,
     Missing,
+    Abandon,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +33,7 @@ enum AnswerKind {
     Success,
     Incorrect,
     Missing,
+    Abandon,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +63,7 @@ pub(super) fn parse_answer(body: &[u8]) -> Result<Answer, AgentError> {
         (AnswerKind::Success, None) => Ok(Answer::Success),
         (AnswerKind::Incorrect, None) => Ok(Answer::Incorrect),
         (AnswerKind::Missing, None) => Ok(Answer::Missing),
+        (AnswerKind::Abandon, None) => Ok(Answer::Abandon),
     }
 }
 
@@ -161,6 +164,7 @@ mod tests {
             (r#"{"become":"success"}"#, "Success"),
             (r#"{"become":"incorrect"}"#, "Incorrect"),
             (r#"{"become":"missing"}"#, "Missing"),
+            (r#"{"become":"abandon"}"#, "Abandon"),
             (r#"{"become":"password","password":"pw"}"#, "Password"),
         ];
         for (body, kind) in ok {

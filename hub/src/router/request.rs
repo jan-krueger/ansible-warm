@@ -9,14 +9,58 @@ use crate::agent::{self, Become, ExecSpec, Tty};
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
-    pub control_path: String,
-    pub host: String,
+    pub via: Via,
     pub become_user: Option<String>,
     pub become_key: Option<String>,
     #[serde(default)]
     pub audit: bool,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Via {
+    Ssh {
+        control_path: String,
+        host: String,
+        #[serde(default)]
+        ssh_args: Vec<String>,
+    },
+    Container(Container),
+}
+
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    Docker,
+    Podman,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct Container {
+    pub engine: Engine,
+    pub executable: String,
+    pub name: String,
     #[serde(default)]
-    pub ssh_args: Vec<String>,
+    pub engine_args: Vec<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub workdir: Option<String>,
+    #[serde(default)]
+    pub privileged: bool,
+    pub shell: String,
+}
+
+impl Target {
+    pub fn name(&self) -> &str {
+        match &self.via {
+            Via::Ssh { host, .. } => host,
+            Via::Container(c) => &c.name,
+        }
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -134,7 +178,7 @@ mod tests {
     #[test]
     fn requests_parse_strictly() {
         let r: ClientRequest = serde_json::from_str(
-            r#"{"op":"exec","target":{"control_path":"/c","host":"h","become_user":null},"cmd":"true","python":null}"#,
+            r#"{"op":"exec","target":{"via":{"ssh":{"control_path":"/c","host":"h"}},"become_user":null},"cmd":"true","python":null}"#,
         )
         .unwrap();
         assert!(r.takes_stdin());
@@ -144,15 +188,29 @@ mod tests {
         );
         assert!(serde_json::from_str::<ClientRequest>(r#"{"op":"shell","cmd":"id"}"#).is_err());
         let launch: ClientRequest = serde_json::from_str(
-            r#"{"op":"launch","target":{"control_path":"/c","host":"h","become_user":"root","audit":false},
+            r#"{"op":"launch","target":{"via":{"ssh":{"control_path":"/c","host":"h"}},"become_user":"root","audit":false},
                 "command":"sudo x","become":{"success":"S"},
                 "expected_user":"root","timeout":10}"#,
         )
         .unwrap();
         assert!(launch.converses());
+        let docker: ClientRequest = serde_json::from_str(
+            r#"{"op":"launch","target":{"via":{"container":{"engine":"docker","executable":"docker","name":"web",
+                "user":"app","env":{"A":"1"},"shell":"/bin/sh"}},"become_user":null,"become_key":null},
+                "command":"x","become":null,"expected_user":null,"timeout":10}"#,
+        )
+        .unwrap();
+        assert!(!docker.converses());
         assert!(
             serde_json::from_str::<ClientRequest>(
-                r#"{"op":"launch","target":{"control_path":"/c","host":"h"},"command":"sudo x",
+                r#"{"op":"put","target":{"via":{"container":{"engine":"lxc","executable":"x","name":"w","shell":"/bin/sh"}},
+                    "become_user":null,"become_key":null},"path":"/x","mode":null}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ClientRequest>(
+                r#"{"op":"launch","target":{"via":{"ssh":{"control_path":"/c","host":"h"}}},"command":"sudo x",
                     "become":{"success":"S","password":"pw"},"expected_user":"root","timeout":10}"#,
             )
             .is_err()
@@ -161,8 +219,7 @@ mod tests {
 
     #[test]
     fn requests_with_unknown_fields_are_refused() {
-        let target =
-            r#"{"control_path":"/tmp/cp","host":"web1","become_user":null,"become_key":null}"#;
+        let target = r#"{"via":{"ssh":{"control_path":"/tmp/cp","host":"web1"}},"become_user":null,"become_key":null}"#;
         let exec = format!(
             r#"{{"op":"exec","target":{target},"cmd":"true","python":null,"executable":null"#
         );

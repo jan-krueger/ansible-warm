@@ -307,8 +307,8 @@ class Connection(WarmConnection):
         cp, ssh_args = self._warm_target_cache
         if not cp or not os.path.exists(cp):
             raise _Fallback("no ssh master yet")
-        return {"control_path": cp, "host": self._warm_host(), "become_user": become_user, "become_key": become_key,
-                "audit": bool(self.get_option("warm_audit")), "ssh_args": ssh_args}
+        return {"via": {"ssh": {"control_path": cp, "host": self._warm_host(), "ssh_args": ssh_args}},
+                "become_user": become_user, "become_key": become_key, "audit": bool(self.get_option("warm_audit"))}
 
     def _warm_resolve(self, client, args):
         return client.call({
@@ -338,8 +338,8 @@ class Connection(WarmConnection):
         client = self._warm_client(start=False) if self.get_option("warm_enabled") else None
         if client is not None:
             try:
-                target = self._warm_target(client, None)
-                client.call({"op": "reset", "control_path": target["control_path"], "host": target["host"]})
+                ssh = self._warm_target(client, None)["via"]["ssh"]
+                client.call({"op": "reset", "control_path": ssh["control_path"], "host": ssh["host"]})
             except _Fallback:
                 pass
             except HubError as e:

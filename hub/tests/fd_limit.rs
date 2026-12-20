@@ -3,18 +3,20 @@ use std::os::unix::fs::PermissionsExt;
 
 use ansible_warm_hub::agent;
 use ansible_warm_hub::messages::ErrorCode;
-use ansible_warm_hub::router::{ClientRequest, Hub, Reply, Target};
+use ansible_warm_hub::router::{ClientRequest, Hub, Reply, Target, Via};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 fn launch(n: usize, command: &str) -> ClientRequest {
     ClientRequest::Launch {
         target: Target {
-            control_path: "/tmp/cp".into(),
-            host: format!("host{n}"),
+            via: Via::Ssh {
+                control_path: "/tmp/cp".into(),
+                host: format!("host{n}"),
+                ssh_args: Vec::new(),
+            },
             become_user: None,
             become_key: None,
             audit: false,
-            ssh_args: Vec::new(),
         },
         command: command.into(),
         become_: None,

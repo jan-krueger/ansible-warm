@@ -534,9 +534,9 @@ class ControlPathTests(unittest.TestCase):
         self.assertEqual(calls[0]["op"], "resolve")
         self.assertEqual(calls[0]["args"][-2:], ["-o", "ControlPath=%s/%%h-%%r" % base])
         self.assertIs(target["audit"], True)
-        self.assertEqual(target["ssh_args"], calls[0]["args"][:-2])
+        self.assertEqual(target["via"]["ssh"]["ssh_args"], calls[0]["args"][:-2])
         self.assertEqual(calls[0]["ssh"], os.path.abspath("tools/ssh"))
-        self.assertEqual(target["control_path"], os.path.join(base, "web1-ops"))
+        self.assertEqual(target["via"]["ssh"]["control_path"], os.path.join(base, "web1-ops"))
 
     def test_port_and_user_come_where_ansible_puts_them_so_ssh_resolves_the_same_path(self):
         target, calls, base = self.target("%(directory)s/%%r@%%h:%%p", "-o ControlPersist=60s", port=2222,
@@ -550,7 +550,7 @@ class ControlPathTests(unittest.TestCase):
     def test_plain_control_path_needs_no_ssh(self):
         target, calls, base = self.target("%(directory)s/web1-ops", "-o ControlMaster=auto -o ControlPersist=60s")
         self.assertEqual(calls, [])
-        self.assertEqual(target["control_path"], os.path.join(base, "web1-ops"))
+        self.assertEqual(target["via"]["ssh"]["control_path"], os.path.join(base, "web1-ops"))
 
 
 class AgentPythonTests(unittest.TestCase):

@@ -93,8 +93,8 @@ HUB_START_WAIT = 3.0
 
 HUB_ERRORS = frozenset((
     "unsupported", "invalid_request", "need_launch", "no_master", "bootstrap_failed", "launch_failed_earlier",
-    "become_incorrect", "become_missing", "agent_lost", "agent_retired", "busy", "failed", "resolve_failed",
-    "protocol",
+    "become_incorrect", "become_missing", "become_unclear", "agent_lost", "agent_retired", "busy", "failed",
+    "resolve_failed", "protocol",
 ))
 
 

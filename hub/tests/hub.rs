@@ -143,7 +143,7 @@ async fn handshake_ping_and_requests() {
     );
     assert_eq!(v["agent_sha256"].as_str().unwrap().len(), 64);
 
-    let exec = br#"{"op":"exec","target":{"control_path":"/tmp/cp","host":"h","become_user":null},"cmd":"true","python":null}"#;
+    let exec = br#"{"op":"exec","target":{"via":{"ssh":{"control_path":"/tmp/cp","host":"h"}},"become_user":null},"cmd":"true","python":null}"#;
     frame::write_frame(&mut s, FrameType::Request, 4, exec, &limits)
         .await
         .unwrap();

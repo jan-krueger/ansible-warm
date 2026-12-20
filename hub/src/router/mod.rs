@@ -23,7 +23,7 @@ mod validate;
 pub use pool::{AGENT_IDLE, AGENT_LIFETIME};
 use pool::{agent_cap, live};
 use request::Launch;
-pub use request::{ClientRequest, ExecRequest, Target};
+pub use request::{ClientRequest, Container, Engine, ExecRequest, Target, Via};
 use resolve::ResolveCache;
 use ssh_args::session_args;
 pub use validate::{MAX_STDIN, check_target};
@@ -155,7 +155,7 @@ impl Hub {
         self.become_failures
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|t, _| t.control_path != became.control_path || t.host != became.host);
+            .retain(|t, _| t.via != became.via);
     }
 
     fn launch_failed_before(&self, target: &Target, key: &str) -> bool {
@@ -298,7 +298,7 @@ impl Hub {
     }
 
     fn reset(&self, control_path: &str, host: &str) -> Reply {
-        let matches = |t: &Target| t.control_path == control_path && t.host == host;
+        let matches = |t: &Target| matches!(&t.via, Via::Ssh { control_path: c, host: h, .. } if c == control_path && h == host);
         let dropped = {
             let mut agents = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
             let before = agents.len();
@@ -378,33 +378,31 @@ impl Hub {
                 "the agent could not be started earlier with this command",
             );
         }
-        let session_args = match session_args(&target.ssh_args) {
-            Ok(a) => a,
-            Err(message) => return invalid(message),
+        let argv = match &target.via {
+            Via::Ssh {
+                control_path,
+                host,
+                ssh_args,
+            } => {
+                let session_args = match session_args(ssh_args) {
+                    Ok(a) => a,
+                    Err(message) => return invalid(message),
+                };
+                if let Err(message) = self.check_master(ssh, control_path, host).await {
+                    return Reply::failed(ErrorCode::NoMaster, message);
+                }
+                ssh_argv(
+                    self.ssh(ssh),
+                    control_path,
+                    host,
+                    session_args,
+                    launch.command,
+                )
+            }
+            Via::Container(c) => container_argv(c, launch.command),
         };
-        if let Err(message) = self.check_master(ssh, target).await {
-            return Reply::failed(ErrorCode::NoMaster, message);
-        }
         self.make_room(target);
-        let mut argv: Vec<OsString> = vec![
-            self.ssh(ssh),
-            "-S".into(),
-            target.control_path.clone().into(),
-            "-o".into(),
-            "ControlMaster=no".into(),
-            "-o".into(),
-            "BatchMode=yes".into(),
-            "-o".into(),
-            "ProxyCommand=false".into(),
-        ];
-        argv.extend(session_args.into_iter().map(OsString::from));
-        argv.extend([
-            "-T".into(),
-            "--".into(),
-            target.host.clone().into(),
-            launch.command.into(),
-        ]);
-        log_debug!("launching agent for {}", target.host);
+        log_debug!("launching agent for {}", target.name());
         match Agent::spawn(&argv, opts, talk).await {
             Ok(agent) => {
                 if target.become_user.is_some() {
@@ -423,8 +421,15 @@ impl Hub {
                 self.remember_failure(target, ErrorCode::BecomeMissing);
                 Reply::failed(ErrorCode::BecomeMissing, "missing become password")
             }
+            Err(AgentError::BecomeUnclear) => {
+                self.remember_failure(target, ErrorCode::BecomeUnclear);
+                Reply::failed(
+                    ErrorCode::BecomeUnclear,
+                    "the become outcome was not recognised",
+                )
+            }
             Err(e @ (AgentError::Spawn(_) | AgentError::TimedOut(_) | AgentError::Ssh(_))) => {
-                log_info!("agent for {} not started this time: {e}", target.host);
+                log_info!("agent for {} not started this time: {e}", target.name());
                 Reply::failed(ErrorCode::BootstrapFailed, e.to_string())
             }
             Err(
@@ -437,19 +442,24 @@ impl Hub {
                 | AgentError::Broken
                 | AgentError::Gone),
             ) => {
-                log_info!("agent for {} not started: {e}", target.host);
+                log_info!("agent for {} not started: {e}", target.name());
                 self.remember_launch_failure(target, launch.failure_key);
                 Reply::failed(ErrorCode::BootstrapFailed, e.to_string())
             }
         }
     }
 
-    async fn check_master(&self, ssh: Option<&str>, target: &Target) -> Result<(), String> {
+    async fn check_master(
+        &self,
+        ssh: Option<&str>,
+        control_path: &str,
+        host: &str,
+    ) -> Result<(), String> {
         let status = Command::new(self.ssh(ssh))
             .arg("-S")
-            .arg(&target.control_path)
+            .arg(control_path)
             .args(["-O", "check", "--"])
-            .arg(&target.host)
+            .arg(host)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -502,6 +512,60 @@ fn invalid(message: impl Into<String>) -> Reply {
     Reply::failed(ErrorCode::InvalidRequest, message)
 }
 
+fn ssh_argv(
+    ssh: OsString,
+    control_path: &str,
+    host: &str,
+    session_args: Vec<String>,
+    command: &str,
+) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = vec![
+        ssh,
+        "-S".into(),
+        control_path.into(),
+        "-o".into(),
+        "ControlMaster=no".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ProxyCommand=false".into(),
+    ];
+    argv.extend(session_args.into_iter().map(OsString::from));
+    argv.extend(["-T".into(), "--".into(), host.into(), command.into()]);
+    argv
+}
+
+fn container_argv(c: &Container, command: &str) -> Vec<OsString> {
+    let docker = c.engine == Engine::Docker;
+    let mut argv: Vec<OsString> = vec![c.executable.clone().into()];
+    argv.extend(c.engine_args.iter().map(OsString::from));
+    argv.push("exec".into());
+    if let Some(user) = &c.user {
+        argv.extend([if docker { "-u" } else { "--user" }.into(), user.into()]);
+    }
+    for (k, v) in &c.env {
+        argv.extend([
+            if docker { "-e" } else { "--env" }.into(),
+            format!("{k}={v}").into(),
+        ]);
+    }
+    if let Some(dir) = &c.workdir {
+        argv.extend([if docker { "-w" } else { "--workdir" }.into(), dir.into()]);
+    }
+    if c.privileged {
+        argv.push("--privileged".into());
+    }
+    argv.extend([
+        "-i".into(),
+        "--".into(),
+        c.name.clone().into(),
+        c.shell.clone().into(),
+        "-c".into(),
+        command.into(),
+    ]);
+    argv
+}
+
 fn need_launch() -> Reply {
     Reply::failed(ErrorCode::NeedLaunch, "no agent for this target")
 }
@@ -514,13 +578,13 @@ fn settle(
     match result {
         Ok(reply) => reply,
         Err(AgentError::Remote { code, message }) if code == agent::REMOTE_STALE => {
-            log_debug!("agent for {} retired: {message}", target.host);
+            log_debug!("agent for {} retired: {message}", target.name());
             **guard = None;
             Reply::failed(ErrorCode::AgentRetired, message)
         }
         Err(AgentError::Remote { message, .. }) => Reply::failed(ErrorCode::Failed, message),
         Err(AgentError::Gone) => {
-            log_info!("agent for {} had exited before the request", target.host);
+            log_info!("agent for {} had exited before the request", target.name());
             **guard = None;
             Reply::failed(
                 ErrorCode::NeedLaunch,
@@ -528,7 +592,7 @@ fn settle(
             )
         }
         Err(e) => {
-            log_info!("agent for {} lost: {e}", target.host);
+            log_info!("agent for {} lost: {e}", target.name());
             **guard = None;
             Reply::failed(ErrorCode::AgentLost, e.to_string())
         }
@@ -568,16 +632,156 @@ mod tests {
     use super::pool::superseded_by;
     use super::*;
     use crate::frame::FrameType;
+    use std::collections::BTreeMap;
 
     pub(super) fn target() -> Target {
         Target {
-            control_path: "/tmp/cp".into(),
-            host: "web1".into(),
+            via: Via::Ssh {
+                control_path: "/tmp/cp".into(),
+                host: "web1".into(),
+                ssh_args: Vec::new(),
+            },
             become_user: None,
             become_key: None,
             audit: false,
-            ssh_args: Vec::new(),
         }
+    }
+
+    pub(super) fn ssh_parts(t: &mut Target) -> (&mut String, &mut String, &mut Vec<String>) {
+        match &mut t.via {
+            Via::Ssh {
+                control_path,
+                host,
+                ssh_args,
+            } => (control_path, host, ssh_args),
+            Via::Container(_) => panic!("not an ssh target"),
+        }
+    }
+
+    pub(super) fn edit(mut t: Target, f: impl FnOnce(&mut Target)) -> Target {
+        f(&mut t);
+        t
+    }
+
+    pub(super) fn container(engine: Engine) -> Container {
+        Container {
+            engine,
+            executable: "/usr/bin/docker".into(),
+            name: "web".into(),
+            engine_args: vec!["--host".into(), "unix:///run/d.sock".into()],
+            user: Some("app".into()),
+            env: [("A".to_string(), "1 2".to_string())].into(),
+            workdir: Some("/srv".into()),
+            privileged: true,
+            shell: "/bin/sh".into(),
+        }
+    }
+
+    #[test]
+    fn container_launches_use_the_engine_s_own_option_spelling_and_keep_stdin_open() {
+        let words = |argv: Vec<OsString>| -> Vec<String> {
+            argv.into_iter().map(|a| a.into_string().unwrap()).collect()
+        };
+        assert_eq!(
+            words(container_argv(&container(Engine::Docker), "stage0")),
+            [
+                "/usr/bin/docker",
+                "--host",
+                "unix:///run/d.sock",
+                "exec",
+                "-u",
+                "app",
+                "-e",
+                "A=1 2",
+                "-w",
+                "/srv",
+                "--privileged",
+                "-i",
+                "--",
+                "web",
+                "/bin/sh",
+                "-c",
+                "stage0",
+            ]
+        );
+        let plain = Container {
+            user: None,
+            env: BTreeMap::new(),
+            workdir: None,
+            privileged: false,
+            engine_args: Vec::new(),
+            ..container(Engine::Podman)
+        };
+        assert_eq!(
+            words(container_argv(&container(Engine::Podman), "x")),
+            [
+                "/usr/bin/docker",
+                "--host",
+                "unix:///run/d.sock",
+                "exec",
+                "--user",
+                "app",
+                "--env",
+                "A=1 2",
+                "--workdir",
+                "/srv",
+                "--privileged",
+                "-i",
+                "--",
+                "web",
+                "/bin/sh",
+                "-c",
+                "x",
+            ]
+        );
+        assert_eq!(
+            words(container_argv(&plain, "x")),
+            [
+                "/usr/bin/docker",
+                "exec",
+                "-i",
+                "--",
+                "web",
+                "/bin/sh",
+                "-c",
+                "x"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_container_agent_is_kept_per_container_and_never_reset_by_an_ssh_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = dir.path().join("engine");
+        crate::util::write_script(
+            &engine,
+            "#!/bin/sh\nwhile [ \"$1\" != -c ]; do shift; done\nexec sh -c \"$2\"\n",
+        );
+        let hub = Hub::new();
+        let local = Target {
+            via: Via::Container(Container {
+                executable: engine.display().to_string(),
+                ..container(Engine::Docker)
+            }),
+            become_user: None,
+            become_key: None,
+            audit: false,
+        };
+        let stage0 = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
+        let opts = AgentOptions::default();
+        assert!(matches!(
+            hub.launch(&local, &stage0, None, &opts).await,
+            Reply::Done { .. }
+        ));
+        let Reply::Done { result, .. } = hub.launch(&local, &stage0, None, &opts).await else {
+            panic!("second launch failed");
+        };
+        assert_eq!(result["reused"], true);
+        let _ = hub.reset("/tmp/cp", "web");
+        let Reply::Done { result, .. } = hub.launch(&local, &stage0, None, &opts).await else {
+            panic!("launch after an ssh reset failed");
+        };
+        assert_eq!(result["reused"], true);
     }
 
     pub(super) fn root(key: char) -> Target {
@@ -732,10 +936,9 @@ mod tests {
             ),
         );
         let hub = Hub::with_ssh(ssh.into());
-        let gone = Target {
-            control_path: dir.path().join("no-master").display().to_string(),
-            ..target()
-        };
+        let gone = edit(target(), |t| {
+            *ssh_parts(t).0 = dir.path().join("no-master").display().to_string()
+        });
         let reply = hub
             .launch(&gone, "true", None, &AgentOptions::default())
             .await;
@@ -861,10 +1064,9 @@ mod tests {
         let hub = Hub::with_ssh(local_ssh(dir.path()));
         let stage0 = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
         let opts = AgentOptions::default();
-        let with_env = Target {
-            ssh_args: vec!["-o".into(), "SetEnv=LC_X=1".into()],
-            ..target()
-        };
+        let with_env = edit(target(), |t| {
+            *ssh_parts(t).2 = vec!["-o".into(), "SetEnv=LC_X=1".into()]
+        });
         for (t, reused) in [
             (target(), false),
             (with_env.clone(), false),
@@ -875,10 +1077,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        let bad = Target {
-            ssh_args: vec!["stray".into()],
-            ..target()
-        };
+        let bad = edit(target(), |t| *ssh_parts(t).2 = vec!["stray".into()]);
         match hub.launch(&bad, &stage0, None, &opts).await {
             Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
             other => panic!("{other:?}"),
@@ -890,10 +1089,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::with_ssh(local_ssh(dir.path()));
         let stage0 = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
-        let other_host = Target {
-            host: "web2".into(),
-            ..root('a')
-        };
+        let other_host = edit(root('a'), |t| *ssh_parts(t).1 = "web2".into());
         hub.remember_failure(&root('a'), ErrorCode::BecomeIncorrect);
         hub.remember_failure(&other_host, ErrorCode::BecomeIncorrect);
         match hub
@@ -958,10 +1154,7 @@ mod tests {
             .await;
         assert!(matches!(retried, Reply::Done { .. }), "{retried:?}");
 
-        let other = Target {
-            host: "other".into(),
-            ..target()
-        };
+        let other = edit(target(), |t| *ssh_parts(t).1 = "other".into());
         let missing = hub.launch(&other, "exit 127", None, &quick).await;
         assert!(
             matches!(
@@ -1094,10 +1287,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::with_ssh(local_ssh(dir.path())).with_max_agents(2);
         let command = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
-        let host = |h: &str| Target {
-            host: h.into(),
-            ..target()
-        };
+        let host = |h: &str| edit(target(), |t| *ssh_parts(t).1 = h.into());
         let exec = |h: &str| {
             ClientRequest::Exec(ExecRequest {
                 target: host(h),
@@ -1147,10 +1337,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::with_ssh(local_ssh(dir.path()));
         let command = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
-        let other_host = Target {
-            host: "web2".into(),
-            ..root('a')
-        };
+        let other_host = edit(root('a'), |t| *ssh_parts(t).1 = "web2".into());
         let exec = |t: Target| {
             ClientRequest::Exec(ExecRequest {
                 target: t,
@@ -1183,7 +1370,7 @@ mod tests {
         assert!(!superseded_by(&root('a'), &root('a')));
         assert!(!superseded_by(&target(), &root('b')));
         let mut flagged = root('a');
-        flagged.ssh_args = vec!["-oSetEnv=X=1".into()];
+        *ssh_parts(&mut flagged).2 = vec!["-oSetEnv=X=1".into()];
         assert!(!superseded_by(&flagged, &root('b')));
     }
 
@@ -1238,10 +1425,7 @@ mod tests {
     async fn agents_end_after_their_lifetime_or_when_idle() {
         let dir = tempfile::tempdir().unwrap();
         let command = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
-        let host = |h: &str| Target {
-            host: h.into(),
-            ..target()
-        };
+        let host = |h: &str| edit(target(), |t| *ssh_parts(t).1 = h.into());
         let exec = |h: &str| {
             ClientRequest::Exec(ExecRequest {
                 target: host(h),
@@ -1442,10 +1626,7 @@ mod tests {
     #[tokio::test]
     async fn reset_drops_agents_and_failures_for_the_host_only() {
         let hub = Hub::new();
-        let other = Target {
-            host: "web2".into(),
-            ..target()
-        };
+        let other = edit(target(), |t| *ssh_parts(t).1 = "web2".into());
         hub.remember_failure(&target(), ErrorCode::BecomeIncorrect);
         hub.remember_failure(&other, ErrorCode::BecomeIncorrect);
         hub.reset("/tmp/cp", "web1");
@@ -1462,14 +1643,10 @@ mod tests {
         let hub = Hub::with_ssh(local_ssh(dir.path()));
         let stage0 = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
         let opts = AgentOptions::default();
-        let with_env = Target {
-            ssh_args: vec!["-o".into(), "SetEnv=LC_X=1".into()],
-            ..target()
-        };
-        let other = Target {
-            host: "web2".into(),
-            ..target()
-        };
+        let with_env = edit(target(), |t| {
+            *ssh_parts(t).2 = vec!["-o".into(), "SetEnv=LC_X=1".into()]
+        });
+        let other = edit(target(), |t| *ssh_parts(t).1 = "web2".into());
         let launch = |t: Target| {
             let (hub, stage0, opts) = (&hub, &stage0, &opts);
             async move {

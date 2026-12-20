@@ -54,6 +54,7 @@ pub enum ErrorCode {
     LaunchFailedEarlier,
     BecomeIncorrect,
     BecomeMissing,
+    BecomeUnclear,
     AgentLost,
     AgentRetired,
     Busy,

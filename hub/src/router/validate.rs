@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::request::Target;
+use super::request::{Container, Target, Via};
 
 pub const MAX_STDIN: usize = 64 * 1024 * 1024;
 pub(super) const MAX_PATH: usize = 4096;
@@ -24,15 +24,26 @@ pub(super) fn check_host(host: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn usable_executable(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= MAX_PATH
+        && !path.contains('\0')
+        && (path.starts_with('/') || !path.contains('/'))
+}
+
 pub(super) fn check_ssh(ssh: &str) -> Result<(), String> {
-    let usable = !ssh.is_empty()
-        && ssh.len() <= MAX_PATH
-        && !ssh.contains('\0')
-        && (ssh.starts_with('/') || !ssh.contains('/'));
-    if usable {
+    if usable_executable(ssh) {
         Ok(())
     } else {
         Err("ssh executable must be an absolute path or a bare command name".into())
+    }
+}
+
+fn check_executable(path: &str) -> Result<(), String> {
+    if usable_executable(path) {
+        Ok(())
+    } else {
+        Err("the container engine must be an absolute path or a bare command name".into())
     }
 }
 
@@ -51,14 +62,25 @@ pub(super) fn check_ssh_args(args: &[String]) -> Result<(), String> {
 }
 
 pub fn check_target(target: &Target) -> Result<(), String> {
-    let cp = &target.control_path;
-    if !cp.starts_with('/') || cp.len() > MAX_CONTROL_PATH || !printable(cp) {
-        return Err(format!(
-            "control_path must be an absolute path of at most {MAX_CONTROL_PATH} bytes"
-        ));
+    match &target.via {
+        Via::Ssh {
+            control_path,
+            host,
+            ssh_args,
+        } => {
+            if !control_path.starts_with('/')
+                || control_path.len() > MAX_CONTROL_PATH
+                || !printable(control_path)
+            {
+                return Err(format!(
+                    "control_path must be an absolute path of at most {MAX_CONTROL_PATH} bytes"
+                ));
+            }
+            check_host(host)?;
+            check_ssh_args(ssh_args)?;
+        }
+        Via::Container(c) => check_container(c)?,
     }
-    check_host(&target.host)?;
-    check_ssh_args(&target.ssh_args)?;
     if let Some(user) = &target.become_user {
         check_user(user)?;
     }
@@ -75,6 +97,34 @@ pub fn check_target(target: &Target) -> Result<(), String> {
             return Err("become_user needs a become_key".into());
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn check_container(c: &Container) -> Result<(), String> {
+    check_executable(&c.executable)?;
+    check_host(&c.name).map_err(|_| "invalid container name".to_string())?;
+    check_ssh_args(&c.engine_args)
+        .map_err(|_| "too many or too long engine arguments".to_string())?;
+    if let Some(user) = &c.user {
+        check_user(user)?;
+    }
+    let bytes: usize = c.env.iter().map(|(k, v)| k.len() + v.len()).sum();
+    if c.env.len() > MAX_ENV
+        || bytes > MAX_ENV_BYTES
+        || c.env
+            .iter()
+            .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
+    {
+        return Err("invalid container env".into());
+    }
+    if let Some(dir) = &c.workdir {
+        if dir.is_empty() || dir.len() > MAX_PATH || dir.contains('\0') {
+            return Err("invalid workdir".into());
+        }
+    }
+    if c.shell.is_empty() || c.shell.len() > MAX_PATH || c.shell.contains('\0') {
+        return Err("invalid shell".into());
     }
     Ok(())
 }
@@ -149,7 +199,8 @@ pub(super) fn check_remote_path(path: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::router::ExecRequest;
-    use crate::router::tests::{root, target};
+    use crate::router::tests::{container, root, ssh_parts, target};
+    use crate::router::{Container, Engine, Via};
 
     #[test]
     fn a_script_needs_python_an_absolute_path_and_no_stdin() {
@@ -181,13 +232,36 @@ mod tests {
             f(&mut t);
             check_target(&t).is_err()
         };
-        assert!(bad(|t| t.control_path = "relative".into()));
-        assert!(bad(|t| t.control_path = format!("/{}", "x".repeat(200))));
-        assert!(bad(|t| t.host = "-oProxyCommand=x".into()));
-        assert!(bad(|t| t.host = "a b".into()));
-        assert!(bad(|t| t.host = String::new()));
+        assert!(bad(|t| *ssh_parts(t).0 = "relative".into()));
+        assert!(bad(|t| *ssh_parts(t).0 = format!("/{}", "x".repeat(200))));
+        assert!(bad(|t| *ssh_parts(t).1 = "-oProxyCommand=x".into()));
+        assert!(bad(|t| *ssh_parts(t).1 = "a b".into()));
+        assert!(bad(|t| *ssh_parts(t).1 = String::new()));
         assert!(bad(|t| t.become_user = Some("ro\not".into())));
         assert!(check_target(&root('a')).is_ok());
+        let in_container = |f: fn(&mut Container)| {
+            let mut c = container(Engine::Docker);
+            f(&mut c);
+            check_target(&Target {
+                via: Via::Container(c),
+                ..target()
+            })
+            .is_ok()
+        };
+        assert!(in_container(|_| {}));
+        assert!(!in_container(|c| c.executable = "bin/docker".into()));
+        assert!(!in_container(|c| c.name = "-d".into()));
+        assert!(!in_container(|c| c.name = "a b".into()));
+        assert!(!in_container(|c| c.user = Some(String::new())));
+        assert!(!in_container(|c| {
+            c.env.insert("A=B".into(), "x".into());
+        }));
+        assert!(!in_container(|c| {
+            c.env.insert("A".into(), "\0".into());
+        }));
+        assert!(!in_container(|c| c.workdir = Some(String::new())));
+        assert!(!in_container(|c| c.shell = String::new()));
+        assert!(!in_container(|c| c.engine_args = vec!["x".into(); 200]));
         assert!(bad(|t| t.become_user = Some("root".into())));
         assert!(bad(|t| t.become_key = Some("a".repeat(64))));
         let mut t = root('a');
