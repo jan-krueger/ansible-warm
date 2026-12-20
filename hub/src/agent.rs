@@ -1229,7 +1229,7 @@ mod tests {
     async fn handshake_reports_the_agent() {
         let agent = start().await;
         assert_eq!(agent.hello.proto, PROTO);
-        assert_eq!(agent.hello.agent_version, "0.1.0");
+        assert_eq!(agent.hello.agent_version, "0.2.0");
         assert_eq!(agent.hello.uid, rustix::process::geteuid().as_raw());
         if cfg!(target_os = "linux") {
             assert!(!agent.hello.dumpable);

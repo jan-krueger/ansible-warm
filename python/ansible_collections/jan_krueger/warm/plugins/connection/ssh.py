@@ -165,7 +165,7 @@ _register_options(__name__)
 
 display = Display()
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HUB = "ansible-warm-hub"
 PROTO = 1
 HELLO = 1
