@@ -28,7 +28,7 @@ known in `compare.py`.
 
 ```sh
 lab/lab.sh up && lab/lab.sh build-hub
-tests/differential/matrix.sh                 # 2.12 2.16 2.19 devel
+tests/differential/matrix.sh                 # 2.12 2.16 lab 2.20 devel
 tests/differential/matrix.sh 2.16            # one version
 ```
 

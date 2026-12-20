@@ -51,12 +51,8 @@ plugin() {
 
 differential() {
   step "lab hub build" lab/lab.sh build-hub
-  local versions=() version
-  for version in "${ansibles[@]}"; do
-    [ "$version" = lab ] && versions+=(2.19) || versions+=("$version")
-  done
   echo "-- differential suite"
-  tests/differential/matrix.sh "${versions[@]}" || failed+=("differential suite")
+  tests/differential/matrix.sh "${ansibles[@]}" || failed+=("differential suite")
 }
 
 for stage in "${stages[@]}"; do
