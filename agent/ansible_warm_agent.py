@@ -548,9 +548,9 @@ class ModuleCache:
         self.files.append(path)
         return path
 
-    def prepare(self, raw):
+    def prepare(self, raw, digest=None):
         self.ensure(raw)
-        digest = sha256(raw)
+        digest = bytes.fromhex(digest) if digest else sha256(raw)
         if not self.matches(raw, digest):
             return None
         return self.zip_path(raw, digest)
@@ -586,6 +586,7 @@ class Agent:
         self.shell_env = None
         self.blobs = {}
         self.blob_bytes = 0
+        self.zips = {}
         self.audit = False
 
     def handshake(self, dumpable):
@@ -698,10 +699,10 @@ class Agent:
         if request_started is not None:
             timing["receive"] = elapsed_ms(request_started)
         started = time.monotonic()
-        raw = None
+        raw = digest = None
         if spec is not None:
             try:
-                stdin, raw = self.rebuild(spec, stdin)
+                stdin, raw, digest = self.rebuild(spec, stdin)
             except DedupMismatch:
                 self.blobs.clear()
                 self.blob_bytes = 0
@@ -726,15 +727,15 @@ class Agent:
             raw, reason = None, "cannot read %s" % script
         elif not payload.startswith(b"#!"):
             raw, reason = None, "not an AnsiballZ payload"
-        elif raw is None or not valid_zip(raw):
-            raw = extract_zip(payload)
+        elif raw is None or not self.valid_zip(raw, digest):
+            raw, digest = extract_zip(payload), None
             if raw is None:
                 reason = "not an AnsiballZ payload"
         if raw is not None:
             try:
                 rc, out, err, mode = self.run_payload(payload, raw, timing, executable, python, env, cmd,
                                                       header.get("become") is True, script,
-                                                      (term,) if script is not None and tty else None)
+                                                      (term,) if script is not None and tty else None, digest)
             except NotStarted as e:
                 raw, reason = None, "warm setup failed: %s" % e
                 self.log("exec %s" % reason)
@@ -759,7 +760,17 @@ class Agent:
             result["reason"] = reason
         self.ch.send_json(RESULT, request, result)
 
+    def valid_zip(self, raw, digest):
+        if digest is None:
+            return valid_zip(raw)
+        if digest not in self.zips:
+            if len(self.zips) >= VERDICTS:
+                self.zips.clear()
+            self.zips[digest] = valid_zip(raw)
+        return self.zips[digest]
+
     def rebuild(self, spec, data):
+        digest = None
         try:
             view = memoryview(data)
             pos = int(spec["prefix"])
@@ -786,6 +797,8 @@ class Agent:
                     if blob is None:
                         raise DedupMismatch("unknown blob")
                     parts.append(blob)
+                    if len(spec["parts"]) == 1:
+                        digest = part[1]
                 else:
                     raise DedupMismatch("unknown part")
             suffix = bytes(view[pos:])
@@ -798,20 +811,21 @@ class Agent:
         if keep is not None and keep not in self.blobs:
             if hashlib.sha256(raw).hexdigest() != keep:
                 raise DedupMismatch("zip hash mismatch")
+            digest = keep
             if self.blob_bytes + len(raw) <= BLOB_LIMIT:
                 self.blobs[keep] = raw
                 self.blob_bytes += len(raw)
         payload = prefix + base64.b64encode(raw) + suffix
         if hashlib.sha256(payload).hexdigest() != spec.get("sha256"):
             raise DedupMismatch("payload hash mismatch")
-        return payload, raw
+        return payload, raw, digest
 
     def run_payload(self, payload, raw, timing, executable="/bin/sh", python=None, env=None, cmd=None, become=False,
-                    script=None, tty=None):
+                    script=None, tty=None, digest=None):
         started = time.monotonic()
         fds = []
         try:
-            zip_path = self.cache.prepare(raw)
+            zip_path = self.cache.prepare(raw, digest)
             if not self.watching_modules:
                 self.host.watch(module_dirs())
                 self.watching_modules = True

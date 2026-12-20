@@ -352,7 +352,7 @@ class PayloadTests(unittest.TestCase):
         good = build_custom("print('hi')\n")
         broken = build_payload("v1") + b"def (:\n"
 
-        def full_disk(raw):
+        def full_disk(raw, digest=None):
             raise OSError(28, "No space left on device")
 
         for payload, patch, reason in ((good, full_disk, "warm setup failed: OSError"),
@@ -698,10 +698,20 @@ class RebuildTests(unittest.TestCase):
         shutil.rmtree(self.workdir, ignore_errors=True)
 
     def test_rebuilds_and_then_accepts_references(self):
-        self.assertEqual(self.agent.rebuild(self.spec, self.data), (self.payload, self.raw))
+        self.assertEqual(self.agent.rebuild(self.spec, self.data)[:2], (self.payload, self.raw))
         spec = dict(self.spec, parts=[["r", sha(self.raw)]])
         spec.pop("keep")
-        self.assertEqual(self.agent.rebuild(spec, b"head line\n\ntail"), (self.payload, self.raw))
+        self.assertEqual(self.agent.rebuild(spec, b"head line\n\ntail")[:2], (self.payload, self.raw))
+
+    def test_the_zip_digest_is_known_only_when_it_was_checked(self):
+        self.assertEqual(self.agent.rebuild(self.spec, self.data)[2], sha(self.raw))
+        self.assertIsNone(self.agent.rebuild(self.spec, self.data)[2])
+        spec = dict(self.spec, parts=[["r", sha(self.raw)]])
+        spec.pop("keep")
+        self.assertEqual(self.agent.rebuild(spec, b"head line\n\ntail")[2], sha(self.raw))
+        spec = dict(self.spec, parts=[["i", 12], ["r", sha(self.raw[12:])]])
+        spec.pop("keep")
+        self.assertIsNone(self.agent.rebuild(spec, b"head line\n" + self.raw[:12] + b"\ntail")[2])
 
     def test_tampered_data_is_refused(self):
         bad = bytearray(self.data)
