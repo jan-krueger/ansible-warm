@@ -19,7 +19,7 @@ pub fn init_from_env() {
     let _ = LEVEL.set(level);
 }
 
-pub fn enabled(level: Level) -> bool {
+fn enabled(level: Level) -> bool {
     level <= *LEVEL.get().unwrap_or(&Level::Error)
 }
 

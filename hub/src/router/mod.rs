@@ -65,10 +65,10 @@ impl Reply {
 
 type Slot = Arc<AsyncMutex<Option<Agent>>>;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Hub {
     agents: Mutex<HashMap<Target, Slot>>,
-    failed: Mutex<HashMap<Target, ErrorCode>>,
+    become_failures: Mutex<HashMap<Target, ErrorCode>>,
     failed_launches: Mutex<std::collections::HashSet<(Target, String)>>,
     resolved: Mutex<ResolveCache>,
     ssh: Option<OsString>,
@@ -78,14 +78,24 @@ pub struct Hub {
     agent_lifetime: Duration,
 }
 
+impl Default for Hub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Hub {
     pub fn new() -> Self {
         Self {
+            agents: Mutex::default(),
+            become_failures: Mutex::default(),
+            failed_launches: Mutex::default(),
+            resolved: Mutex::default(),
+            ssh: None,
             become_salt: random_salt(),
             max_agents: agent_cap(),
             agent_idle: AGENT_IDLE,
             agent_lifetime: AGENT_LIFETIME,
-            ..Self::default()
         }
     }
 
@@ -125,17 +135,23 @@ impl Hub {
     }
 
     fn remembered_failure(&self, target: &Target) -> Option<ErrorCode> {
-        let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        let failed = self
+            .become_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         failed.get(target).copied()
     }
 
     fn remember_failure(&self, target: &Target, code: ErrorCode) {
-        let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut failed = self
+            .become_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         failed.insert(target.clone(), code);
     }
 
     fn forget_become_failures(&self, became: &Target) {
-        self.failed
+        self.become_failures
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|t, _| t.control_path != became.control_path || t.host != became.host);
@@ -276,7 +292,7 @@ impl Hub {
             agents.retain(|t, _| !matches(t));
             before - agents.len()
         };
-        self.failed
+        self.become_failures
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|t, _| !matches(t));
@@ -287,7 +303,7 @@ impl Hub {
         Reply::ok(json!({ "dropped": dropped }))
     }
 
-    fn agent(&self, target: &Target) -> Result<OwnedMutexGuard<Option<Agent>>, Reply> {
+    fn lock_slot(&self, target: &Target) -> Result<OwnedMutexGuard<Option<Agent>>, Reply> {
         if let Some(code) = self.remembered_failure(target) {
             return Err(remembered(code));
         }
@@ -300,7 +316,7 @@ impl Hub {
     }
 
     fn checkout(&self, target: &Target) -> Result<OwnedMutexGuard<Option<Agent>>, Reply> {
-        let mut guard = self.agent(target)?;
+        let mut guard = self.lock_slot(target)?;
         if live(&mut guard, self.agent_lifetime).is_none() {
             return Err(need_launch());
         }
@@ -398,7 +414,16 @@ impl Hub {
                 log_info!("agent for {} not started this time: {e}", target.host);
                 Reply::failed(ErrorCode::BootstrapFailed, e.to_string())
             }
-            Err(e) => {
+            Err(
+                e @ (AgentError::Bootstrap(_)
+                | AgentError::Handshake(_)
+                | AgentError::Protocol(_)
+                | AgentError::Frame(_)
+                | AgentError::Json(_)
+                | AgentError::Remote { .. }
+                | AgentError::Broken
+                | AgentError::Gone),
+            ) => {
                 log_info!("agent for {} not started: {e}", target.host);
                 self.remember_launch_failure(target, launch.failure_key);
                 Reply::failed(ErrorCode::BootstrapFailed, e.to_string())

@@ -56,14 +56,6 @@ pub fn authorized(peer_uid: u32, own_uid: u32) -> bool {
     peer_uid == own_uid
 }
 
-pub async fn serve(
-    listener: UnixListener,
-    cfg: Config,
-    shutdown: impl Future<Output = ()>,
-) -> Stop {
-    serve_with(listener, cfg, Arc::new(Hub::new()), shutdown).await
-}
-
 pub async fn serve_with(
     listener: UnixListener,
     cfg: Config,
