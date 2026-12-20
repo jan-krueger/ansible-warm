@@ -303,6 +303,13 @@ def _split_script(shell, cmd):
     return env or None, python, script
 
 
+def _limit(limits, name, default):
+    value = limits.get(name, default)
+    if type(value) is not int or value <= 0:
+        raise ValueError("the %s limit is %r" % (name, value))
+    return value
+
+
 class HubClient:
     def __init__(self, path):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -319,20 +326,35 @@ class HubClient:
         self.broken = False
         self.interrupted = False
         self.next_id = 1
-        self.data_limit = 1024 * 1024
+        try:
+            self._hello()
+        except BaseException:
+            self.close()
+            raise
+
+    def _hello(self):
         self._send(HELLO, 0, self._json({"proto": PROTO, "client": "ansible-warm-plugin", "version": VERSION}))
         self.file.flush()
         kind, _, body = self._recv()
-        if kind != HELLO:
-            raise HubError("protocol", "hub did not answer HELLO")
-        hello = self._load(body)
-        if hello.get("proto") != PROTO:
-            raise HubError("unsupported", "hub speaks protocol %r" % hello.get("proto"))
-        limits = hello.get("limits", {})
-        self.data_limit = int(limits.get("data", self.data_limit))
-        self.json_limit = int(limits.get("json", 64 * 1024))
-        self.stdin_limit = int(limits.get("stdin", 64 * 1024 * 1024))
-        self.become_salt = hello.get("become_salt")
+        try:
+            hello = self._load(body)
+            if kind == ERROR:
+                raise HubError(str(hello.get("code", "bad_hello")), str(hello.get("message", "")))
+            if kind != HELLO:
+                raise HubError("bad_hello", "hub did not answer HELLO")
+            if hello.get("proto") != PROTO:
+                raise HubError("unsupported", "hub speaks protocol %r" % hello.get("proto"))
+            limits = hello.get("limits", {})
+            if not isinstance(limits, dict):
+                raise ValueError("limits are not an object")
+            self.data_limit = _limit(limits, "data", 1024 * 1024)
+            self.json_limit = _limit(limits, "json", 64 * 1024)
+            self.stdin_limit = _limit(limits, "stdin", 64 * 1024 * 1024)
+            self.become_salt = hello.get("become_salt")
+            if self.become_salt is not None:
+                bytes.fromhex(self.become_salt)
+        except (ValueError, TypeError) as e:
+            raise HubError("bad_hello", "the hub's HELLO is malformed: %s" % e)
 
     @staticmethod
     def _json(value):
@@ -340,7 +362,10 @@ class HubClient:
 
     @staticmethod
     def _load(body):
-        return json.loads(body.decode())
+        value = json.loads(body.decode())
+        if not isinstance(value, dict):
+            raise ValueError("the hub sent %s instead of an object" % type(value).__name__)
+        return value
 
     def _send(self, kind, request, body=b""):
         self.file.write(struct.pack(">IBI", len(body) + 5, kind, request) + body)
@@ -387,7 +412,10 @@ class HubClient:
             self.interrupted = True
             raise
         if kind == ERROR:
-            raise HubError(body.get("code", "protocol"), body.get("message", ""))
+            raise HubError(str(body.get("code", "protocol")), str(body.get("message", "")))
+        if header.get("op") == "exec" and type(body.get("rc")) is not int:
+            self.broken = True
+            raise HubError("lost", "the hub answered the command without a status")
         return body, out, err
 
     def _answer(self, request):
@@ -581,7 +609,7 @@ class Connection(ConnectionBase):
                 self._warm_hub = HubClient(path)
                 return self._warm_hub
             except (OSError, HubError) as e:
-                if getattr(e, "code", None) == "untrusted":
+                if getattr(e, "code", None) in ("untrusted", "unsupported", "bad_hello"):
                     display.warning("ansible-warm: not using the hub, %s; using plain ssh" % e)
                     break
                 if not start:

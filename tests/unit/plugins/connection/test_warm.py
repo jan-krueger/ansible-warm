@@ -48,10 +48,11 @@ def read_frame(conn):
 
 
 class FakeHub:
-    def __init__(self, behaviour, limits=None):
+    def __init__(self, behaviour, limits=None, hello=None, path=None):
         self.limits = limits or {"data": 65536}
+        self.hello = hello or frame(warm.HELLO, 0, json.dumps({"proto": warm.PROTO, "limits": self.limits}).encode())
         self.dir = tempfile.mkdtemp()
-        self.path = os.path.join(self.dir, "hub.sock")
+        self.path = path or os.path.join(self.dir, "hub.sock")
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.server.bind(self.path)
         self.server.listen(1)
@@ -64,7 +65,7 @@ class FakeHub:
         with conn:
             read_frame(conn)
             try:
-                conn.sendall(frame(warm.HELLO, 0, json.dumps({"proto": warm.PROTO, "limits": self.limits}).encode()))
+                conn.sendall(self.hello)
             except BrokenPipeError:
                 return
             received = read_frame(conn)
@@ -96,6 +97,18 @@ def answer_error(conn, request):
 
 def answer_other_request(conn, request):
     conn.sendall(frame(warm.RESULT, request + 7, b"{}"))
+
+
+def answer(body):
+    def send(conn, request):
+        conn.sendall(frame(warm.RESULT, request, body))
+    return send
+
+
+def hello(body, kind=None):
+    if not isinstance(body, bytes):
+        body = json.dumps(body).encode()
+    return frame(warm.HELLO if kind is None else kind, 0, body)
 
 
 OPTION_CHECK = r"""
@@ -219,6 +232,52 @@ class HubClientTests(unittest.TestCase):
             e, client = self.call(hang_up, {"op": op})
             self.assertEqual(e.code, "unavailable", op)
             self.assertTrue(client.broken)
+
+    def test_a_command_answered_without_a_status_is_lost_not_rerun(self):
+        for body in (b'{"mode": "warm"}', b'{"rc": "0"}', b'{"rc": true}', b"[0]", b"not json"):
+            e, client = self.call(answer(body), {"op": "exec", "cmd": "true"})
+            self.assertEqual(e.code, "lost", body)
+            self.assertTrue(client.broken)
+
+    def test_a_malformed_answer_to_other_operations_is_only_unavailable(self):
+        e, client = self.call(answer(b"[]"), {"op": "put"})
+        self.assertEqual(e.code, "unavailable")
+        self.assertTrue(client.broken)
+
+    def test_a_status_is_only_required_for_commands(self):
+        hub = FakeHub(answer(b'{"ok": true}'))
+        self.addCleanup(hub.close)
+        client = warm.HubClient(hub.path)
+        self.addCleanup(client.close)
+        self.assertEqual(client.call({"op": "put"}, b"")[0], {"ok": True})
+
+    def test_a_malformed_hello_closes_the_socket_with_a_clear_code(self):
+        proto = warm.PROTO
+        cases = {
+            "bad_hello": [
+                hello(b"not json"),
+                hello([proto]),
+                hello({"proto": proto, "limits": [1]}),
+                hello({"proto": proto, "limits": {"data": 0}}),
+                hello({"proto": proto, "limits": {"json": "65536"}}),
+                hello({"proto": proto, "become_salt": "zz"}),
+                hello({"proto": proto, "become_salt": 7}),
+                hello({"proto": proto}, kind=warm.STDOUT),
+            ],
+            "unsupported": [
+                hello({"proto": proto + 1}),
+                hello({"code": "unsupported", "message": "protocol 1 is not supported"}, kind=warm.ERROR),
+            ],
+        }
+        for code, hellos in cases.items():
+            for body in hellos:
+                hub = FakeHub(answer_error, hello=body)
+                try:
+                    with self.assertRaises(warm.HubError) as caught:
+                        warm.HubClient(hub.path)
+                    self.assertEqual(caught.exception.code, code, body)
+                finally:
+                    hub.close()
 
     def test_hub_errors_pass_through_and_keep_the_client(self):
         e, client = self.call(answer_error, {"op": "exec", "cmd": "true"})
@@ -592,6 +651,30 @@ class HubStartTests(unittest.TestCase):
             warm.display.warning = original
         self.assertEqual(len(warnings), 1)
         self.assertIn("status 1: ansible-warm-hub[1] Error: cannot listen: ?[31mboom", warnings[0])
+
+
+    def test_a_hub_that_answers_wrongly_is_not_replaced_by_a_second_one(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        started = os.path.join(base, "started")
+        hub_program = os.path.join(base, "fake-hub")
+        with open(hub_program, "w") as f:
+            f.write("#!/bin/sh\ntouch %s\nsleep 30\n" % started)
+        os.chmod(hub_program, 0o700)
+        hub = FakeHub(answer_error, hello=hello({"proto": warm.PROTO + 1}), path=os.path.join(base, "hub-4242.sock"))
+        self.addCleanup(hub.close)
+        warnings = []
+        original = warm.display.warning
+        warm.display.warning = warnings.append
+        try:
+            stub = self.stub(base, hub_program)
+            self.assertIsNone(warm.Connection._warm_client(stub))
+        finally:
+            warm.display.warning = original
+        self.assertTrue(stub._warm_hub_failed)
+        self.assertFalse(os.path.exists(started))
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("hub speaks protocol", warnings[0])
 
 
 class InterruptedCallTests(unittest.TestCase):
