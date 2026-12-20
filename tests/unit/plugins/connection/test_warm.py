@@ -203,6 +203,21 @@ class SessionErrorTests(unittest.TestCase):
                                  raises(lambda: vanilla._handle_error(0, b"ssh", (255, out, err), False, "web1")))
 
 
+class ErrorCodeTests(unittest.TestCase):
+    def test_the_plugin_knows_every_error_code_the_hub_sends(self):
+        root = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")
+        with open(os.path.join(root, "hub", "src", "messages.rs")) as f:
+            body = re.search(r"pub enum ErrorCode \{(.*?)\}", f.read(), re.S).group(1)
+        names = re.findall(r"^\s*([A-Z][A-Za-z]*),", body, re.M)
+        codes = {re.sub(r"(?<!^)([A-Z])", r"_\1", name).lower() for name in names}
+        self.assertEqual(codes, warm.HUB_ERRORS)
+
+    def test_an_unknown_code_from_the_hub_counts_as_a_protocol_error(self):
+        self.assertEqual(warm._hub_error({"code": "something_new", "message": "x"}).code, "protocol")
+        self.assertEqual(warm._hub_error({"code": ["need_launch"]}).code, "protocol")
+        self.assertEqual(warm._hub_error({"code": "need_launch"}).code, "need_launch")
+
+
 class LogFormatTests(unittest.TestCase):
     def test_the_lines_the_test_scripts_look_for_match_what_the_plugin_logs(self):
         root = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")

@@ -178,6 +178,11 @@ STDERR = 6
 RESULT = 7
 ERROR = 8
 HUB_START_WAIT = 3.0
+HUB_ERRORS = frozenset((
+    "unsupported", "invalid_request", "need_launch", "no_master", "bootstrap_failed", "launch_failed_earlier",
+    "become_incorrect", "become_missing", "agent_lost", "agent_retired", "busy", "failed", "resolve_failed",
+    "protocol",
+))
 LOG_AGENT = "ansible-warm: agent for %s as %s (python %s) in %s"
 LOG_SHELL_SPEED = "ansible-warm: module ran in the shell at vanilla speed: %s"
 LOG_PLAIN = "ansible-warm: %s via plain ssh (%s) total=%s"
@@ -306,6 +311,11 @@ def _split_script(shell, cmd):
     return env or None, python, script
 
 
+def _hub_error(body):
+    code = body.get("code")
+    return HubError(code if isinstance(code, str) and code in HUB_ERRORS else "protocol", str(body.get("message", "")))
+
+
 def _limit(limits, name, default):
     value = limits.get(name, default)
     if type(value) is not int or value <= 0:
@@ -342,7 +352,7 @@ class HubClient:
         try:
             hello = self._load(body)
             if kind == ERROR:
-                raise HubError(str(hello.get("code", "bad_hello")), str(hello.get("message", "")))
+                raise _hub_error(hello)
             if kind != HELLO:
                 raise HubError("bad_hello", "hub did not answer HELLO")
             if hello.get("proto") != PROTO:
@@ -415,7 +425,7 @@ class HubClient:
             self.interrupted = True
             raise
         if kind == ERROR:
-            raise HubError(str(body.get("code", "protocol")), str(body.get("message", "")))
+            raise _hub_error(body)
         if header.get("op") == "exec" and type(body.get("rc")) is not int:
             self.broken = True
             raise HubError("lost", "the hub answered the command without a status")
