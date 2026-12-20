@@ -373,13 +373,13 @@ class PayloadTests(unittest.TestCase):
     def test_a_dedup_mismatch_is_refused_and_forgets_every_blob(self):
         payload = build_payload("v1")
         self.exec_op(*self.dedup_request(payload))
-        self.assertTrue(self.agent.blobs)
+        self.assertTrue(len(self.agent.blobs))
         header, data = self.dedup_request(payload, known=True)
         header["dedup"]["sha256"] = "0" * 64
         with self.assertRaises(agent_mod.DedupMismatch) as caught:
             self.exec_op(header, data)
         self.assertEqual(caught.exception.code, "dedup_mismatch")
-        self.assertEqual((self.agent.blobs, self.agent.blob_bytes), ({}, 0))
+        self.assertEqual((len(self.agent.blobs), self.agent.blobs.size), (0, 0))
         with self.assertRaises(agent_mod.DedupMismatch):
             self.exec_op(*self.dedup_request(payload, known=True))
 

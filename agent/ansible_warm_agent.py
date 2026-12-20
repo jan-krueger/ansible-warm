@@ -576,6 +576,30 @@ class ModuleCache:
         return "warm"
 
 
+class BlobStore:
+    def __init__(self, limit=BLOB_LIMIT):
+        self.limit = limit
+        self.clear()
+
+    def clear(self):
+        self.blobs = {}
+        self.size = 0
+
+    def __len__(self):
+        return len(self.blobs)
+
+    def __contains__(self, digest):
+        return digest in self.blobs
+
+    def get(self, digest):
+        return self.blobs.get(digest)
+
+    def add(self, digest, blob):
+        if digest not in self.blobs and self.size + len(blob) <= self.limit:
+            self.blobs[digest] = blob
+            self.size += len(blob)
+
+
 class Agent:
     def __init__(self, channel, workdir):
         self.ch = channel
@@ -584,8 +608,7 @@ class Agent:
         self.host = HostState()
         self.watching_modules = False
         self.shell_env = None
-        self.blobs = {}
-        self.blob_bytes = 0
+        self.blobs = BlobStore()
         self.zips = {}
         self.audit = False
 
@@ -705,7 +728,6 @@ class Agent:
                 stdin, raw, digest = self.rebuild(spec, stdin)
             except DedupMismatch:
                 self.blobs.clear()
-                self.blob_bytes = 0
                 raise
             timing["rebuild"] = elapsed_ms(started)
         executable = header.get("executable") or "/bin/sh"
@@ -713,24 +735,8 @@ class Agent:
             raise OpError("executable must be an absolute path")
         if not runnable(executable):
             raise OpError("cannot run %s" % executable)
-        reason = None
-        payload = stdin
-        if script is not None:
-            payload = read_script(script)
-        if not isinstance(python, str):
-            raw = None
-        elif not same_interpreter(python, sys.executable):
-            raw, reason = None, "interpreter %s, the agent runs %s" % (python, sys.executable)
-        elif startup_env(env):
-            raw, reason = None, "%s needs a fresh interpreter" % startup_env(env)[0]
-        elif payload is None:
-            raw, reason = None, "cannot read %s" % script
-        elif not payload.startswith(b"#!"):
-            raw, reason = None, "not an AnsiballZ payload"
-        elif raw is None or not self.valid_zip(raw, digest):
-            raw, digest = extract_zip(payload), None
-            if raw is None:
-                reason = "not an AnsiballZ payload"
+        payload = stdin if script is None else read_script(script)
+        raw, digest, reason = self.warm_zip(payload, raw, digest, python, env, script)
         if raw is not None:
             try:
                 rc, out, err, mode = self.run_payload(payload, raw, timing, executable, python, env, cmd,
@@ -760,6 +766,22 @@ class Agent:
             result["reason"] = reason
         self.ch.send_json(RESULT, request, result)
 
+    def warm_zip(self, payload, raw, digest, python, env, script):
+        if not isinstance(python, str):
+            return None, None, None
+        if not same_interpreter(python, sys.executable):
+            return None, None, "interpreter %s, the agent runs %s" % (python, sys.executable)
+        if startup_env(env):
+            return None, None, "%s needs a fresh interpreter" % startup_env(env)[0]
+        if payload is None:
+            return None, None, "cannot read %s" % script
+        if not payload.startswith(b"#!"):
+            return None, None, "not an AnsiballZ payload"
+        if raw is None or not self.valid_zip(raw, digest):
+            raw = extract_zip(payload)
+            return raw, None, None if raw is not None else "not an AnsiballZ payload"
+        return raw, digest, None
+
     def valid_zip(self, raw, digest):
         if digest is None:
             return valid_zip(raw)
@@ -788,9 +810,7 @@ class Agent:
                     pos += n
                     if hashlib.sha256(blob).hexdigest() != part[1]:
                         raise DedupMismatch("blob hash mismatch")
-                    if part[1] not in self.blobs and self.blob_bytes + n <= BLOB_LIMIT:
-                        self.blobs[part[1]] = blob
-                        self.blob_bytes += n
+                    self.blobs.add(part[1], blob)
                     parts.append(blob)
                 elif kind == "r":
                     blob = self.blobs.get(part[1])
@@ -812,9 +832,7 @@ class Agent:
             if hashlib.sha256(raw).hexdigest() != keep:
                 raise DedupMismatch("zip hash mismatch")
             digest = keep
-            if self.blob_bytes + len(raw) <= BLOB_LIMIT:
-                self.blobs[keep] = raw
-                self.blob_bytes += len(raw)
+            self.blobs.add(keep, raw)
         payload = prefix + base64.b64encode(raw) + suffix
         if hashlib.sha256(payload).hexdigest() != spec.get("sha256"):
             raise DedupMismatch("payload hash mismatch")
@@ -824,6 +842,7 @@ class Agent:
                     script=None, tty=None, digest=None):
         started = time.monotonic()
         fds = []
+        tty_name = None
         try:
             zip_path = self.cache.prepare(raw, digest)
             if not self.watching_modules:
@@ -841,7 +860,6 @@ class Agent:
                 tty_name = os.ttyname(slave)
             fds.extend(os.pipe())
             fds.extend(os.pipe() if tty is not None else (-1, -1))
-            out_r, out_w, err_r, err_w, mode_r, mode_w, status_r, status_w = fds
             sys.stdout.flush()
             sys.stderr.flush()
             mask = block_stop_signals()
@@ -856,98 +874,9 @@ class Agent:
                     os.close(fd)
             raise NotStarted("%s: %s" % (type(e).__name__, e))
         if pid == 0:
-            status = 70
-            try:
-                restore_signals()
-                set_signal_mask(mask)
-                reseed_random()
-                if env:
-                    os.environ.update(env)
-                os.close(out_r)
-                os.close(mode_r)
-                if tty is None:
-                    os.close(err_r)
-                    empty, writer = os.pipe()
-                    os.close(writer)
-                    os.dup2(empty, 0)
-                    os.dup2(out_w, 1)
-                    os.dup2(err_w, 2)
-                    os.close(empty)
-                    os.close(out_w)
-                    os.close(err_w)
-                else:
-                    if "SSH_CONNECTION" in os.environ:
-                        os.environ.setdefault("SSH_TTY", tty_name)
-                    if tty[0]:
-                        os.environ["TERM"] = tty[0]
-                    os.setsid()
-                    fd = os.open(tty_name, os.O_RDWR)
-                    for target in (0, 1, 2):
-                        os.dup2(fd, target)
-                    for extra in set((fd, out_w)) - set((0, 1, 2)):
-                        os.close(extra)
-                    os.close(status_r)
-                    if os.fork():
-                        os.close(mode_w)
-                        _, inner = os.waitpid(-1, 0)
-                        os.write(status_w, struct.pack("<i", inner))
-                        os._exit(0)
-                    os.close(status_w)
-                streams = child_stdio()
-                sys.stdin, sys.stdout, sys.stderr = streams
-                sys.__stdin__, sys.__stdout__, sys.__stderr__ = streams
-                mode = self.cache.prepare_child(zip_path)
-                os.write(mode_w, ("%s %.1f" % (mode, elapsed_ms(started))).encode())
-                os.close(mode_w)
-                sys.argv = [script or ""]
-                main = stdin_main() if script is None else script_main(script)
-                sys.modules["__main__"] = main
-                status = 0
-                interrupted = False
-                try:
-                    exec(code, main.__dict__)
-                except SystemExit as e:
-                    if e.code is None:
-                        status = 0
-                    elif isinstance(e.code, int):
-                        status = e.code
-                    else:
-                        sys.stderr.write("%s\n" % (e.code,))
-                        status = 1
-                except BaseException:
-                    kind, value, tb = sys.exc_info()
-                    tb = tb.tb_next or tb
-                    sys.excepthook(kind, value.with_traceback(tb), tb)
-                    status = 1
-                    interrupted = issubclass(kind, KeyboardInterrupt) and sys.version_info >= (3, 8)
-                if not finish_child():
-                    status = 120
-                if interrupted:
-                    signal.signal(signal.SIGINT, signal.SIG_DFL)
-                    os.kill(os.getpid(), signal.SIGINT)
-                    status = 128 + signal.SIGINT
-            except BaseException:
-                try:
-                    import traceback
-                    os.write(2, traceback.format_exc().encode())
-                except BaseException:
-                    pass
-                status = 70
-            os._exit(status & 0xFF)
+            self.exec_child(code, zip_path, fds, started, env, script, tty, tty_name, mask)
         set_signal_mask(mask)
-        os.close(out_w)
-        os.close(mode_w)
-        if tty is None:
-            os.close(err_w)
-            out, err, mode = drain([out_r, err_r, mode_r])
-            _, status = os.waitpid(pid, 0)
-        else:
-            os.close(status_w)
-            out, status = drain_tty(out_r, pid)
-            err, mode = b"", drain([mode_r])[0]
-            inner = drain([status_r])[0]
-            if len(inner) == 4:
-                status = struct.unpack("<i", inner)[0]
+        out, err, mode, status = collect_child(pid, fds, tty)
         timing["run"] = elapsed_ms(started)
         mode, _, prepared = mode.decode().partition(" ")
         try:
@@ -961,6 +890,87 @@ class Agent:
         if tty is not None:
             return rc, out + note.replace(b"\n", b"\r\n"), err, mode or "failed"
         return rc, out, err + note, mode or "failed"
+
+    def exec_child(self, code, zip_path, fds, started, env, script, tty, tty_name, mask):
+        out_r, out_w, err_r, err_w, mode_r, mode_w, status_r, status_w = fds
+        status = 70
+        try:
+            restore_signals()
+            set_signal_mask(mask)
+            reseed_random()
+            if env:
+                os.environ.update(env)
+            os.close(out_r)
+            os.close(mode_r)
+            if tty is None:
+                os.close(err_r)
+                empty, writer = os.pipe()
+                os.close(writer)
+                os.dup2(empty, 0)
+                os.dup2(out_w, 1)
+                os.dup2(err_w, 2)
+                os.close(empty)
+                os.close(out_w)
+                os.close(err_w)
+            else:
+                if "SSH_CONNECTION" in os.environ:
+                    os.environ.setdefault("SSH_TTY", tty_name)
+                if tty[0]:
+                    os.environ["TERM"] = tty[0]
+                os.setsid()
+                fd = os.open(tty_name, os.O_RDWR)
+                for target in (0, 1, 2):
+                    os.dup2(fd, target)
+                for extra in set((fd, out_w)) - set((0, 1, 2)):
+                    os.close(extra)
+                os.close(status_r)
+                if os.fork():
+                    os.close(mode_w)
+                    _, inner = os.waitpid(-1, 0)
+                    os.write(status_w, struct.pack("<i", inner))
+                    os._exit(0)
+                os.close(status_w)
+            streams = child_stdio()
+            sys.stdin, sys.stdout, sys.stderr = streams
+            sys.__stdin__, sys.__stdout__, sys.__stderr__ = streams
+            mode = self.cache.prepare_child(zip_path)
+            os.write(mode_w, ("%s %.1f" % (mode, elapsed_ms(started))).encode())
+            os.close(mode_w)
+            sys.argv = [script or ""]
+            main = stdin_main() if script is None else script_main(script)
+            sys.modules["__main__"] = main
+            status = 0
+            interrupted = False
+            try:
+                exec(code, main.__dict__)
+            except SystemExit as e:
+                if e.code is None:
+                    status = 0
+                elif isinstance(e.code, int):
+                    status = e.code
+                else:
+                    sys.stderr.write("%s\n" % (e.code,))
+                    status = 1
+            except BaseException:
+                kind, value, tb = sys.exc_info()
+                tb = tb.tb_next or tb
+                sys.excepthook(kind, value.with_traceback(tb), tb)
+                status = 1
+                interrupted = issubclass(kind, KeyboardInterrupt) and sys.version_info >= (3, 8)
+            if not finish_child():
+                status = 120
+            if interrupted:
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+                os.kill(os.getpid(), signal.SIGINT)
+                status = 128 + signal.SIGINT
+        except BaseException:
+            try:
+                import traceback
+                os.write(2, traceback.format_exc().encode())
+            except BaseException:
+                pass
+            status = 70
+        os._exit(status & 0xFF)
 
     def retire_if_changed(self, request=None):
         changed = self.host.changed() or self.cache.changed()
@@ -1006,6 +1016,24 @@ class Agent:
             raise OpError("cannot write %s: %s" % (path, e.strerror))
         self.log("put size=%d path=%s" % (size, path))
         self.ch.send_json(RESULT, request, {"size": size, "sha256": digest.hexdigest(), "timing": timing})
+
+
+def collect_child(pid, fds, tty):
+    out_r, out_w, err_r, err_w, mode_r, mode_w, status_r, status_w = fds
+    os.close(out_w)
+    os.close(mode_w)
+    if tty is None:
+        os.close(err_w)
+        out, err, mode = drain([out_r, err_r, mode_r])
+        _, status = os.waitpid(pid, 0)
+    else:
+        os.close(status_w)
+        out, status = drain_tty(out_r, pid)
+        err, mode = b"", drain([mode_r])[0]
+        inner = drain([status_r])[0]
+        if len(inner) == 4:
+            status = struct.unpack("<i", inner)[0]
+    return out, err, mode, status
 
 
 def elapsed_ms(started):
