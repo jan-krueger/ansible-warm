@@ -341,11 +341,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_leaving_mid_request_ends_the_request() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let ssh = dir.path().join("ssh");
-        std::fs::write(&ssh, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::util::write_script(&ssh, "#!/bin/sh\nsleep 30\n");
         let hub = Hub::with_ssh(ssh.into_os_string());
         let cfg = Config {
             limits: Limits::default(),
@@ -385,14 +383,11 @@ mod tests {
     }
 
     fn local_hub(dir: &std::path::Path) -> Hub {
-        use std::os::unix::fs::PermissionsExt;
         let ssh = dir.join("ssh");
-        std::fs::write(
+        crate::util::write_script(
             &ssh,
             "#!/bin/sh\nfor a; do [ \"$a\" = -O ] && exit 0; done\nfor a; do last=$a; done\nexec sh -c \"$last\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         Hub::with_ssh(ssh.into_os_string())
     }
 
@@ -507,11 +502,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_frame_sent_while_a_request_runs_ends_the_session() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let ssh = dir.path().join("ssh");
-        std::fs::write(&ssh, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::util::write_script(&ssh, "#!/bin/sh\nsleep 30\n");
         let hub = Hub::with_ssh(ssh.into_os_string());
         let launch =
             format!(r#"{{"op":"launch","target":{TARGET},"command":"python3","timeout":10}}"#);

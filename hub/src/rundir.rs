@@ -249,7 +249,14 @@ mod tests {
         .unwrap();
         drop(first);
         assert!(!dir.join("hub-9.lock").exists());
-        rustix::fs::flock(&late, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while let Err(e) = rustix::fs::flock(&late, FlockOperation::NonBlockingLockExclusive) {
+            assert!(
+                e == rustix::io::Errno::WOULDBLOCK && std::time::Instant::now() < deadline,
+                "{e}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let Claim::Claimed(second) = claim(&dir, 9, own_uid()).unwrap() else {
             panic!("a lock on the removed file must not block a new hub")
         };

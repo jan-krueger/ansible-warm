@@ -682,20 +682,16 @@ mod tests {
     }
 
     pub(super) fn local_ssh(dir: &std::path::Path) -> OsString {
-        use std::os::unix::fs::PermissionsExt;
         let ssh = dir.join("ssh");
-        std::fs::write(
+        crate::util::write_script(
             &ssh,
             "#!/bin/sh\nfor a; do [ \"$a\" = -O ] && exit 0; done\nfor a; do last=$a; done\nexec sh -c \"$last\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         ssh.into()
     }
 
     #[tokio::test]
     async fn a_launch_never_connects_on_its_own_when_the_master_is_gone() {
-        use std::os::unix::fs::PermissionsExt;
         if std::process::Command::new("ssh")
             .arg("-V")
             .output()
@@ -715,15 +711,13 @@ mod tests {
         )
         .unwrap();
         let ssh = dir.path().join("ssh");
-        std::fs::write(
+        crate::util::write_script(
             &ssh,
-            format!(
+            &format!(
                 "#!/bin/sh\nfor a; do [ \"$a\" = -O ] && exit 0; done\nexec ssh -F {} \"$@\"\n",
                 config.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let hub = Hub::with_ssh(ssh.into());
         let gone = Target {
             control_path: dir.path().join("no-master").display().to_string(),
@@ -738,19 +732,16 @@ mod tests {
 
     #[tokio::test]
     async fn the_requested_ssh_executable_is_used_for_resolve_and_launch() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let ssh = local_ssh(dir.path());
         let ours = dir.path().join("our-ssh");
-        std::fs::write(
+        crate::util::write_script(
             &ours,
-            format!(
+            &format!(
                 "#!/bin/sh\n[ \"$1\" = -G ] && {{ echo 'hostname via-ours'; exit 0; }}\nexec {} \"$@\"\n",
                 ssh.to_string_lossy()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&ours, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let ours = ours.to_string_lossy().into_owned();
         let hub = Hub::with_ssh("/nonexistent/ssh".into());
         let resolve = |ssh: Option<&str>| ClientRequest::Resolve {
@@ -787,23 +778,20 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_passes_the_arguments_as_given_and_notices_config_changes() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let (ssh, cfg, runs) = (
             dir.path().join("ssh"),
             dir.path().join("cfg"),
             dir.path().join("runs"),
         );
-        std::fs::write(
+        crate::util::write_script(
             &ssh,
-            format!(
+            &format!(
                 "#!/bin/sh\necho >> {runs}\nshift\necho \"controlpath $*\"\nv=$(cat {cfg})\n[ \"$v\" = fail ] && exit 255\necho \"hostname $v\"\n",
                 runs = runs.display(),
                 cfg = cfg.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let hub = Hub::with_ssh(ssh.into_os_string());
         let args = vec![
             "-F".to_string(),
