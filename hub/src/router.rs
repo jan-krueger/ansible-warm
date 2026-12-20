@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use crate::agent::{self, Agent, AgentError, AgentOptions, Become, OutputSink, elapsed_ms};
+use crate::agent::{
+    self, Agent, AgentError, AgentOptions, Become, ExecSpec, OutputSink, Tty, elapsed_ms,
+};
 use crate::log::one_line;
 use crate::log_error;
 use crate::messages::ErrorCode;
@@ -56,20 +58,7 @@ pub enum ClientRequest {
         #[serde(default)]
         python: Option<String>,
     },
-    Exec {
-        target: Target,
-        cmd: String,
-        python: Option<String>,
-        #[serde(default)]
-        script: Option<String>,
-        executable: Option<String>,
-        #[serde(default)]
-        env: Option<BTreeMap<String, String>>,
-        #[serde(default)]
-        tty: bool,
-        #[serde(default)]
-        term: Option<String>,
-    },
+    Exec(ExecRequest),
     Resolve {
         args: Vec<String>,
         host: String,
@@ -89,7 +78,60 @@ pub enum ClientRequest {
 
 impl ClientRequest {
     pub fn takes_stdin(&self) -> bool {
-        matches!(self, Self::Exec { .. } | Self::Put { .. })
+        matches!(self, Self::Exec(_) | Self::Put { .. })
+    }
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ExecRequest {
+    pub target: Target,
+    pub cmd: String,
+    pub python: Option<String>,
+    #[serde(default)]
+    pub script: Option<String>,
+    pub executable: Option<String>,
+    #[serde(default)]
+    pub env: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub tty: bool,
+    #[serde(default)]
+    pub term: Option<String>,
+}
+
+impl ExecRequest {
+    fn check(&self, stdin: &[u8]) -> Result<(), Reply> {
+        let python = self.python.is_some();
+        check_env(self.env.as_ref(), python)?;
+        check_tty(
+            self.tty,
+            self.term.as_deref(),
+            python && self.script.is_none(),
+        )?;
+        if self
+            .executable
+            .as_deref()
+            .is_some_and(|e| !agent::valid_interpreter(e) || !e.starts_with('/'))
+        {
+            return Err(Reply::failed(
+                ErrorCode::InvalidRequest,
+                "invalid executable",
+            ));
+        }
+        check_script(self.script.as_deref(), python, stdin)
+    }
+
+    fn spec(&self) -> ExecSpec<'_> {
+        ExecSpec {
+            cmd: &self.cmd,
+            python: self.python.as_deref(),
+            script: self.script.as_deref(),
+            executable: self.executable.as_deref(),
+            env: self.env.as_ref(),
+            tty: self.tty.then_some(Tty {
+                term: self.term.as_deref(),
+            }),
+        }
     }
 }
 
@@ -355,30 +397,11 @@ impl Hub {
                 self.launch_via(ssh.as_deref(), &target, &launch, &opts)
                     .await
             }
-            ClientRequest::Exec {
-                target,
-                cmd,
-                python,
-                script,
-                executable,
-                env,
-                tty,
-                term,
-            } => {
-                if let Err(r) = check_exec(
-                    env.as_ref(),
-                    python.is_some(),
-                    script.is_some(),
-                    tty,
-                    term.as_deref(),
-                    executable.as_deref(),
-                ) {
+            ClientRequest::Exec(req) => {
+                if let Err(r) = req.check(stdin) {
                     return r;
                 }
-                if let Err(r) = check_script(script.as_deref(), python.is_some(), stdin) {
-                    return r;
-                }
-                let mut guard = match self.checkout(&target) {
+                let mut guard = match self.checkout(&req.target) {
                     Ok(g) => g,
                     Err(r) => return r,
                 };
@@ -387,21 +410,11 @@ impl Hub {
                 };
                 let started = Instant::now();
                 agent.stream_output(output);
-                let result = agent
-                    .exec_script(
-                        &cmd,
-                        python.as_deref(),
-                        script.as_deref(),
-                        executable.as_deref(),
-                        env.as_ref(),
-                        tty.then_some(term.as_deref()),
-                        stdin,
-                    )
-                    .await;
+                let result = agent.exec(&req.spec(), stdin).await;
                 let hub_ms = elapsed_ms(started);
                 settle(
                     &mut guard,
-                    &target,
+                    &req.target,
                     result.map(|out| exec_reply(out, hub_ms)),
                 )
             }
@@ -698,25 +711,6 @@ fn live(guard: &mut OwnedMutexGuard<Option<Agent>>, lifetime: Duration) -> Optio
         **guard = None;
     }
     guard.as_mut()
-}
-
-fn check_exec(
-    env: Option<&BTreeMap<String, String>>,
-    python: bool,
-    script: bool,
-    tty: bool,
-    term: Option<&str>,
-    executable: Option<&str>,
-) -> Result<(), Reply> {
-    check_env(env, python)?;
-    check_tty(tty, term, python && !script)?;
-    if executable.is_some_and(|e| !agent::valid_interpreter(e) || !e.starts_with('/')) {
-        return Err(Reply::failed(
-            ErrorCode::InvalidRequest,
-            "invalid executable",
-        ));
-    }
-    Ok(())
 }
 
 fn exec_reply(out: agent::Output, hub_ms: f64) -> Reply {
@@ -1122,8 +1116,18 @@ mod tests {
         assert!(check_script(Some("/t/AnsiballZ_ping.py"), true, b"x").is_err());
         assert!(check_script(Some("t/AnsiballZ_ping.py"), true, b"").is_err());
         assert!(check_script(Some("/t/a\0b"), true, b"").is_err());
-        assert!(check_exec(None, true, true, true, Some("xterm"), None).is_ok());
-        assert!(check_exec(None, true, false, true, Some("xterm"), None).is_err());
+        let tty_exec = |script: Option<&str>| ExecRequest {
+            target: target(),
+            cmd: "true".into(),
+            python: Some("/usr/bin/python3".into()),
+            script: script.map(String::from),
+            executable: None,
+            env: None,
+            tty: true,
+            term: Some("xterm".into()),
+        };
+        assert!(tty_exec(Some("/t/AnsiballZ_ping.py")).check(b"").is_ok());
+        assert!(tty_exec(None).check(b"").is_err());
     }
 
     #[test]
@@ -1191,7 +1195,7 @@ mod tests {
     #[tokio::test]
     async fn ops_without_an_agent_ask_for_a_launch() {
         let hub = Hub::new();
-        let req = ClientRequest::Exec {
+        let req = ClientRequest::Exec(ExecRequest {
             target: target(),
             cmd: "true".into(),
             python: None,
@@ -1200,7 +1204,7 @@ mod tests {
             env: None,
             tty: false,
             term: None,
-        };
+        });
         match hub.handle(req, b"").await {
             Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::NeedLaunch),
             other => panic!("{other:?}"),
@@ -1225,7 +1229,7 @@ mod tests {
             (None, env(&[("A", "v")])),
         ];
         for (python, env) in cases {
-            let req = ClientRequest::Exec {
+            let req = ClientRequest::Exec(ExecRequest {
                 target: target(),
                 cmd: "true".into(),
                 python: python.map(String::from),
@@ -1234,13 +1238,13 @@ mod tests {
                 env,
                 tty: false,
                 term: None,
-            };
+            });
             match Hub::new().handle(req, b"").await {
                 Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
                 other => panic!("{other:?}"),
             }
         }
-        let req = ClientRequest::Exec {
+        let req = ClientRequest::Exec(ExecRequest {
             target: target(),
             cmd: "true".into(),
             python: Some("python3".into()),
@@ -1249,7 +1253,7 @@ mod tests {
             env: env(&[("http_proxy", "http://p:3128"), ("_A1", "it's")]),
             tty: false,
             term: None,
-        };
+        });
         match Hub::new().handle(req, b"").await {
             Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::NeedLaunch),
             other => panic!("{other:?}"),
@@ -1710,7 +1714,7 @@ mod tests {
             .launch(&target(), &command, None, &AgentOptions::default())
             .await;
         assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
-        let exec = ClientRequest::Exec {
+        let exec = ClientRequest::Exec(ExecRequest {
             target: target(),
             cmd: "head -c 3000000 /dev/zero; echo done >&2".into(),
             python: None,
@@ -1719,7 +1723,7 @@ mod tests {
             env: None,
             tty: false,
             term: None,
-        };
+        });
         let (sink, mut queue): (OutputSink, _) = tokio::sync::mpsc::channel(1);
         let reader = tokio::spawn(async move {
             let (mut out, mut err) = (0usize, Vec::new());
@@ -1755,15 +1759,17 @@ mod tests {
             host: h.into(),
             ..target()
         };
-        let exec = |h: &str| ClientRequest::Exec {
-            target: host(h),
-            cmd: "true".into(),
-            python: None,
-            script: None,
-            executable: None,
-            env: None,
-            tty: false,
-            term: None,
+        let exec = |h: &str| {
+            ClientRequest::Exec(ExecRequest {
+                target: host(h),
+                cmd: "true".into(),
+                python: None,
+                script: None,
+                executable: None,
+                env: None,
+                tty: false,
+                term: None,
+            })
         };
         for h in ["a", "b"] {
             let reply = hub
@@ -1806,15 +1812,17 @@ mod tests {
             host: "web2".into(),
             ..root('a')
         };
-        let exec = |t: Target| ClientRequest::Exec {
-            target: t,
-            cmd: "true".into(),
-            python: None,
-            script: None,
-            executable: None,
-            env: None,
-            tty: false,
-            term: None,
+        let exec = |t: Target| {
+            ClientRequest::Exec(ExecRequest {
+                target: t,
+                cmd: "true".into(),
+                python: None,
+                script: None,
+                executable: None,
+                env: None,
+                tty: false,
+                term: None,
+            })
         };
         for t in [target(), root('a'), other_host.clone(), root('b')] {
             let reply = hub
@@ -1851,7 +1859,7 @@ mod tests {
         assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
         let held = hub.slot(&target()).lock_owned().await;
         let requests = [
-            ClientRequest::Exec {
+            ClientRequest::Exec(ExecRequest {
                 target: target(),
                 cmd: "true".into(),
                 python: None,
@@ -1860,7 +1868,7 @@ mod tests {
                 env: None,
                 tty: false,
                 term: None,
-            },
+            }),
             ClientRequest::Put {
                 target: target(),
                 path: dir.path().join("f").to_str().unwrap().into(),
@@ -1874,7 +1882,7 @@ mod tests {
             }
         }
         drop(held);
-        let req = ClientRequest::Exec {
+        let req = ClientRequest::Exec(ExecRequest {
             target: target(),
             cmd: "true".into(),
             python: None,
@@ -1883,7 +1891,7 @@ mod tests {
             env: None,
             tty: false,
             term: None,
-        };
+        });
         assert!(matches!(hub.handle(req, b"").await, Reply::Done { .. }));
     }
 
@@ -1895,15 +1903,17 @@ mod tests {
             host: h.into(),
             ..target()
         };
-        let exec = |h: &str| ClientRequest::Exec {
-            target: host(h),
-            cmd: "true".into(),
-            python: None,
-            script: None,
-            executable: None,
-            env: None,
-            tty: false,
-            term: None,
+        let exec = |h: &str| {
+            ClientRequest::Exec(ExecRequest {
+                target: host(h),
+                cmd: "true".into(),
+                python: None,
+                script: None,
+                executable: None,
+                env: None,
+                tty: false,
+                term: None,
+            })
         };
         let short = Duration::from_millis(1000);
         let gone = |reply: Reply| {
@@ -1953,7 +1963,7 @@ mod tests {
             .await;
         assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
         let started = dir.path().join("started");
-        let exec = ClientRequest::Exec {
+        let exec = ClientRequest::Exec(ExecRequest {
             target: target(),
             cmd: format!("touch {}; sleep 5", started.display()),
             python: None,
@@ -1962,7 +1972,7 @@ mod tests {
             env: None,
             tty: false,
             term: None,
-        };
+        });
         tokio::select! {
             reply = hub.handle(exec, b"") => panic!("{reply:?}"),
             () = async {
@@ -2065,7 +2075,7 @@ mod tests {
         let first = guard
             .as_mut()
             .unwrap()
-            .exec("true", None, None, None, None, b"")
+            .exec(&agent::ExecSpec::new("true"), b"")
             .await;
         assert!(matches!(
             settle(&mut guard, &target(), first.map(ok)),
@@ -2075,7 +2085,7 @@ mod tests {
         let second = guard
             .as_mut()
             .unwrap()
-            .exec("true", None, None, None, None, b"")
+            .exec(&agent::ExecSpec::new("true"), b"")
             .await;
         match settle(&mut guard, &target(), second.map(ok)) {
             Reply::Failed { code, message } => {
@@ -2155,6 +2165,29 @@ mod tests {
         assert_eq!(dropped(hub.reset("/tmp/cp", "web1")), json!(0));
         assert_eq!(launch(target()).await, json!(false));
         assert_eq!(launch(other).await, json!(true));
+    }
+
+    #[test]
+    fn requests_with_unknown_fields_are_refused() {
+        let target =
+            r#"{"control_path":"/tmp/cp","host":"web1","become_user":null,"become_key":null}"#;
+        let exec = format!(
+            r#"{{"op":"exec","target":{target},"cmd":"true","python":null,"executable":null"#
+        );
+        let parsed = crate::json::parse::<ClientRequest>(format!("{exec}}}").as_bytes()).unwrap();
+        assert!(
+            matches!(parsed, ClientRequest::Exec(ref e) if e.cmd == "true" && !e.tty),
+            "{parsed:?}"
+        );
+        for body in [
+            format!(r#"{exec},"bogus":1}}"#),
+            r#"{"op":"reset","control_path":"/tmp/cp","host":"web1","bogus":1}"#.to_string(),
+        ] {
+            assert!(
+                crate::json::parse::<ClientRequest>(body.as_bytes()).is_err(),
+                "{body}"
+            );
+        }
     }
 
     #[tokio::test]

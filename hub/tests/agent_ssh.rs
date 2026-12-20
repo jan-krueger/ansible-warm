@@ -7,7 +7,9 @@
 
 use std::ffi::OsString;
 
-use ansible_warm_hub::agent::{AGENT_SOURCE, Agent, AgentError, AgentOptions, Become, stage0};
+use ansible_warm_hub::agent::{
+    AGENT_SOURCE, Agent, AgentError, AgentOptions, Become, ExecSpec, stage0,
+};
 
 fn ssh_argv(remote: &str) -> Vec<OsString> {
     let prefix = std::env::var("ANSIBLE_WARM_SSH").expect("ANSIBLE_WARM_SSH is not set");
@@ -68,10 +70,7 @@ fn become_password() -> Option<String> {
 async fn agent_over_ssh() {
     let mut agent = connect_plain().await;
     assert!(!agent.hello.dumpable);
-    let out = agent
-        .exec("id -un", None, None, None, None, b"")
-        .await
-        .unwrap();
+    let out = agent.exec(&ExecSpec::new("id -un"), b"").await.unwrap();
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         agent.hello.user
@@ -82,14 +81,7 @@ async fn agent_over_ssh() {
         .await
         .unwrap();
     let sum = agent
-        .exec(
-            "sha256sum /tmp/ansible-warm-test",
-            None,
-            None,
-            None,
-            None,
-            b"",
-        )
+        .exec(&ExecSpec::new("sha256sum /tmp/ansible-warm-test"), b"")
         .await
         .unwrap();
     assert!(
@@ -98,7 +90,7 @@ async fn agent_over_ssh() {
         "{sum:?}"
     );
     agent
-        .exec("rm -f /tmp/ansible-warm-test", None, None, None, None, b"")
+        .exec(&ExecSpec::new("rm -f /tmp/ansible-warm-test"), b"")
         .await
         .unwrap();
     agent.ping().await.unwrap();
@@ -110,10 +102,7 @@ async fn agent_over_ssh() {
 async fn root_agent_over_ssh() {
     let mut agent = connect_root(become_password().as_deref()).await.unwrap();
     assert_eq!(agent.hello.uid, 0);
-    let out = agent
-        .exec("id -u", None, None, None, None, b"")
-        .await
-        .unwrap();
+    let out = agent.exec(&ExecSpec::new("id -u"), b"").await.unwrap();
     assert_eq!(out.stdout, b"0\n");
 }
 
@@ -136,7 +125,13 @@ async fn ansible_payload_over_ssh() {
     let mut modes = Vec::new();
     for _ in 0..3 {
         let out = agent
-            .exec(&python, Some(&python), None, None, None, &payload)
+            .exec(
+                &ExecSpec {
+                    python: Some(&python),
+                    ..ExecSpec::new(&python)
+                },
+                &payload,
+            )
             .await
             .unwrap();
         assert_eq!(

@@ -13,10 +13,11 @@ fuzz_target!(|data: &[u8]| {
     let _ = request.takes_stdin();
     let _ = format!("{request:?}");
     match &request {
-        ClientRequest::Launch { target, .. }
-        | ClientRequest::Exec { target, .. }
-        | ClientRequest::Put { target, .. } => {
+        ClientRequest::Launch { target, .. } | ClientRequest::Put { target, .. } => {
             let _ = check_target(target);
+        }
+        ClientRequest::Exec(exec) => {
+            let _ = check_target(&exec.target);
         }
         _ => {}
     }

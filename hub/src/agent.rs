@@ -207,6 +207,34 @@ struct RemoteError {
     message: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ExecSpec<'a> {
+    pub cmd: &'a str,
+    pub python: Option<&'a str>,
+    pub script: Option<&'a str>,
+    pub executable: Option<&'a str>,
+    pub env: Option<&'a BTreeMap<String, String>>,
+    pub tty: Option<Tty<'a>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Tty<'a> {
+    pub term: Option<&'a str>,
+}
+
+impl<'a> ExecSpec<'a> {
+    pub fn new(cmd: &'a str) -> Self {
+        Self {
+            cmd,
+            python: None,
+            script: None,
+            executable: None,
+            env: None,
+            tty: None,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Output {
     pub result: AgentResult,
@@ -670,34 +698,9 @@ impl Agent {
         self.output = sink;
     }
 
-    pub async fn exec(
-        &mut self,
-        cmd: &str,
-        python: Option<&str>,
-        executable: Option<&str>,
-        env: Option<&BTreeMap<String, String>>,
-        tty: Option<Option<&str>>,
-        stdin: &[u8],
-    ) -> Result<Output, AgentError> {
-        self.exec_script(cmd, python, None, executable, env, tty, stdin)
-            .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn exec_script(
-        &mut self,
-        cmd: &str,
-        python: Option<&str>,
-        script: Option<&str>,
-        executable: Option<&str>,
-        env: Option<&BTreeMap<String, String>>,
-        tty: Option<Option<&str>>,
-        stdin: &[u8],
-    ) -> Result<Output, AgentError> {
-        self.tty_lead = tty.is_some() && self.prompted;
-        let out = self
-            .exec_unchecked(cmd, python, script, executable, env, tty, stdin)
-            .await;
+    pub async fn exec(&mut self, spec: &ExecSpec<'_>, stdin: &[u8]) -> Result<Output, AgentError> {
+        self.tty_lead = spec.tty.is_some() && self.prompted;
+        let out = self.exec_unchecked(spec, stdin).await;
         self.output = None;
         self.tty_lead = false;
         let out = out?;
@@ -710,17 +713,19 @@ impl Agent {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn exec_unchecked(
         &mut self,
-        cmd: &str,
-        python: Option<&str>,
-        script: Option<&str>,
-        executable: Option<&str>,
-        env: Option<&BTreeMap<String, String>>,
-        tty: Option<Option<&str>>,
+        spec: &ExecSpec<'_>,
         stdin: &[u8],
     ) -> Result<Output, AgentError> {
+        let ExecSpec {
+            cmd,
+            python,
+            script,
+            executable,
+            env,
+            tty,
+        } = *spec;
         let (python, script, env) =
             if script.is_some() && !self.hello.capabilities.iter().any(|c| c == "script") {
                 (None, None, None)
@@ -734,7 +739,7 @@ impl Agent {
             "executable": executable,
             "env": env,
             "tty": tty.is_some(),
-            "term": tty.flatten(),
+            "term": tty.and_then(|t| t.term),
             "become": self.became,
         });
         if let (Some(script), Some(h)) = (script, header.as_object_mut()) {
@@ -1164,14 +1169,9 @@ mod tests {
             "        self.ch.send_json(RESULT, request, result)\n        self.ch.send(STDOUT, request + 1, b\"forged\\n\")\n",
         )
         .await;
-        assert!(
-            agent
-                .exec("true", None, None, None, None, b"")
-                .await
-                .is_ok()
-        );
+        assert!(agent.exec(&ExecSpec::new("true"), b"").await.is_ok());
         tokio::time::sleep(Duration::from_millis(100)).await;
-        match agent.exec("true", None, None, None, None, b"").await {
+        match agent.exec(&ExecSpec::new("true"), b"").await {
             Err(AgentError::Protocol(m)) => assert!(m.contains("nobody asked"), "{m}"),
             other => panic!("{other:?}"),
         }
@@ -1184,7 +1184,7 @@ mod tests {
             "result = {\"rc\": None, \"mode\": mode, \"timing\": timing}",
         )
         .await;
-        match agent.exec("true", None, None, None, None, b"").await {
+        match agent.exec(&ExecSpec::new("true"), b"").await {
             Err(AgentError::Protocol(m)) => assert!(m.contains("valid rc"), "{m}"),
             other => panic!("{other:?}"),
         }
@@ -1198,7 +1198,7 @@ mod tests {
         rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(matches!(
-            agent.exec("true", None, None, None, None, b"").await,
+            agent.exec(&ExecSpec::new("true"), b"").await,
             Err(AgentError::Gone)
         ));
     }
@@ -1276,14 +1276,7 @@ mod tests {
     async fn exec_passes_stdin_and_returns_output_and_rc() {
         let mut agent = start().await;
         let out = agent
-            .exec(
-                "cat; echo err >&2; exit 3",
-                None,
-                None,
-                None,
-                None,
-                b"hello",
-            )
+            .exec(&ExecSpec::new("cat; echo err >&2; exit 3"), b"hello")
             .await
             .unwrap();
         assert_eq!(out.stdout, b"hello");
@@ -1293,10 +1286,7 @@ mod tests {
         assert_eq!(out.sent, 5);
         let timing = out.result.timing.unwrap();
         assert!(timing.get("run").is_some_and(|ms| *ms >= 0.0), "{timing:?}");
-        let out = agent
-            .exec("printf ok", None, None, None, None, b"")
-            .await
-            .unwrap();
+        let out = agent.exec(&ExecSpec::new("printf ok"), b"").await.unwrap();
         assert_eq!(
             (out.stdout.as_slice(), out.result.rc),
             (&b"ok"[..], Some(0))
@@ -1309,11 +1299,10 @@ mod tests {
         let exe = agent.hello.executable.clone();
         let out = agent
             .exec(
-                &exe,
-                Some(&exe),
-                None,
-                None,
-                None,
+                &ExecSpec {
+                    python: Some(&exe),
+                    ..ExecSpec::new(&exe)
+                },
                 b"#!/usr/bin/python3\nprint('plain')\n",
             )
             .await
@@ -1328,7 +1317,13 @@ mod tests {
         let mut first = start().await;
         let exe = first.hello.executable.clone();
         let out = first
-            .exec(&exe, Some(&exe), None, None, None, &payload)
+            .exec(
+                &ExecSpec {
+                    python: Some(&exe),
+                    ..ExecSpec::new(&exe)
+                },
+                &payload,
+            )
             .await
             .unwrap();
         assert!(out.sent < payload.len());
@@ -1337,7 +1332,13 @@ mod tests {
         fresh.known = first.known.clone();
         fresh.known_bytes = first.known_bytes;
         let out = fresh
-            .exec(&exe, Some(&exe), None, None, None, &payload)
+            .exec(
+                &ExecSpec {
+                    python: Some(&exe),
+                    ..ExecSpec::new(&exe)
+                },
+                &payload,
+            )
             .await
             .unwrap();
         assert_eq!(out.sent, payload.len());
@@ -1363,7 +1364,14 @@ mod tests {
         env.insert("FILL".into(), "x".repeat(limit - base - 16));
         assert!(agent.fits_json_frame(&header(&env)));
         let out = agent
-            .exec(&exe, Some(&exe), None, Some(&env), None, &payload)
+            .exec(
+                &ExecSpec {
+                    python: Some(&exe),
+                    env: Some(&env),
+                    ..ExecSpec::new(&exe)
+                },
+                &payload,
+            )
             .await
             .unwrap();
         assert_eq!(out.sent, payload.len());
@@ -1420,7 +1428,8 @@ mod tests {
     #[tokio::test]
     async fn an_abandoned_call_leaves_the_agent_broken() {
         let mut agent = start().await;
-        let call = agent.exec("sleep 5", None, None, None, None, b"");
+        let spec = ExecSpec::new("sleep 5");
+        let call = agent.exec(&spec, b"");
         assert!(
             tokio::time::timeout(Duration::from_millis(200), call)
                 .await
@@ -1428,7 +1437,7 @@ mod tests {
         );
         assert!(agent.is_broken());
         assert!(matches!(
-            agent.exec("true", None, None, None, None, b"").await,
+            agent.exec(&ExecSpec::new("true"), b"").await,
             Err(AgentError::Broken)
         ));
     }
@@ -1446,7 +1455,7 @@ mod tests {
         agent.ping().await.unwrap();
         assert_eq!(
             agent
-                .exec("true", None, None, None, None, b"")
+                .exec(&ExecSpec::new("true"), b"")
                 .await
                 .unwrap()
                 .result
@@ -1702,7 +1711,7 @@ exit 1
         agent.ping().await.unwrap();
         assert_eq!(
             agent
-                .exec("echo ok", None, None, None, None, b"")
+                .exec(&ExecSpec::new("echo ok"), b"")
                 .await
                 .unwrap()
                 .stdout,
@@ -1722,10 +1731,7 @@ exit 1
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(agent.is_broken());
-        let e = agent
-            .exec("true", None, None, None, None, b"")
-            .await
-            .unwrap_err();
+        let e = agent.exec(&ExecSpec::new("true"), b"").await.unwrap_err();
         assert!(matches!(e, AgentError::Protocol(_)), "{e:?}");
     }
 
@@ -1737,7 +1743,7 @@ exit 1
         )
         .await;
         let e = agent
-            .exec("echo ran", None, None, None, None, b"")
+            .exec(&ExecSpec::new("echo ran"), b"")
             .await
             .unwrap_err();
         assert!(matches!(e, AgentError::Protocol(_)), "{e:?}");
@@ -1768,19 +1774,28 @@ exit 1
         let (r, _) = fake_sudo(Some("good"), "").await;
         let mut agent = r.unwrap();
         let tty = agent
-            .exec("echo ok", None, None, None, Some(None), b"")
+            .exec(
+                &ExecSpec {
+                    tty: Some(Tty { term: None }),
+                    ..ExecSpec::new("echo ok")
+                },
+                b"",
+            )
             .await
             .unwrap();
         assert_eq!(tty.stdout, b"\r\nok\r\n");
-        let piped = agent
-            .exec("echo ok", None, None, None, None, b"")
-            .await
-            .unwrap();
+        let piped = agent.exec(&ExecSpec::new("echo ok"), b"").await.unwrap();
         assert_eq!(piped.stdout, b"ok\n");
         let (sink, mut queue): (OutputSink, _) = mpsc::channel(8);
         agent.stream_output(Some(sink));
         let silent = agent
-            .exec("exit 3", None, None, None, Some(None), b"")
+            .exec(
+                &ExecSpec {
+                    tty: Some(Tty { term: None }),
+                    ..ExecSpec::new("exit 3")
+                },
+                b"",
+            )
             .await
             .unwrap();
         assert_eq!(silent.result.rc, Some(3));
@@ -1790,7 +1805,13 @@ exit 1
 
         let mut plain = start().await;
         let tty = plain
-            .exec("echo ok", None, None, None, Some(None), b"")
+            .exec(
+                &ExecSpec {
+                    tty: Some(Tty { term: None }),
+                    ..ExecSpec::new("echo ok")
+                },
+                b"",
+            )
             .await
             .unwrap();
         assert_eq!(tty.stdout, b"ok\r\n");
