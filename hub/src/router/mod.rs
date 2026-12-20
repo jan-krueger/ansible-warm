@@ -1,144 +1,37 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use crate::agent::{self, Agent, AgentError, AgentOptions, Become, ExecSpec, OutputSink, Tty};
+use crate::agent::{self, Agent, AgentError, AgentOptions, OutputSink};
 use crate::log::one_line;
 use crate::log_error;
 use crate::messages::ErrorCode;
 use crate::util::{elapsed_ms, hex};
 use crate::{log_debug, log_info};
 
-pub const MAX_STDIN: usize = 64 * 1024 * 1024;
-const MAX_PATH: usize = 4096;
-const MAX_SSH_ARGS: usize = 128;
-const MAX_CONTROL_PATH: usize = 107;
-const MAX_ENV: usize = 1024;
-const MAX_ENV_BYTES: usize = 1024 * 1024;
-const MAX_TERM: usize = 256;
+mod pool;
+mod request;
+mod resolve;
+mod ssh_args;
+mod validate;
+
+pub use pool::{AGENT_IDLE, AGENT_LIFETIME};
+use pool::{agent_cap, live};
+use request::Launch;
+pub use request::{ClientRequest, ExecRequest, Target};
+use resolve::ResolveCache;
+use ssh_args::session_args;
+pub use validate::{MAX_STDIN, check_target};
+use validate::{check_remote_path, check_ssh};
+
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_LAUNCH_TIMEOUT: u64 = 30;
 const MAX_LAUNCH_TIMEOUT: u64 = 300;
-
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
-#[serde(deny_unknown_fields)]
-pub struct Target {
-    pub control_path: String,
-    pub host: String,
-    pub become_user: Option<String>,
-    pub become_key: Option<String>,
-    #[serde(default)]
-    pub audit: bool,
-    #[serde(default)]
-    pub ssh_args: Vec<String>,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ClientRequest {
-    Stage0 {
-        python: String,
-    },
-    Launch {
-        target: Target,
-        command: String,
-        #[serde(rename = "become")]
-        become_: Option<Become>,
-        expected_user: Option<String>,
-        timeout: Option<u64>,
-        #[serde(default)]
-        ssh: Option<String>,
-        #[serde(default)]
-        python: Option<String>,
-    },
-    Exec(ExecRequest),
-    Resolve {
-        args: Vec<String>,
-        host: String,
-        #[serde(default)]
-        ssh: Option<String>,
-    },
-    Reset {
-        control_path: String,
-        host: String,
-    },
-    Put {
-        target: Target,
-        path: String,
-        mode: Option<u32>,
-    },
-}
-
-impl ClientRequest {
-    pub fn takes_stdin(&self) -> bool {
-        matches!(self, Self::Exec(_) | Self::Put { .. })
-    }
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct ExecRequest {
-    pub target: Target,
-    pub cmd: String,
-    pub python: Option<String>,
-    #[serde(default)]
-    pub script: Option<String>,
-    pub executable: Option<String>,
-    #[serde(default)]
-    pub env: Option<BTreeMap<String, String>>,
-    #[serde(default)]
-    pub tty: bool,
-    #[serde(default)]
-    pub term: Option<String>,
-}
-
-impl ExecRequest {
-    fn check(&self, stdin: &[u8]) -> Result<(), Reply> {
-        let python = self.python.is_some();
-        check_env(self.env.as_ref(), python)?;
-        check_tty(
-            self.tty,
-            self.term.as_deref(),
-            python && self.script.is_none(),
-        )?;
-        if self
-            .executable
-            .as_deref()
-            .is_some_and(|e| !agent::valid_interpreter(e) || !e.starts_with('/'))
-        {
-            return Err(Reply::failed(
-                ErrorCode::InvalidRequest,
-                "invalid executable",
-            ));
-        }
-        check_script(self.script.as_deref(), python, stdin)
-    }
-
-    fn spec(&self) -> ExecSpec<'_> {
-        ExecSpec {
-            cmd: &self.cmd,
-            python: self.python.as_deref(),
-            script: self.script.as_deref(),
-            executable: self.executable.as_deref(),
-            env: self.env.as_ref(),
-            tty: self.tty.then_some(Tty {
-                term: self.term.as_deref(),
-            }),
-        }
-    }
-}
-
-struct Launch<'a> {
-    command: &'a str,
-    failure_key: &'a str,
-    become_: Option<&'a Become>,
-}
 
 #[derive(Debug)]
 pub enum Reply {
@@ -204,84 +97,8 @@ impl Hub {
         }
     }
 
-    fn snapshot_slots(&self, except: Option<&Target>) -> Vec<(Target, Slot)> {
-        let agents = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
-        agents
-            .iter()
-            .filter(|(t, _)| Some(*t) != except)
-            .map(|(t, s)| (t.clone(), Arc::clone(s)))
-            .collect()
-    }
-
-    pub fn close_expired_agents(&self) {
-        for (target, slot) in self.snapshot_slots(None) {
-            let Ok(mut guard) = slot.try_lock_owned() else {
-                continue;
-            };
-            let expired = guard.as_ref().is_some_and(|a| {
-                a.is_broken()
-                    || (!self.agent_idle.is_zero() && a.last_used().elapsed() >= self.agent_idle)
-                    || (!self.agent_lifetime.is_zero() && a.age() >= self.agent_lifetime)
-            });
-            if expired {
-                log_info!(
-                    "closing the agent for {}: broken, idle or at its maximum lifetime",
-                    target.host
-                );
-                *guard = None;
-            }
-        }
-    }
-
     pub fn with_max_agents(self, max_agents: usize) -> Self {
         Self { max_agents, ..self }
-    }
-
-    fn make_room(&self, keep: &Target) {
-        if self.max_agents == 0 {
-            return;
-        }
-        let mut count: usize = 0;
-        let mut idle = Vec::new();
-        for (target, slot) in self.snapshot_slots(Some(keep)) {
-            match slot.try_lock_owned() {
-                Ok(guard) => {
-                    if let Some(agent) = guard.as_ref() {
-                        count += 1;
-                        idle.push((agent.last_used(), target, guard));
-                    }
-                }
-                Err(_) => count += 1,
-            }
-        }
-        idle.sort_by_key(|(used, _, _)| *used);
-        let excess = (count + 1).saturating_sub(self.max_agents);
-        for (_, target, mut guard) in idle.into_iter().take(excess) {
-            log_info!(
-                "closing the idle agent for {} to stay within {} agents",
-                target.host,
-                self.max_agents
-            );
-            *guard = None;
-        }
-    }
-
-    fn close_superseded(&self, target: &Target) {
-        for (other, slot) in self.snapshot_slots(Some(target)) {
-            if !superseded_by(&other, target) {
-                continue;
-            }
-            let Ok(mut guard) = slot.try_lock_owned() else {
-                continue;
-            };
-            if guard.take().is_some() {
-                log_info!(
-                    "closing the agent for {} as {}: the become settings changed",
-                    other.host,
-                    other.become_user.as_deref().unwrap_or("?")
-                );
-            }
-        }
     }
 
     pub fn with_ssh(ssh: OsString) -> Self {
@@ -451,57 +268,6 @@ impl Hub {
         }
     }
 
-    async fn resolve(&self, ssh: Option<String>, args: Vec<String>, host: String) -> Reply {
-        if args.len() > MAX_SSH_ARGS || args.iter().any(|a| a.len() > MAX_PATH || a.contains('\0'))
-        {
-            return Reply::failed(
-                ErrorCode::InvalidRequest,
-                "too many or too long ssh arguments",
-            );
-        }
-        if let Err(message) = check_host(&host).and(ssh.as_deref().map_or(Ok(()), check_ssh)) {
-            return Reply::failed(ErrorCode::InvalidRequest, message);
-        }
-        let program = self.ssh(ssh.as_deref());
-        let mut argv = vec![program.to_string_lossy().into_owned(), "-G".to_string()];
-        argv.extend(args);
-        argv.extend(["--".into(), host]);
-        let state = config_state(&argv);
-        let cached = {
-            let cache = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
-            cache
-                .get(&argv)
-                .filter(|(seen, _)| *seen == state)
-                .map(|(_, resolved)| resolved.clone())
-        };
-        let resolved = match cached {
-            Some(resolved) => resolved,
-            None => {
-                let output = Command::new(&program)
-                    .args(argv.get(1..).unwrap_or_default())
-                    .stdin(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .kill_on_drop(true)
-                    .output();
-                let resolved = match tokio::time::timeout(CHECK_TIMEOUT, output).await {
-                    Ok(Ok(out)) if out.status.success() => Ok(resolved_from_config(&out.stdout)),
-                    Ok(Ok(_)) => Err("ssh -G failed".to_string()),
-                    Ok(Err(e)) => Err(format!("cannot run ssh: {e}")),
-                    Err(_) => Err("ssh -G timed out".to_string()),
-                };
-                if resolved.is_ok() {
-                    let mut cache = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
-                    cache.insert(argv, (state, resolved.clone()));
-                }
-                resolved
-            }
-        };
-        match resolved {
-            Ok(resolved) => Reply::ok(resolved),
-            Err(message) => Reply::failed(ErrorCode::ResolveFailed, message),
-        }
-    }
-
     fn reset(&self, control_path: &str, host: &str) -> Reply {
         let matches = |t: &Target| t.control_path == control_path && t.host == host;
         let dropped = {
@@ -546,7 +312,7 @@ impl Hub {
         &self,
         target: &Target,
         command: &str,
-        become_: Option<&Become>,
+        become_: Option<&agent::Become>,
         opts: &AgentOptions,
     ) -> Reply {
         let launch = Launch {
@@ -660,30 +426,6 @@ impl Hub {
     }
 }
 
-fn superseded_by(old: &Target, new: &Target) -> bool {
-    old.become_user.is_some()
-        && old.become_user == new.become_user
-        && old.become_key != new.become_key
-        && old.control_path == new.control_path
-        && old.host == new.host
-        && old.audit == new.audit
-        && old.ssh_args == new.ssh_args
-}
-
-pub const AGENT_IDLE: Duration = Duration::from_secs(600);
-pub const AGENT_LIFETIME: Duration = Duration::from_secs(3600);
-const FDS_PER_AGENT: u64 = 8;
-const RESERVED_FDS: u64 = 64;
-const MAX_AGENTS: u64 = 4096;
-
-fn agent_cap() -> usize {
-    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
-    let budget = limit.current.map_or(MAX_AGENTS, |n| {
-        n.saturating_sub(RESERVED_FDS) / FDS_PER_AGENT
-    });
-    usize::try_from(budget.clamp(1, MAX_AGENTS)).unwrap_or(1)
-}
-
 fn remembered(code: ErrorCode) -> Reply {
     Reply::failed(
         code,
@@ -699,16 +441,6 @@ fn random_salt() -> Option<String> {
         return None;
     }
     Some(hex(&bytes))
-}
-
-fn live(guard: &mut OwnedMutexGuard<Option<Agent>>, lifetime: Duration) -> Option<&mut Agent> {
-    if guard
-        .as_ref()
-        .is_some_and(|a| a.is_broken() || (!lifetime.is_zero() && a.age() >= lifetime))
-    {
-        **guard = None;
-    }
-    guard.as_mut()
 }
 
 fn exec_reply(out: agent::Output, hub_ms: f64) -> Reply {
@@ -774,299 +506,28 @@ fn launch_result(agent: &Agent, reused: bool) -> Value {
     })
 }
 
-fn config_value(output: &str, key: &str) -> Option<String> {
-    output
-        .lines()
-        .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
-        .map(str::trim)
-        .filter(|v| !v.is_empty() && *v != "none" && v.len() <= MAX_PATH && printable(v))
-        .map(str::to_owned)
-}
-
-type ConfigState = Vec<Option<(i64, i64, u64, u64)>>;
-type ResolveCache = HashMap<Vec<String>, (ConfigState, Result<Value, String>)>;
-
-const SSH_ARG_OPTIONS: &str = "BbcDEeFIiJLlmOoPpQRSWw";
-const SSH_FLAGS: &str = "1246AaCfGgKkMNnqsTtVvXxYy";
-
-const SESSION_FLAGS_DROPPED: &str = "fGMNnsTtV";
-const SESSION_OPTIONS_DROPPED: &str = "JOQSW";
-const SESSION_CONFIG_DROPPED: &[&str] = &[
-    "controlmaster",
-    "controlpath",
-    "controlpersist",
-    "forkafterauthentication",
-    "proxycommand",
-    "proxyjump",
-    "remotecommand",
-    "requesttty",
-    "sessiontype",
-    "stdinnull",
-];
-
-fn session_args(args: &[String]) -> Result<Vec<String>, String> {
-    let mut kept = Vec::new();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if !arg.starts_with('-') || arg == "-" || arg == "--" || arg.contains('\0') {
-            return Err(format!("unexpected ssh argument {}", one_line(arg)));
-        }
-        for (i, c) in arg.char_indices().skip(1) {
-            if !SSH_ARG_OPTIONS.contains(c) {
-                if !SSH_FLAGS.contains(c) {
-                    return Err(format!("unexpected ssh argument {}", one_line(arg)));
-                }
-                if !SESSION_FLAGS_DROPPED.contains(c) {
-                    kept.push(format!("-{c}"));
-                }
-                continue;
-            }
-            let rest = &arg[i + c.len_utf8()..];
-            let value = if rest.is_empty() {
-                args.next()
-                    .cloned()
-                    .ok_or_else(|| format!("ssh option -{c} needs a value"))?
-            } else {
-                rest.to_string()
-            };
-            if value.contains('\0') {
-                return Err(format!("ssh option -{c} has a NUL byte"));
-            }
-            let dropped = SESSION_OPTIONS_DROPPED.contains(c)
-                || (c == 'o' && SESSION_CONFIG_DROPPED.contains(&config_keyword(&value)?.as_str()));
-            if !dropped {
-                kept.push(format!("-{c}"));
-                kept.push(value);
-            }
-            break;
-        }
-    }
-    Ok(kept)
-}
-
-const SSH_WHITESPACE: &[char] = &[' ', '\t', '\r', '\n'];
-
-fn config_keyword(value: &str) -> Result<String, String> {
-    let rest = value.trim_start_matches(SSH_WHITESPACE);
-    let end = rest
-        .find(|c: char| SSH_WHITESPACE.contains(&c) || c == '=' || c == '"')
-        .unwrap_or(rest.len());
-    match (rest.get(..end), rest.get(end..)) {
-        (Some(keyword), Some(after)) if !keyword.is_empty() && !after.starts_with('"') => {
-            Ok(keyword.to_ascii_lowercase())
-        }
-        _ => Err(format!(
-            "ssh option -o {} is not read the same way by ssh and the hub",
-            one_line(value)
-        )),
-    }
-}
-
-fn config_state(argv: &[String]) -> ConfigState {
-    let mut files = Vec::new();
-    let mut args = argv.iter().skip(2);
-    while let Some(arg) = args.next() {
-        if arg == "--" || !arg.starts_with('-') {
-            break;
-        }
-        for (i, c) in arg.char_indices().skip(1) {
-            if SSH_ARG_OPTIONS.contains(c) {
-                let rest = &arg[i + c.len_utf8()..];
-                let value = if rest.is_empty() {
-                    args.next().cloned()
-                } else {
-                    Some(rest.to_string())
-                };
-                if c == 'F' {
-                    files.extend(value.map(std::path::PathBuf::from));
-                }
-                break;
-            }
-        }
-    }
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    if files.is_empty() {
-        files.extend(home.iter().map(|h| h.join(".ssh/config")));
-        files.push("/etc/ssh/ssh_config".into());
-    }
-    files.extend(home.iter().map(|h| h.join(".ssh")));
-    files.push("/etc/ssh/ssh_config.d".into());
-    files
-        .iter()
-        .map(|path| {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(path)
-                .ok()
-                .map(|m| (m.mtime(), m.mtime_nsec(), m.ino(), m.size()))
-        })
-        .collect()
-}
-
-fn resolved_from_config(output: &[u8]) -> Value {
-    let output = String::from_utf8_lossy(output);
-    json!({
-        "control_path": config_value(&output, "controlpath"),
-        "hostname": config_value(&output, "hostname"),
-        "log_level": config_value(&output, "loglevel"),
-    })
-}
-
-fn printable(s: &str) -> bool {
-    s.chars().all(|c| !c.is_control())
-}
-
-fn check_host(host: &str) -> Result<(), String> {
-    if host.is_empty()
-        || host.starts_with('-')
-        || host.len() > 255
-        || host.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err("invalid host".into());
-    }
-    Ok(())
-}
-
-fn check_ssh(ssh: &str) -> Result<(), String> {
-    let usable = !ssh.is_empty()
-        && ssh.len() <= MAX_PATH
-        && !ssh.contains('\0')
-        && (ssh.starts_with('/') || !ssh.contains('/'));
-    if usable {
-        Ok(())
-    } else {
-        Err("ssh executable must be an absolute path or a bare command name".into())
-    }
-}
-
-fn check_user(user: &str) -> Result<(), String> {
-    if user.is_empty() || !printable(user) || user.len() > 64 {
-        return Err("invalid user".into());
-    }
-    Ok(())
-}
-
-pub fn check_target(target: &Target) -> Result<(), String> {
-    let cp = &target.control_path;
-    if !cp.starts_with('/') || cp.len() > MAX_CONTROL_PATH || !printable(cp) {
-        return Err("control_path must be an absolute path of at most 107 bytes".into());
-    }
-    check_host(&target.host)?;
-    if target.ssh_args.len() > MAX_SSH_ARGS
-        || target
-            .ssh_args
-            .iter()
-            .any(|a| a.len() > MAX_PATH || a.contains('\0'))
-    {
-        return Err("too many or too long ssh arguments".into());
-    }
-    if let Some(user) = &target.become_user {
-        check_user(user)?;
-    }
-    match &target.become_key {
-        Some(key) if target.become_user.is_none() => {
-            return Err(format!("become_key {key} without become_user"));
-        }
-        Some(key)
-            if key.len() != 64 || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
-        {
-            return Err("become_key must be 64 lowercase hex digits".into());
-        }
-        None if target.become_user.is_some() => {
-            return Err("become_user needs a become_key".into());
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn check_env(env: Option<&BTreeMap<String, String>>, python: bool) -> Result<(), Reply> {
-    let Some(env) = env else {
-        return Ok(());
-    };
-    let invalid = |m: &str| Err(Reply::failed(ErrorCode::InvalidRequest, m));
-    if !python {
-        return invalid("env needs python");
-    }
-    if env.len() > MAX_ENV
-        || env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > MAX_ENV_BYTES
-    {
-        return invalid("env too large");
-    }
-    let name = |k: &str| {
-        k.bytes()
-            .enumerate()
-            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
-            && !k.is_empty()
-    };
-    if env.iter().any(|(k, v)| !name(k) || v.contains('\0')) {
-        return invalid("invalid env");
-    }
-    Ok(())
-}
-
-fn check_tty(tty: bool, term: Option<&str>, python: bool) -> Result<(), Reply> {
-    let invalid = |m: &str| Err(Reply::failed(ErrorCode::InvalidRequest, m));
-    if tty && python {
-        return invalid("a module with stdin never gets a tty");
-    }
-    if let Some(term) = term {
-        if !tty {
-            return invalid("term needs tty");
-        }
-        if term.is_empty()
-            || term.len() > MAX_TERM
-            || !term.bytes().all(|b| (0x21..0x7f).contains(&b))
-        {
-            return invalid("invalid term");
-        }
-    }
-    Ok(())
-}
-
-fn check_script(script: Option<&str>, python: bool, stdin: &[u8]) -> Result<(), Reply> {
-    let Some(script) = script else {
-        return Ok(());
-    };
-    check_remote_path(script)?;
-    if !python || !stdin.is_empty() {
-        return Err(Reply::failed(
-            ErrorCode::InvalidRequest,
-            "a script needs python and no stdin",
-        ));
-    }
-    Ok(())
-}
-
-fn check_remote_path(path: &str) -> Result<(), Reply> {
-    if path.starts_with('/') && path.len() <= MAX_PATH && !path.contains('\0') {
-        Ok(())
-    } else {
-        Err(Reply::failed(
-            ErrorCode::InvalidRequest,
-            "path must be absolute",
-        ))
-    }
-}
-
 #[cfg(fuzzing)]
 pub mod fuzz {
-    pub const SSH_ARG_OPTIONS: &str = super::SSH_ARG_OPTIONS;
-    pub const SSH_FLAGS: &str = super::SSH_FLAGS;
-    pub const SESSION_FLAGS_DROPPED: &str = super::SESSION_FLAGS_DROPPED;
-    pub const SESSION_OPTIONS_DROPPED: &str = super::SESSION_OPTIONS_DROPPED;
-    pub const SESSION_CONFIG_DROPPED: &[&str] = super::SESSION_CONFIG_DROPPED;
+    use super::ssh_args;
+
+    pub const SSH_ARG_OPTIONS: &str = ssh_args::SSH_ARG_OPTIONS;
+    pub const SSH_FLAGS: &str = ssh_args::SSH_FLAGS;
+    pub const SESSION_FLAGS_DROPPED: &str = ssh_args::SESSION_FLAGS_DROPPED;
+    pub const SESSION_OPTIONS_DROPPED: &str = ssh_args::SESSION_OPTIONS_DROPPED;
+    pub const SESSION_CONFIG_DROPPED: &[&str] = ssh_args::SESSION_CONFIG_DROPPED;
 
     pub fn session_args(args: &[String]) -> Result<Vec<String>, String> {
-        super::session_args(args)
+        ssh_args::session_args(args)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::pool::superseded_by;
     use super::*;
     use crate::frame::FrameType;
 
-    fn target() -> Target {
+    pub(super) fn target() -> Target {
         Target {
             control_path: "/tmp/cp".into(),
             host: "web1".into(),
@@ -1077,79 +538,12 @@ mod tests {
         }
     }
 
-    fn root(key: char) -> Target {
+    pub(super) fn root(key: char) -> Target {
         Target {
             become_user: Some("root".into()),
             become_key: Some(key.to_string().repeat(64)),
             ..target()
         }
-    }
-
-    #[test]
-    fn requests_parse_strictly() {
-        let r: ClientRequest = serde_json::from_str(
-            r#"{"op":"exec","target":{"control_path":"/c","host":"h","become_user":null},"cmd":"true","python":null}"#,
-        )
-        .unwrap();
-        assert!(r.takes_stdin());
-        assert!(
-            serde_json::from_str::<ClientRequest>(r#"{"op":"stage0","python":"python3","x":1}"#)
-                .is_err()
-        );
-        assert!(serde_json::from_str::<ClientRequest>(r#"{"op":"shell","cmd":"id"}"#).is_err());
-        let launch: ClientRequest = serde_json::from_str(
-            r#"{"op":"launch","target":{"control_path":"/c","host":"h","become_user":"root","audit":false},
-                "command":"sudo x","become":{"success":"S","prompt":"P","fail":[],"missing":[],"password":"pw"},
-                "expected_user":"root","timeout":10}"#,
-        )
-        .unwrap();
-        assert!(!format!("{launch:?}").contains("\"pw\""));
-    }
-
-    #[test]
-    fn a_script_needs_python_an_absolute_path_and_no_stdin() {
-        assert!(check_script(None, false, b"x").is_ok());
-        assert!(check_script(Some("/t/AnsiballZ_ping.py"), true, b"").is_ok());
-        assert!(check_script(Some("/t/AnsiballZ_ping.py"), false, b"").is_err());
-        assert!(check_script(Some("/t/AnsiballZ_ping.py"), true, b"x").is_err());
-        assert!(check_script(Some("t/AnsiballZ_ping.py"), true, b"").is_err());
-        assert!(check_script(Some("/t/a\0b"), true, b"").is_err());
-        let tty_exec = |script: Option<&str>| ExecRequest {
-            target: target(),
-            cmd: "true".into(),
-            python: Some("/usr/bin/python3".into()),
-            script: script.map(String::from),
-            executable: None,
-            env: None,
-            tty: true,
-            term: Some("xterm".into()),
-        };
-        assert!(tty_exec(Some("/t/AnsiballZ_ping.py")).check(b"").is_ok());
-        assert!(tty_exec(None).check(b"").is_err());
-    }
-
-    #[test]
-    fn targets_are_validated() {
-        assert!(check_target(&target()).is_ok());
-        let bad = |f: fn(&mut Target)| {
-            let mut t = target();
-            f(&mut t);
-            check_target(&t).is_err()
-        };
-        assert!(bad(|t| t.control_path = "relative".into()));
-        assert!(bad(|t| t.control_path = format!("/{}", "x".repeat(200))));
-        assert!(bad(|t| t.host = "-oProxyCommand=x".into()));
-        assert!(bad(|t| t.host = "a b".into()));
-        assert!(bad(|t| t.host = String::new()));
-        assert!(bad(|t| t.become_user = Some("ro\not".into())));
-        assert!(check_target(&root('a')).is_ok());
-        assert!(bad(|t| t.become_user = Some("root".into())));
-        assert!(bad(|t| t.become_key = Some("a".repeat(64))));
-        let mut t = root('a');
-        t.become_key = Some("A".repeat(64));
-        assert!(check_target(&t).is_err());
-        t.become_key = Some("a".repeat(63));
-        assert!(check_target(&t).is_err());
     }
 
     #[tokio::test]
@@ -1258,7 +652,7 @@ mod tests {
         }
     }
 
-    fn local_ssh(dir: &std::path::Path) -> OsString {
+    pub(super) fn local_ssh(dir: &std::path::Path) -> OsString {
         use std::os::unix::fs::PermissionsExt;
         let ssh = dir.join("ssh");
         std::fs::write(
@@ -1429,89 +823,6 @@ mod tests {
             ErrorCode::ResolveFailed
         );
         assert_eq!(runs_so_far(), 4);
-    }
-
-    #[test]
-    fn session_args_keep_what_shapes_the_session_and_drop_what_the_hub_decides() {
-        let args: Vec<String> = [
-            "-C",
-            "-o",
-            "ControlMaster=auto",
-            "-o",
-            "ControlPersist=60s",
-            "-o",
-            "Port=22",
-            "-o",
-            "User=\"ops\"",
-            "-o",
-            "SetEnv=LC_X=1",
-            "-J",
-            "bastion",
-            "-o",
-            "ProxyJump bastion",
-            "-tt",
-            "-qA",
-            "-oSendEnv=LC_Y",
-            "-F",
-            "/cfg",
-            "-Sx",
-            "-o",
-            " RequestTTY=force",
-            "-o",
-            "RemoteCommand=id",
-            "-Nn",
-            "-W",
-            "h:22",
-            "-vT",
-        ]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-        assert_eq!(
-            session_args(&args).unwrap(),
-            [
-                "-C",
-                "-o",
-                "Port=22",
-                "-o",
-                "User=\"ops\"",
-                "-o",
-                "SetEnv=LC_X=1",
-                "-q",
-                "-A",
-                "-o",
-                "SendEnv=LC_Y",
-                "-F",
-                "/cfg",
-                "-v",
-            ]
-        );
-        assert!(session_args(&["host".into()]).is_err());
-        assert!(session_args(&["-o".into()]).is_err());
-        assert!(session_args(&["--".into()]).is_err());
-        assert!(session_args(&["--S-".into()]).is_err());
-        for odd in [
-            "\"ProxyCommand\" sh",
-            "Proxy\"Command\" sh",
-            "=ProxyCommand=sh",
-            " = ProxyCommand sh",
-            "\"\"ProxyCommand sh",
-            "",
-            "ControlPath\0x",
-        ] {
-            assert!(session_args(&["-o".into(), odd.into()]).is_err(), "{odd:?}");
-        }
-        assert_eq!(
-            session_args(&[
-                "-o".into(),
-                "\tProxyCommand=sh".into(),
-                "-o".into(),
-                "User=\"a b\"".into()
-            ])
-            .unwrap(),
-            ["-o", "User=\"a b\""]
-        );
-        assert!(session_args(&["-vZ".into()]).is_err());
     }
 
     #[tokio::test]
@@ -2098,20 +1409,6 @@ mod tests {
         assert!(guard.is_none());
     }
 
-    #[test]
-    fn control_path_host_and_log_level_are_read_from_ssh_config_output() {
-        assert_eq!(
-            resolved_from_config(
-                b"user ops\nhostname web1.example\ncontrolpath /tmp/cm-ops@h:22\nloglevel INFO\nport 22\n"
-            ),
-            json!({"control_path": "/tmp/cm-ops@h:22", "hostname": "web1.example", "log_level": "INFO"})
-        );
-        assert_eq!(
-            resolved_from_config(b"controlpath none\nhostnamex y\nloglevel \x1b[31m\n"),
-            json!({"control_path": null, "hostname": null, "log_level": null})
-        );
-    }
-
     #[tokio::test]
     async fn reset_drops_agents_and_failures_for_the_host_only() {
         let hub = Hub::new();
@@ -2163,29 +1460,6 @@ mod tests {
         assert_eq!(dropped(hub.reset("/tmp/cp", "web1")), json!(0));
         assert_eq!(launch(target()).await, json!(false));
         assert_eq!(launch(other).await, json!(true));
-    }
-
-    #[test]
-    fn requests_with_unknown_fields_are_refused() {
-        let target =
-            r#"{"control_path":"/tmp/cp","host":"web1","become_user":null,"become_key":null}"#;
-        let exec = format!(
-            r#"{{"op":"exec","target":{target},"cmd":"true","python":null,"executable":null"#
-        );
-        let parsed = crate::json::parse::<ClientRequest>(format!("{exec}}}").as_bytes()).unwrap();
-        assert!(
-            matches!(parsed, ClientRequest::Exec(ref e) if e.cmd == "true" && !e.tty),
-            "{parsed:?}"
-        );
-        for body in [
-            format!(r#"{exec},"bogus":1}}"#),
-            r#"{"op":"reset","control_path":"/tmp/cp","host":"web1","bogus":1}"#.to_string(),
-        ] {
-            assert!(
-                crate::json::parse::<ClientRequest>(body.as_bytes()).is_err(),
-                "{body}"
-            );
-        }
     }
 
     #[tokio::test]
