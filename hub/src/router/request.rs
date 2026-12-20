@@ -2,10 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::Reply;
 use super::validate::{check_env, check_script, check_tty};
+use super::{Reply, invalid};
 use crate::agent::{self, Become, ExecSpec, Tty};
-use crate::messages::ErrorCode;
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
@@ -82,23 +81,21 @@ pub struct ExecRequest {
 impl ExecRequest {
     pub(super) fn check(&self, stdin: &[u8]) -> Result<(), Reply> {
         let python = self.python.is_some();
-        check_env(self.env.as_ref(), python)?;
+        check_env(self.env.as_ref(), python).map_err(invalid)?;
         check_tty(
             self.tty,
             self.term.as_deref(),
             python && self.script.is_none(),
-        )?;
+        )
+        .map_err(invalid)?;
         if self
             .executable
             .as_deref()
             .is_some_and(|e| !agent::valid_interpreter(e) || !e.starts_with('/'))
         {
-            return Err(Reply::failed(
-                ErrorCode::InvalidRequest,
-                "invalid executable",
-            ));
+            return Err(invalid("invalid executable"));
         }
-        check_script(self.script.as_deref(), python, stdin)
+        check_script(self.script.as_deref(), python, stdin).map_err(invalid)
     }
 
     pub(super) fn spec(&self) -> ExecSpec<'_> {

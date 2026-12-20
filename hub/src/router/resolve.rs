@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use super::ssh_args::SSH_ARG_OPTIONS;
-use super::validate::{MAX_PATH, MAX_SSH_ARGS, check_host, check_ssh, printable};
-use super::{CHECK_TIMEOUT, Hub, Reply};
+use super::validate::{MAX_PATH, check_host, check_ssh, check_ssh_args, printable};
+use super::{CHECK_TIMEOUT, Hub, Reply, invalid};
 use crate::messages::ErrorCode;
 
 fn config_value(output: &str, key: &str) -> Option<String> {
@@ -76,15 +76,11 @@ impl Hub {
         args: Vec<String>,
         host: String,
     ) -> Reply {
-        if args.len() > MAX_SSH_ARGS || args.iter().any(|a| a.len() > MAX_PATH || a.contains('\0'))
-        {
-            return Reply::failed(
-                ErrorCode::InvalidRequest,
-                "too many or too long ssh arguments",
-            );
-        }
-        if let Err(message) = check_host(&host).and(ssh.as_deref().map_or(Ok(()), check_ssh)) {
-            return Reply::failed(ErrorCode::InvalidRequest, message);
+        let checked = check_ssh_args(&args)
+            .and(check_host(&host))
+            .and(ssh.as_deref().map_or(Ok(()), check_ssh));
+        if let Err(message) = checked {
+            return invalid(message);
         }
         let program = self.ssh(ssh.as_deref());
         let mut argv = vec![program.to_string_lossy().into_owned(), "-G".to_string()];

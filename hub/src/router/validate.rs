@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::Reply;
 use super::request::Target;
-use crate::messages::ErrorCode;
 
 pub const MAX_STDIN: usize = 64 * 1024 * 1024;
 pub(super) const MAX_PATH: usize = 4096;
@@ -45,20 +43,22 @@ pub(super) fn check_user(user: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn check_ssh_args(args: &[String]) -> Result<(), String> {
+    if args.len() > MAX_SSH_ARGS || args.iter().any(|a| a.len() > MAX_PATH || a.contains('\0')) {
+        return Err("too many or too long ssh arguments".into());
+    }
+    Ok(())
+}
+
 pub fn check_target(target: &Target) -> Result<(), String> {
     let cp = &target.control_path;
     if !cp.starts_with('/') || cp.len() > MAX_CONTROL_PATH || !printable(cp) {
-        return Err("control_path must be an absolute path of at most 107 bytes".into());
+        return Err(format!(
+            "control_path must be an absolute path of at most {MAX_CONTROL_PATH} bytes"
+        ));
     }
     check_host(&target.host)?;
-    if target.ssh_args.len() > MAX_SSH_ARGS
-        || target
-            .ssh_args
-            .iter()
-            .any(|a| a.len() > MAX_PATH || a.contains('\0'))
-    {
-        return Err("too many or too long ssh arguments".into());
-    }
+    check_ssh_args(&target.ssh_args)?;
     if let Some(user) = &target.become_user {
         check_user(user)?;
     }
@@ -79,11 +79,14 @@ pub fn check_target(target: &Target) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn check_env(env: Option<&BTreeMap<String, String>>, python: bool) -> Result<(), Reply> {
+pub(super) fn check_env(
+    env: Option<&BTreeMap<String, String>>,
+    python: bool,
+) -> Result<(), String> {
     let Some(env) = env else {
         return Ok(());
     };
-    let invalid = |m: &str| Err(Reply::failed(ErrorCode::InvalidRequest, m));
+    let invalid = |m: &str| Err(m.to_string());
     if !python {
         return invalid("env needs python");
     }
@@ -104,8 +107,8 @@ pub(super) fn check_env(env: Option<&BTreeMap<String, String>>, python: bool) ->
     Ok(())
 }
 
-pub(super) fn check_tty(tty: bool, term: Option<&str>, python: bool) -> Result<(), Reply> {
-    let invalid = |m: &str| Err(Reply::failed(ErrorCode::InvalidRequest, m));
+pub(super) fn check_tty(tty: bool, term: Option<&str>, python: bool) -> Result<(), String> {
+    let invalid = |m: &str| Err(m.to_string());
     if tty && python {
         return invalid("a module with stdin never gets a tty");
     }
@@ -123,28 +126,22 @@ pub(super) fn check_tty(tty: bool, term: Option<&str>, python: bool) -> Result<(
     Ok(())
 }
 
-pub(super) fn check_script(script: Option<&str>, python: bool, stdin: &[u8]) -> Result<(), Reply> {
+pub(super) fn check_script(script: Option<&str>, python: bool, stdin: &[u8]) -> Result<(), String> {
     let Some(script) = script else {
         return Ok(());
     };
     check_remote_path(script)?;
     if !python || !stdin.is_empty() {
-        return Err(Reply::failed(
-            ErrorCode::InvalidRequest,
-            "a script needs python and no stdin",
-        ));
+        return Err("a script needs python and no stdin".into());
     }
     Ok(())
 }
 
-pub(super) fn check_remote_path(path: &str) -> Result<(), Reply> {
+pub(super) fn check_remote_path(path: &str) -> Result<(), String> {
     if path.starts_with('/') && path.len() <= MAX_PATH && !path.contains('\0') {
         Ok(())
     } else {
-        Err(Reply::failed(
-            ErrorCode::InvalidRequest,
-            "path must be absolute",
-        ))
+        Err("path must be absolute".into())
     }
 }
 

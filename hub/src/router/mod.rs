@@ -182,7 +182,7 @@ impl Hub {
                     "stage0": stage0,
                     "agent_sha256": agent::agent_sha256(),
                 })),
-                Err(e) => Reply::failed(ErrorCode::InvalidRequest, e.to_string()),
+                Err(e) => invalid(e.to_string()),
             },
             ClientRequest::Launch {
                 target,
@@ -203,7 +203,7 @@ impl Hub {
                     ),
                 };
                 if let Err(message) = ssh.as_deref().map_or(Ok(()), check_ssh) {
-                    return Reply::failed(ErrorCode::InvalidRequest, message);
+                    return invalid(message);
                 }
                 let launch = Launch {
                     command: &command,
@@ -236,11 +236,11 @@ impl Hub {
             ClientRequest::Resolve { args, host, ssh } => self.resolve(ssh, args, host).await,
             ClientRequest::Reset { control_path, host } => self.reset(&control_path, &host),
             ClientRequest::Put { target, path, mode } => {
-                if let Err(r) = check_remote_path(&path) {
-                    return r;
+                if let Err(message) = check_remote_path(&path) {
+                    return invalid(message);
                 }
                 if mode.is_some_and(|m| m > 0o777) {
-                    return Reply::failed(ErrorCode::InvalidRequest, "mode must be at most 0o777");
+                    return invalid("mode must be at most 0o777");
                 }
                 let mut guard = match self.checkout(&target) {
                     Ok(g) => g,
@@ -331,7 +331,7 @@ impl Hub {
         opts: &AgentOptions,
     ) -> Reply {
         if let Err(message) = check_target(target) {
-            return Reply::failed(ErrorCode::InvalidRequest, message);
+            return invalid(message);
         }
         if let Some(code) = self.remembered_failure(target) {
             return remembered(code);
@@ -351,7 +351,7 @@ impl Hub {
         }
         let session_args = match session_args(&target.ssh_args) {
             Ok(a) => a,
-            Err(message) => return Reply::failed(ErrorCode::InvalidRequest, message),
+            Err(message) => return invalid(message),
         };
         if let Err(message) = self.check_master(ssh, target).await {
             return Reply::failed(ErrorCode::NoMaster, message);
@@ -458,6 +458,10 @@ fn exec_reply(out: agent::Output, hub_ms: f64) -> Reply {
         stdout: out.stdout,
         stderr: out.stderr,
     }
+}
+
+fn invalid(message: impl Into<String>) -> Reply {
+    Reply::failed(ErrorCode::InvalidRequest, message)
 }
 
 fn need_launch() -> Reply {
