@@ -10,6 +10,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::agent::{self, Agent, AgentError, AgentOptions, Become, OutputSink, elapsed_ms};
 use crate::log::one_line;
+use crate::log_error;
 use crate::messages::ErrorCode;
 use crate::{log_debug, log_info};
 
@@ -682,9 +683,10 @@ fn remembered(code: ErrorCode) -> Reply {
 fn random_salt() -> Option<String> {
     use std::io::Read;
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .ok()?;
+    if let Err(e) = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)) {
+        log_error!("cannot read /dev/urandom for the become salt, become keying is off: {e}");
+        return None;
+    }
     Some(agent::hex(&bytes))
 }
 
