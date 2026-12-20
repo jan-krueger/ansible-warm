@@ -221,7 +221,7 @@
           no_log: true
 
         - name: async command
-          ansible.builtin.command: sh -c 'sleep 1; echo done'
+          ansible.builtin.command: sh -c 'echo done; sleep 1'
           async: 20
           poll: 1
 
