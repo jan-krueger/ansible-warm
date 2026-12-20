@@ -103,14 +103,59 @@ from ansible.utils.path import unfrackpath
 import yaml
 
 
+def _plain(value):
+    if isinstance(value, dict):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return float(value)
+    return str(value)
+
+
+def ssh_option_definitions():
+    connection_loader.get("ssh", class_only=True)
+    return _plain(dict(C.config.get_configuration_definitions("connection", "ssh")))
+
+
+def _mark(entry, field, name_field, collection):
+    if isinstance(entry, dict) and field in entry and name_field not in entry:
+        entry[name_field] = collection
+
+
+def _mark_deprecation(deprecation, collection):
+    for field in ("removed_at_date", "version"):
+        _mark(deprecation, field, "collection_name", collection)
+
+
+def mark_collection(options, collection):
+    for option in options.values():
+        if not isinstance(option, dict):
+            continue
+        _mark(option, "version_added", "version_added_collection", collection)
+        for key in ("env", "ini", "vars"):
+            if isinstance(option.get(key), list):
+                for specifier in option[key]:
+                    _mark(specifier, "version_added", "version_added_collection", collection)
+                    if isinstance(specifier, dict):
+                        _mark_deprecation(specifier.get("deprecated"), collection)
+        _mark_deprecation(option.get("deprecated"), collection)
+        if isinstance(option.get("suboptions"), dict):
+            mark_collection(option["suboptions"], collection)
+    return options
+
+
 def _register_options(module_name):
     parts = module_name.split(".")
     if len(parts) != 6 or parts[0] != "ansible_collections":
         return
     if C.config.get_configuration_definitions("connection", module_name):
         return
-    from ansible_collections.jan_krueger.warm.plugins.doc_fragments import ssh_options
-    options = ssh_options.mark_collection(ssh_options.ssh_option_definitions(), ".".join(parts[1:3]))
+    options = mark_collection(ssh_option_definitions(), ".".join(parts[1:3]))
     options.update(yaml.load(DOCUMENTATION, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))["options"])
     C.config.initialize_plugin_configuration_definitions("connection", module_name, options)
 
