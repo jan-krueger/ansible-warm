@@ -8,8 +8,11 @@
 use std::ffi::OsString;
 
 use ansible_warm_hub::agent::{
-    AGENT_SOURCE, Agent, AgentError, AgentOptions, Become, ExecSpec, stage0,
+    AGENT_SOURCE, Agent, AgentError, AgentOptions, BecomeTalk, ExecSpec, OutputSink, stage0,
 };
+use ansible_warm_hub::frame::FrameType;
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 fn ssh_argv(remote: &str) -> Vec<OsString> {
     let prefix = std::env::var("ANSIBLE_WARM_SSH").expect("ANSIBLE_WARM_SSH is not set");
@@ -22,7 +25,7 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r#"'"'"'"#))
 }
 
-fn sudo(password: Option<&str>) -> (String, Become) {
+fn sudo(password: Option<&str>) -> (String, BecomeTalk) {
     let key = "warmtest";
     let success = format!("BECOME-SUCCESS-{key}");
     let prompt = format!("[sudo via ansible, key={key}] password:");
@@ -32,17 +35,52 @@ fn sudo(password: Option<&str>) -> (String, Become) {
         Some(_) => format!("sudo -H -S -p \"{prompt}\" -u root /bin/sh -c {inner}"),
         None => format!("sudo -H -S -n -u root /bin/sh -c {inner}"),
     };
-    let spec = Become {
+    let (output, mut questions): (OutputSink, _) = mpsc::channel(4);
+    let (answer, answers) = mpsc::channel(1);
+    let password = password.map(str::to_owned);
+    let marker = success.clone();
+    tokio::spawn(async move {
+        let mut seen = (Vec::new(), Vec::new());
+        let mut answered = false;
+        while let Some((kind, chunk)) = questions.recv().await {
+            let stream = if kind == FrameType::Stdout {
+                &mut seen.0
+            } else {
+                &mut seen.1
+            };
+            stream.extend_from_slice(&chunk);
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&seen.0),
+                String::from_utf8_lossy(&seen.1)
+            );
+            let reply = if text.contains("Sorry, try again.") {
+                serde_json::json!({"become": "incorrect"})
+            } else if text.contains("a password is required") {
+                serde_json::json!({"become": "missing"})
+            } else if text.lines().any(|l| l.trim() == marker) {
+                serde_json::json!({"become": "success"})
+            } else if text.contains(&prompt) && !answered {
+                answered = true;
+                serde_json::json!({"become": "password", "password": password.clone().unwrap()})
+            } else {
+                serde_json::json!({"become": "wait"})
+            };
+            if answer
+                .send(Zeroizing::new(reply.to_string().into_bytes()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let talk = BecomeTalk {
         success,
-        prompt: password.map(|_| prompt),
-        fail: vec!["Sorry, try again.".into()],
-        missing: vec![
-            "Sorry, a password is required to run sudo".into(),
-            "sudo: a password is required".into(),
-        ],
-        password: password.map(|p| serde_json::from_value(serde_json::json!(p)).unwrap()),
+        output,
+        answers,
     };
-    (launch, spec)
+    (launch, talk)
 }
 
 async fn connect_plain() -> Agent {
@@ -53,12 +91,12 @@ async fn connect_plain() -> Agent {
 }
 
 async fn connect_root(password: Option<&str>) -> Result<Agent, AgentError> {
-    let (launch, spec) = sudo(password);
+    let (launch, talk) = sudo(password);
     let opts = AgentOptions {
         expected_user: Some("root".into()),
         ..AgentOptions::default()
     };
-    Agent::spawn(&ssh_argv(&launch), &opts, Some(&spec)).await
+    Agent::spawn(&ssh_argv(&launch), &opts, Some(talk)).await
 }
 
 fn become_password() -> Option<String> {

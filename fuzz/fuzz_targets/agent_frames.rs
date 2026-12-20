@@ -1,10 +1,33 @@
 #![no_main]
 
+use std::io;
+use std::pin::Pin;
 use std::sync::OnceLock;
+use std::task::{Context, Poll};
 
 use ansible_warm_hub::agent::fuzz;
 use ansible_warm_hub::frame::{self, FrameType, Limits};
 use libfuzzer_sys::fuzz_target;
+use tokio::io::{AsyncRead, ReadBuf};
+
+struct Drip<'a> {
+    data: &'a [u8],
+    step: usize,
+}
+
+impl AsyncRead for Drip<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let n = self.step.min(self.data.len()).min(buf.remaining());
+        let (head, tail) = self.data.split_at(n);
+        buf.put_slice(head);
+        self.data = tail;
+        Poll::Ready(Ok(()))
+    }
+}
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -55,11 +78,13 @@ fuzz_target!(|data: &[u8]| {
     };
     runtime().block_on(async {
         let mut rest = data;
-        loop {
+        let mut frames = Vec::new();
+        let clean_end = loop {
             let before = rest;
             let frame = match frame::read_frame(&mut rest, &limits).await {
                 Ok(Some(f)) => f,
-                Ok(None) | Err(_) => return,
+                Ok(None) => break true,
+                Err(_) => break false,
             };
             let consumed = &before[..before.len() - rest.len()];
             let mut again = Vec::new();
@@ -68,6 +93,25 @@ fuzz_target!(|data: &[u8]| {
                 .expect("a frame that was read can be written");
             assert_eq!(again, consumed);
             check_body(frame.kind, &frame.body);
+            frames.push(frame);
+        };
+        let step = usize::from(data.first().copied().unwrap_or(0) % 13) + 1;
+        let mut reader = frame::FrameReader::new(Drip { data, step });
+        for expected in &frames {
+            let f = reader
+                .next(&limits)
+                .await
+                .expect("the buffered reader reads what read_frame read")
+                .expect("the buffered reader does not end early");
+            assert_eq!(
+                (f.kind, f.request, f.body.as_slice()),
+                (expected.kind, expected.request, expected.body.as_slice())
+            );
+        }
+        match reader.next(&limits).await {
+            Ok(None) => assert!(clean_end, "the buffered reader ended cleanly on an error"),
+            Ok(Some(_)) => panic!("the buffered reader read a frame read_frame refused"),
+            Err(_) => assert!(!clean_end, "the buffered reader failed on a clean end"),
         }
     });
 });

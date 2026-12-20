@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
 
-use crate::frame::{self, FrameError, FrameType, Limits};
+use crate::frame::{self, FrameError, FrameReader, FrameType, Limits};
 use crate::json::{self, JsonError};
 use crate::messages::{CLIENT_PROTO, ClientHello, ErrorBody, ErrorCode, HubHello};
 use crate::router::{ClientRequest, Hub, MAX_STDIN, Reply};
@@ -183,7 +184,8 @@ where
     W: AsyncWrite + Unpin,
 {
     let limits = &cfg.limits;
-    let Some(first) = frame::read_frame(reader, limits).await? else {
+    let mut frames = FrameReader::new(reader);
+    let Some(first) = frames.next(limits).await? else {
         return Ok(());
     };
     if first.kind != FrameType::Hello {
@@ -197,7 +199,8 @@ where
     let reply = json::encode(&HubHello::new(limits, hub.become_salt()))?;
     frame::write_frame(writer, FrameType::Hello, 0, &reply, limits).await?;
 
-    while let Some(f) = frame::read_frame(reader, limits).await? {
+    let mut late = (0, 0);
+    while let Some(f) = frames.next(limits).await? {
         match f.kind {
             FrameType::Ping => frame::write_frame(writer, FrameType::Pong, 0, &[], limits).await?,
             FrameType::Request => {
@@ -217,33 +220,62 @@ where
                     }
                 };
                 let stdin = if request.takes_stdin() {
-                    collect_stdin(reader, f.request, limits).await?
+                    collect_stdin(&mut frames, f.request, limits).await?
                 } else {
                     Zeroizing::new(Vec::new())
                 };
-                let (output, mut queued) = tokio::sync::mpsc::channel(OUTPUT_QUEUE);
+                let converses = request.converses();
+                let (output, mut queued) = mpsc::channel(OUTPUT_QUEUE);
+                let (answer, answers) = mpsc::channel(1);
+                let mut questions = 0usize;
                 let reply = {
-                    let work = hub.handle_streaming(request, &stdin, output);
+                    let work =
+                        hub.handle_streaming(request, &stdin, output, converses.then_some(answers));
                     tokio::pin!(work);
                     loop {
                         tokio::select! {
                             reply = &mut work => break reply,
                             Some((kind, data)) = queued.recv() => {
                                 frame::write_frame(writer, kind, f.request, &data, limits).await?;
+                                questions += usize::from(converses);
                             }
-                            gone = client_gone(reader) => {
-                                log_debug!("client left during request {}", f.request);
-                                return gone;
+                            incoming = frames.next(limits) => match incoming? {
+                                None => {
+                                    log_debug!("client left during request {}", f.request);
+                                    return Ok(());
+                                }
+                                Some(a) if converses
+                                    && a.kind == FrameType::Stdin
+                                    && a.request == f.request
+                                    && questions > 0 =>
+                                {
+                                    questions -= 1;
+                                    if let Err(mpsc::error::TrySendError::Full(_)) =
+                                        answer.try_send(a.body)
+                                    {
+                                        return Err(ConnError::Protocol(
+                                            "become answer not expected",
+                                        ));
+                                    }
+                                }
+                                Some(_) => {
+                                    return Err(ConnError::Protocol(
+                                        "frame sent during a running request",
+                                    ));
+                                }
                             }
                         }
                     }
                 };
                 while let Some((kind, data)) = queued.recv().await {
                     frame::write_frame(writer, kind, f.request, &data, limits).await?;
+                    questions += usize::from(converses);
                 }
+                late = (f.request, questions);
                 drop(stdin);
                 send_reply(writer, f.request, reply, limits).await?;
             }
+            FrameType::Stdin if f.request == late.0 && late.1 > 0 => late.1 -= 1,
             FrameType::Hello => return Err(ConnError::Protocol("HELLO sent twice")),
             FrameType::Stdin | FrameType::StdinEnd => {
                 return Err(ConnError::Protocol("frame for an unknown request"));
@@ -262,23 +294,15 @@ where
 
 const OUTPUT_QUEUE: usize = 4;
 
-async fn client_gone<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(), ConnError> {
-    let mut byte = [0u8; 1];
-    match reader.read(&mut byte).await {
-        Ok(0) => Ok(()),
-        Ok(_) => Err(ConnError::Protocol("frame sent during a running request")),
-        Err(e) => Err(ConnError::Frame(FrameError::from(e))),
-    }
-}
-
 async fn collect_stdin<R: AsyncRead + Unpin>(
-    reader: &mut R,
+    frames: &mut FrameReader<R>,
     request: u32,
     limits: &Limits,
 ) -> Result<Zeroizing<Vec<u8>>, ConnError> {
     let mut data = Zeroizing::new(Vec::new());
     loop {
-        let f = frame::read_frame(reader, limits)
+        let f = frames
+            .next(limits)
             .await?
             .ok_or(ConnError::Protocol("connection closed during stdin"))?;
         if f.request != request {
@@ -352,10 +376,16 @@ mod tests {
         let limits = cfg.limits;
         let session = async { session(&mut server_r, &mut server_w, &cfg, &hub).await };
         let driver = async move {
-            let hello = br#"{"proto":1,"client":"test","version":"0"}"#;
-            frame::write_frame(&mut client_w, FrameType::Hello, 0, hello, &limits)
-                .await
-                .unwrap();
+            let hello = format!(r#"{{"proto":{CLIENT_PROTO},"client":"test","version":"0"}}"#);
+            frame::write_frame(
+                &mut client_w,
+                FrameType::Hello,
+                0,
+                hello.as_bytes(),
+                &limits,
+            )
+            .await
+            .unwrap();
             frame::read_frame(&mut client_r, &limits)
                 .await
                 .unwrap()
@@ -376,6 +406,157 @@ mod tests {
         .unwrap();
         assert!(result.is_ok(), "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    const BECOME_TARGET: &str = r#"{"control_path":"/tmp/cp","host":"h","become_user":"root","become_key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+
+    fn become_launch(command: &str, timeout: u64) -> String {
+        format!(
+            r#"{{"op":"launch","target":{BECOME_TARGET},"command":{},"become":{{"success":"BECOME-SUCCESS-t"}},"expected_user":null,"timeout":{timeout}}}"#,
+            serde_json::json!(command)
+        )
+    }
+
+    async fn answer<W: AsyncWrite + Unpin>(w: &mut W, id: u32, body: serde_json::Value) {
+        frame::write_frame(
+            w,
+            FrameType::Stdin,
+            id,
+            body.to_string().as_bytes(),
+            &Limits::default(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_become_launch_asks_the_client_and_runs_as_the_launched_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = local_hub(dir.path());
+        let cfg = test_config();
+        let stage0 = crate::agent::stage0("python3", crate::agent::AGENT_SOURCE).unwrap();
+        let command = format!(
+            "printf 'Password: ' >&2; IFS= read -r pw; [ \"$pw\" = good ] || exit 1; echo BECOME-SUCCESS-t; {stage0}"
+        );
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let (mut client_r, mut client_w) = tokio::io::split(client);
+        let (mut server_r, mut server_w) = tokio::io::split(server);
+        let session = async { session(&mut server_r, &mut server_w, &cfg, &hub).await };
+        let driver = async move {
+            let limits = Limits::default();
+            hello(&mut client_r, &mut client_w).await;
+            request(&mut client_w, 1, &become_launch(&command, 10), false).await;
+            let mut said = Vec::new();
+            let reply = loop {
+                let f = frame::read_frame(&mut client_r, &limits)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let reply = match f.kind {
+                    FrameType::Stderr if f.body.starts_with(b"Password") => {
+                        serde_json::json!({"become": "password", "password": "good"})
+                    }
+                    FrameType::Stdout if f.body.starts_with(b"BECOME-SUCCESS-t") => {
+                        serde_json::json!({"become": "success"})
+                    }
+                    FrameType::Stdout | FrameType::Stderr => serde_json::json!({"become": "wait"}),
+                    _ => break f,
+                };
+                said.push(reply["become"].as_str().unwrap().to_owned());
+                answer(&mut client_w, 1, reply).await;
+            };
+            assert_eq!(
+                reply.kind,
+                FrameType::Result,
+                "{:?}",
+                String::from_utf8_lossy(&reply.body)
+            );
+            assert_eq!(said, ["password", "success"]);
+            let run = format!(r#"{{"op":"exec","target":{BECOME_TARGET},"cmd":"echo warm"}}"#);
+            request(&mut client_w, 2, &run, true).await;
+            let out = frame::read_frame(&mut client_r, &limits)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (out.kind, out.body.as_slice()),
+                (FrameType::Stdout, &b"warm\n"[..])
+            );
+            drop(client_w);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(session, driver)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_nobody_asked_for_ends_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = local_hub(dir.path());
+        let unasked = session_error(
+            &hub,
+            vec![
+                (
+                    FrameType::Request,
+                    1,
+                    become_launch("sleep 5", 10).into_bytes(),
+                ),
+                (FrameType::Stdin, 1, br#"{"become":"wait"}"#.to_vec()),
+            ],
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(
+            unasked.contains("frame sent during a running request"),
+            "{unasked}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_arriving_after_the_launch_gave_up_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = local_hub(dir.path());
+        let cfg = test_config();
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let (mut client_r, mut client_w) = tokio::io::split(client);
+        let (mut server_r, mut server_w) = tokio::io::split(server);
+        let session = async { session(&mut server_r, &mut server_w, &cfg, &hub).await };
+        let driver = async move {
+            let limits = Limits::default();
+            hello(&mut client_r, &mut client_w).await;
+            let command = "printf 'Password: ' >&2; sleep 10";
+            request(&mut client_w, 1, &become_launch(command, 1), false).await;
+            let asked = frame::read_frame(&mut client_r, &limits)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(asked.kind, FrameType::Stderr);
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            answer(&mut client_w, 1, serde_json::json!({"become": "wait"})).await;
+            let gave_up = frame::read_frame(&mut client_r, &limits)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(gave_up.kind, FrameType::Error);
+            frame::write_frame(&mut client_w, FrameType::Ping, 0, &[], &limits)
+                .await
+                .unwrap();
+            let pong = frame::read_frame(&mut client_r, &limits)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(pong.kind, FrameType::Pong);
+            drop(client_w);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(session, driver)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_ok(), "{result:?}");
     }
 
     fn local_hub(dir: &std::path::Path) -> Hub {
@@ -400,8 +581,8 @@ mod tests {
 
     async fn hello<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(r: &mut R, w: &mut W) {
         let limits = Limits::default();
-        let hello = br#"{"proto":1,"client":"test","version":"0"}"#;
-        frame::write_frame(w, FrameType::Hello, 0, hello, &limits)
+        let hello = format!(r#"{{"proto":{CLIENT_PROTO},"client":"test","version":"0"}}"#);
+        frame::write_frame(w, FrameType::Hello, 0, hello.as_bytes(), &limits)
             .await
             .unwrap();
         frame::read_frame(r, &limits).await.unwrap().unwrap();

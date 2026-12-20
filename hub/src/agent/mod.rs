@@ -15,7 +15,6 @@ use zeroize::Zeroizing;
 use crate::dedup;
 use crate::frame::{self, FrameError, FrameType, Limits};
 use crate::json::{self, JsonError};
-use crate::secret::Secret;
 use crate::util::{elapsed_ms, sha256_hex};
 use crate::{log_debug, log_info};
 
@@ -23,7 +22,8 @@ mod prompt;
 mod stage0;
 mod wire;
 
-use prompt::{BecomeState, Step};
+pub use prompt::BecomeTalk;
+use prompt::{Answer, BecomeOutput, Marker, parse_answer};
 use stage0::EXIT_INTEGRITY;
 pub use stage0::{AGENT_SOURCE, agent_sha256, stage0, valid_interpreter};
 pub use wire::{AgentHello, AgentResult};
@@ -150,10 +150,6 @@ impl Default for AgentOptions {
 #[serde(deny_unknown_fields)]
 pub struct Become {
     pub success: String,
-    pub prompt: Option<String>,
-    pub fail: Vec<String>,
-    pub missing: Vec<String>,
-    pub password: Option<Secret>,
 }
 
 #[derive(Debug)]
@@ -200,7 +196,7 @@ impl Agent {
     pub async fn spawn(
         argv: &[OsString],
         opts: &AgentOptions,
-        become_: Option<&Become>,
+        become_: Option<BecomeTalk>,
     ) -> Result<Self, AgentError> {
         Self::spawn_with_source(argv, AGENT_SOURCE, opts, become_).await
     }
@@ -209,7 +205,7 @@ impl Agent {
         argv: &[OsString],
         source: &[u8],
         opts: &AgentOptions,
-        become_: Option<&Become>,
+        become_: Option<BecomeTalk>,
     ) -> Result<Self, AgentError> {
         let (program, args) = argv
             .split_first()
@@ -275,11 +271,11 @@ impl Agent {
         &mut self,
         source: &[u8],
         opts: &AgentOptions,
-        become_: Option<&Become>,
+        become_: Option<BecomeTalk>,
     ) -> Result<AgentHello, AgentError> {
         let stderr_rx = self.stderr_rx.take();
-        if let (Some(b), Some(mut rx)) = (become_, stderr_rx) {
-            self.become_handshake(b, &mut rx).await?;
+        if let (Some(mut talk), Some(mut rx)) = (become_, stderr_rx) {
+            self.become_handshake(&mut talk, &mut rx).await?;
         }
         let hello = json::encode(&HubToAgentHello {
             proto: AGENT_PROTO,
@@ -333,47 +329,54 @@ impl Agent {
 
     async fn become_handshake(
         &mut self,
-        b: &Become,
+        talk: &mut BecomeTalk,
         stderr: &mut mpsc::Receiver<Vec<u8>>,
     ) -> Result<(), AgentError> {
-        if b.password
-            .as_ref()
-            .is_some_and(|p| p.expose().contains(&b'\n'))
-        {
-            return Err(AgentError::Bootstrap(
-                "become password contains a newline".into(),
-            ));
-        }
-        let mut st = BecomeState::default();
+        let mut seen = BecomeOutput::default();
         let mut buf = [0u8; 4096];
         let mut stderr_open = true;
+        let mut answered = false;
+        let mut succeeded = false;
         loop {
-            tokio::select! {
+            let (kind, chunk) = tokio::select! {
                 n = self.reader.read(&mut buf) => {
                     let n = n.map_err(FrameError::from)?;
                     let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
-                        while let Ok(Some(chunk)) =
-                            tokio::time::timeout(Duration::from_millis(500), stderr.recv()).await
-                        {
-                            st.push_err(&chunk)?;
-                        }
-                        st.check_failures(b, st.out.len())?;
-                        return Err(AgentError::Bootstrap("connection closed during become".into()));
+                        return Err(self.become_ended(talk, stderr, &mut seen, succeeded).await);
                     };
-                    st.push_out(chunk)?;
+                    seen.push_out(chunk)?;
+                    (FrameType::Stdout, chunk.to_vec())
                 }
                 chunk = stderr.recv(), if stderr_open => match chunk {
-                    Some(chunk) => st.push_err(&chunk)?,
-                    None => stderr_open = false,
+                    Some(chunk) => {
+                        seen.push_err(&chunk)?;
+                        (FrameType::Stderr, chunk)
+                    }
+                    None => {
+                        stderr_open = false;
+                        continue;
+                    }
                 },
+            };
+            if succeeded {
+                if kind == FrameType::Stderr {
+                    continue;
+                }
+                match seen.marker(&talk.success) {
+                    Marker::Complete => return Ok(()),
+                    Marker::Pending => continue,
+                    Marker::Absent => return Err(after_marker()),
+                }
             }
-            match st.step(b)? {
-                Step::Wait => {}
-                Step::Done => return Ok(()),
-                Step::Answer => {
-                    let Some(password) = &b.password else {
-                        return Err(AgentError::BecomeMissing);
-                    };
+            match ask(talk, kind, chunk).await? {
+                Answer::Wait => {}
+                Answer::Password(_) if answered => {
+                    return Err(AgentError::Protocol(
+                        "the client sent the become password twice".into(),
+                    ));
+                }
+                Answer::Password(password) => {
+                    answered = true;
                     let mut line = Zeroizing::new(Vec::with_capacity(password.expose().len() + 1));
                     line.extend_from_slice(password.expose());
                     line.push(b'\n');
@@ -383,8 +386,41 @@ impl Agent {
                     raw.flush().await.map_err(FrameError::from)?;
                     self.prompted = true;
                 }
+                Answer::Success => match seen.marker(&talk.success) {
+                    Marker::Complete => return Ok(()),
+                    Marker::Pending => succeeded = true,
+                    Marker::Absent => return Err(after_marker()),
+                },
+                Answer::Incorrect => return Err(AgentError::BecomeIncorrect),
+                Answer::Missing => return Err(AgentError::BecomeMissing),
             }
         }
+    }
+
+    async fn become_ended(
+        &mut self,
+        talk: &mut BecomeTalk,
+        stderr: &mut mpsc::Receiver<Vec<u8>>,
+        seen: &mut BecomeOutput,
+        succeeded: bool,
+    ) -> AgentError {
+        while let Ok(Some(chunk)) =
+            tokio::time::timeout(Duration::from_millis(500), stderr.recv()).await
+        {
+            if succeeded {
+                continue;
+            }
+            if let Err(e) = seen.push_err(&chunk) {
+                return e;
+            }
+            match ask(talk, FrameType::Stderr, chunk).await {
+                Ok(Answer::Incorrect) => return AgentError::BecomeIncorrect,
+                Ok(Answer::Missing) => return AgentError::BecomeMissing,
+                Ok(_) => {}
+                Err(e) => return e,
+            }
+        }
+        AgentError::Bootstrap("connection closed during become".into())
     }
 
     async fn explain(&mut self, e: AgentError) -> AgentError {
@@ -749,6 +785,23 @@ fn describe(status: ExitStatus) -> String {
     }
 }
 
+async fn ask(talk: &mut BecomeTalk, kind: FrameType, chunk: Vec<u8>) -> Result<Answer, AgentError> {
+    talk.output
+        .send((kind, Zeroizing::new(chunk)))
+        .await
+        .map_err(|_| AgentError::Bootstrap("the client left during become".into()))?;
+    let body = talk
+        .answers
+        .recv()
+        .await
+        .ok_or_else(|| AgentError::Bootstrap("the client left during become".into()))?;
+    parse_answer(&body)
+}
+
+fn after_marker() -> AgentError {
+    AgentError::Handshake("unexpected output after the become marker".into())
+}
+
 async fn keep_tail(
     mut stderr: tokio::process::ChildStderr,
     tail: Arc<Mutex<Vec<u8>>>,
@@ -780,7 +833,7 @@ async fn keep_tail(
 
 #[cfg(fuzzing)]
 pub mod fuzz {
-    use super::{AgentHello, AgentResult, Become, BecomeState, RemoteError, Step, clean_result};
+    use super::{AgentHello, AgentResult, RemoteError, clean_result};
     use crate::json;
 
     pub const MAX_REASON: usize = super::wire::MAX_REASON;
@@ -801,62 +854,17 @@ pub mod fuzz {
             .map(|e| (e.code, e.message))
     }
 
-    #[derive(Debug, PartialEq, Eq)]
-    pub enum Event {
-        Wait,
-        Answer,
-        Done,
-        Failed,
+    pub fn become_answer(body: &[u8]) -> Option<String> {
+        super::parse_answer(body).ok().map(|a| format!("{a:?}"))
     }
 
-    #[derive(Debug)]
-    pub struct BecomeDriver {
-        state: BecomeState,
-        become_: Become,
-    }
-
-    impl BecomeDriver {
-        pub fn new(
-            success: String,
-            prompt: Option<String>,
-            fail: Vec<String>,
-            missing: Vec<String>,
-        ) -> Self {
-            Self {
-                state: BecomeState::default(),
-                become_: Become {
-                    success,
-                    prompt,
-                    fail,
-                    missing,
-                    password: None,
-                },
-            }
-        }
-
-        pub fn push(&mut self, to_stderr: bool, chunk: &[u8]) -> Event {
-            let pushed = if to_stderr {
-                self.state.push_err(chunk)
-            } else {
-                self.state.push_out(chunk)
-            };
-            if pushed.is_err() {
-                return Event::Failed;
-            }
-            match self.state.step(&self.become_) {
-                Ok(Step::Wait) => Event::Wait,
-                Ok(Step::Answer) => Event::Answer,
-                Ok(Step::Done) => Event::Done,
-                Err(_) => Event::Failed,
-            }
-        }
-
-        pub fn stdout(&self) -> &[u8] {
-            &self.state.out
-        }
-
-        pub fn stderr(&self) -> &[u8] {
-            &self.state.err
+    pub fn become_marker(success: &str, out: &[u8]) -> Option<bool> {
+        let mut seen = super::BecomeOutput::default();
+        seen.push_out(out).ok()?;
+        match seen.marker(success) {
+            super::Marker::Complete => Some(true),
+            super::Marker::Pending => Some(false),
+            super::Marker::Absent => None,
         }
     }
 }
@@ -1306,14 +1314,65 @@ esac
 exit 1
 "#;
 
-    pub(super) fn become_spec(password: Option<&str>) -> Become {
-        Become {
+    const PROMPT: &str = "[sudo via ansible, key=k1] password:";
+
+    fn sudo_client(password: Option<&str>) -> (BecomeTalk, tokio::task::JoinHandle<Vec<String>>) {
+        let (output, mut questions): (OutputSink, _) = mpsc::channel(4);
+        let (answer, answers) = mpsc::channel(1);
+        let password = password.map(str::to_owned);
+        let client = tokio::spawn(async move {
+            let mut seen = (Vec::new(), Vec::new());
+            let mut said = Vec::new();
+            let mut answered = false;
+            while let Some((kind, chunk)) = questions.recv().await {
+                let stream = if kind == FrameType::Stdout {
+                    &mut seen.0
+                } else {
+                    &mut seen.1
+                };
+                stream.extend_from_slice(&chunk);
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&seen.0),
+                    String::from_utf8_lossy(&seen.1)
+                );
+                let prompts = text.matches(PROMPT).count();
+                let reply = if text.contains("Sorry, try again.") || (answered && prompts > 1) {
+                    serde_json::json!({"become": "incorrect"})
+                } else if text.contains("sudo: a password is required") {
+                    serde_json::json!({"become": "missing"})
+                } else if text.lines().any(|l| l.trim() == "BECOME-SUCCESS-k1") {
+                    serde_json::json!({"become": "success"})
+                } else if prompts > 0 && !answered {
+                    answered = true;
+                    match &password {
+                        Some(p) => serde_json::json!({"become": "password", "password": p}),
+                        None => serde_json::json!({"become": "missing"}),
+                    }
+                } else {
+                    serde_json::json!({"become": "wait"})
+                };
+                said.push(reply["become"].as_str().unwrap().to_owned());
+                if answer
+                    .send(Zeroizing::new(reply.to_string().into_bytes()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            said
+        });
+        let talk = BecomeTalk {
             success: "BECOME-SUCCESS-k1".into(),
-            prompt: Some("[sudo via ansible, key=k1] password:".into()),
-            fail: vec!["Sorry, try again.".into()],
-            missing: vec!["sudo: a password is required".into()],
-            password: password.map(|p| serde_json::from_value(serde_json::json!(p)).unwrap()),
-        }
+            output,
+            answers,
+        };
+        (talk, client)
+    }
+
+    fn become_talk() -> BecomeTalk {
+        sudo_client(None).0
     }
 
     async fn fake_sudo(
@@ -1336,7 +1395,8 @@ exit 1
             hello_timeout: Duration::from_secs(5),
             ..AgentOptions::default()
         };
-        let r = Agent::spawn(&argv, &opts, Some(&become_spec(password))).await;
+        let (talk, _client) = sudo_client(password);
+        let r = Agent::spawn(&argv, &opts, Some(talk)).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         (r, std::fs::read(&log).unwrap())
     }
@@ -1353,9 +1413,8 @@ exit 1
             ..AgentOptions::default()
         };
         let started = std::time::Instant::now();
-        let e = Agent::spawn(&argv, &opts, Some(&become_spec(Some("pw"))))
-            .await
-            .unwrap_err();
+        let (talk, _client) = sudo_client(Some("pw"));
+        let e = Agent::spawn(&argv, &opts, Some(talk)).await.unwrap_err();
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "{:?}",
@@ -1506,7 +1565,7 @@ exit 1
             "-c".into(),
             "echo 'sudo: a password is required' >&2; exit 1".into(),
         ];
-        let e = Agent::spawn(&argv, &AgentOptions::default(), Some(&become_spec(None)))
+        let e = Agent::spawn(&argv, &AgentOptions::default(), Some(become_talk()))
             .await
             .unwrap_err();
         assert!(matches!(e, AgentError::BecomeMissing), "{e}");
@@ -1526,7 +1585,7 @@ exit 1
             "-c".into(),
             "printf 'BECOME-SUCCESS-k1\\njunk\\n'; sleep 5".into(),
         ];
-        let e = Agent::spawn(&argv, &AgentOptions::default(), Some(&become_spec(None)))
+        let e = Agent::spawn(&argv, &AgentOptions::default(), Some(become_talk()))
             .await
             .unwrap_err();
         assert!(matches!(e, AgentError::Handshake(_)), "{e}");
@@ -1535,13 +1594,103 @@ exit 1
             "-c".into(),
             "echo BECOME-SUCCESS-k1; sleep 0.2; echo junk; sleep 1".into(),
         ];
-        let r = Agent::spawn(&argv, &AgentOptions::default(), Some(&become_spec(None))).await;
+        let r = Agent::spawn(&argv, &AgentOptions::default(), Some(become_talk())).await;
         assert!(r.is_err());
     }
 
-    #[test]
-    fn become_debug_output_hides_the_password() {
-        let shown = format!("{:?}", become_spec(Some("hunter2")));
-        assert!(!shown.contains("hunter2"));
+    #[tokio::test]
+    async fn the_marker_may_arrive_before_its_newline() {
+        let argv: Vec<OsString> = vec![
+            "sh".into(),
+            "-c".into(),
+            "printf BECOME-SUCCESS-k1; sleep 0.2; echo; eval \"$1\"".into(),
+            "split".into(),
+            stage0("python3", AGENT_SOURCE).unwrap().into(),
+        ];
+        let (talk, client) = sudo_client(None);
+        let mut agent = Agent::spawn(&argv, &AgentOptions::default(), Some(talk))
+            .await
+            .unwrap();
+        agent.ping().await.unwrap();
+        assert_eq!(client.await.unwrap(), ["success"]);
+    }
+
+    #[tokio::test]
+    async fn every_become_chunk_waits_for_its_answer() {
+        let argv: Vec<OsString> = vec![
+            "sh".into(),
+            "-c".into(),
+            "echo one >&2; sleep 0.2; echo two; sleep 0.2; echo BECOME-SUCCESS-k1; eval \"$1\""
+                .into(),
+            "chunks".into(),
+            stage0("python3", AGENT_SOURCE).unwrap().into(),
+        ];
+        let (talk, client) = sudo_client(None);
+        let agent = Agent::spawn(&argv, &AgentOptions::default(), Some(talk)).await;
+        assert!(agent.is_ok());
+        assert_eq!(client.await.unwrap(), ["wait", "wait", "success"]);
+    }
+
+    #[tokio::test]
+    async fn a_client_leaving_during_become_ends_the_launch() {
+        let argv: Vec<OsString> = vec![
+            "sh".into(),
+            "-c".into(),
+            format!("printf '{PROMPT}' >&2; sleep 10").into(),
+        ];
+        let (output, mut questions): (OutputSink, _) = mpsc::channel(4);
+        let (answer, answers) = mpsc::channel(1);
+        let talk = BecomeTalk {
+            success: "BECOME-SUCCESS-k1".into(),
+            output,
+            answers,
+        };
+        tokio::spawn(async move {
+            questions.recv().await;
+            drop(answer);
+        });
+        let started = std::time::Instant::now();
+        let e = Agent::spawn(&argv, &AgentOptions::default(), Some(talk))
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(e.to_string().contains("client left"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_second_password_answer_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("answers");
+        std::fs::write(&log, b"").unwrap();
+        let argv: Vec<OsString> = vec![
+            "sh".into(),
+            "-c".into(),
+            FAKE_SUDO.into(),
+            "fake-sudo".into(),
+            "true".into(),
+            log.clone().into(),
+            "reprompt".into(),
+        ];
+        let (output, mut questions): (OutputSink, _) = mpsc::channel(4);
+        let (answer, answers) = mpsc::channel(1);
+        let talk = BecomeTalk {
+            success: "BECOME-SUCCESS-k1".into(),
+            output,
+            answers,
+        };
+        tokio::spawn(async move {
+            while questions.recv().await.is_some() {
+                let body = br#"{"become":"password","password":"bad"}"#.to_vec();
+                if answer.send(Zeroizing::new(body)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let e = Agent::spawn(&argv, &AgentOptions::default(), Some(talk))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, AgentError::Protocol(_)), "{e}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(std::fs::read(&log).unwrap(), b"bad\n");
     }
 }

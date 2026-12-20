@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use crate::agent::{self, Agent, AgentError, AgentOptions, OutputSink};
+use crate::agent::{self, Agent, AgentError, AgentOptions, BecomeTalk, OutputSink};
 use crate::log::one_line;
 use crate::log_error;
 use crate::messages::ErrorCode;
@@ -64,6 +64,7 @@ impl Reply {
 }
 
 type Slot = Arc<AsyncMutex<Option<Agent>>>;
+pub type Answers = tokio::sync::mpsc::Receiver<zeroize::Zeroizing<Vec<u8>>>;
 
 #[derive(Debug)]
 pub struct Hub {
@@ -174,7 +175,7 @@ impl Hub {
     }
 
     pub async fn handle(&self, request: ClientRequest, stdin: &[u8]) -> Reply {
-        self.route(request, stdin, None).await
+        self.route(request, stdin, None, None).await
     }
 
     pub async fn handle_streaming(
@@ -182,8 +183,9 @@ impl Hub {
         request: ClientRequest,
         stdin: &[u8],
         output: OutputSink,
+        answers: Option<Answers>,
     ) -> Reply {
-        self.route(request, stdin, Some(output)).await
+        self.route(request, stdin, Some(output), answers).await
     }
 
     async fn route(
@@ -191,6 +193,7 @@ impl Hub {
         request: ClientRequest,
         stdin: &[u8],
         output: Option<OutputSink>,
+        answers: Option<Answers>,
     ) -> Reply {
         match request {
             ClientRequest::Stage0 { python } => match agent::stage0(&python, agent::AGENT_SOURCE) {
@@ -221,12 +224,22 @@ impl Hub {
                 if let Err(message) = ssh.as_deref().map_or(Ok(()), check_ssh) {
                     return invalid(message);
                 }
+                let talk = match (become_, output, answers) {
+                    (None, _, _) => None,
+                    (Some(b), Some(output), Some(answers)) => Some(BecomeTalk {
+                        success: b.success,
+                        output,
+                        answers,
+                    }),
+                    (Some(_), _, _) => {
+                        return invalid("become needs a client that answers prompts");
+                    }
+                };
                 let launch = Launch {
                     command: &command,
                     failure_key: python.as_deref().unwrap_or(&command),
-                    become_: become_.as_ref(),
                 };
-                self.launch_via(ssh.as_deref(), &target, &launch, &opts)
+                self.launch_via(ssh.as_deref(), &target, &launch, talk, &opts)
                     .await
             }
             ClientRequest::Exec(req) => {
@@ -328,15 +341,14 @@ impl Hub {
         &self,
         target: &Target,
         command: &str,
-        become_: Option<&agent::Become>,
+        talk: Option<BecomeTalk>,
         opts: &AgentOptions,
     ) -> Reply {
         let launch = Launch {
             command,
             failure_key: command,
-            become_,
         };
-        self.launch_via(None, target, &launch, opts).await
+        self.launch_via(None, target, &launch, talk, opts).await
     }
 
     async fn launch_via(
@@ -344,6 +356,7 @@ impl Hub {
         ssh: Option<&str>,
         target: &Target,
         launch: &Launch<'_>,
+        talk: Option<BecomeTalk>,
         opts: &AgentOptions,
     ) -> Reply {
         if let Err(message) = check_target(target) {
@@ -392,7 +405,7 @@ impl Hub {
             launch.command.into(),
         ]);
         log_debug!("launching agent for {}", target.host);
-        match Agent::spawn(&argv, opts, launch.become_).await {
+        match Agent::spawn(&argv, opts, talk).await {
             Ok(agent) => {
                 if target.become_user.is_some() {
                     self.forget_become_failures(target);
@@ -1062,7 +1075,7 @@ mod tests {
             }
             (out, err)
         });
-        let reply = hub.handle_streaming(exec, b"", sink).await;
+        let reply = hub.handle_streaming(exec, b"", sink, None).await;
         let Reply::Done {
             result,
             stdout,

@@ -12,6 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ansible_warm_hub::frame::{self, FrameType, Limits};
+use ansible_warm_hub::messages::CLIENT_PROTO;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 
@@ -104,10 +105,10 @@ async fn handshake_ping_and_requests() {
     let mut hub = run.start_hub(&[]);
     wait_for(&run.socket());
     let mut s = UnixStream::connect(run.socket()).await.unwrap();
-    let reply = hello(&mut s, 1).await;
+    let reply = hello(&mut s, CLIENT_PROTO).await;
     assert_eq!(reply.kind, FrameType::Hello);
     let v: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
-    assert_eq!(v["proto"], 1);
+    assert_eq!(v["proto"], CLIENT_PROTO);
 
     let limits = Limits::default();
     frame::write_frame(&mut s, FrameType::Ping, 0, &[], &limits)
@@ -177,7 +178,7 @@ async fn oversized_frame_closes_the_connection_and_the_hub_survives() {
     let limits = Limits::default();
 
     let mut s = UnixStream::connect(run.socket()).await.unwrap();
-    hello(&mut s, 1).await;
+    hello(&mut s, CLIENT_PROTO).await;
     let mut header = (u32::MAX).to_be_bytes().to_vec();
     header.push(3);
     header.extend_from_slice(&1u32.to_be_bytes());
@@ -187,7 +188,7 @@ async fn oversized_frame_closes_the_connection_and_the_hub_survives() {
     assert!(frame::read_frame(&mut s, &limits).await.unwrap().is_none());
 
     let mut again = UnixStream::connect(run.socket()).await.unwrap();
-    assert_eq!(hello(&mut again, 1).await.kind, FrameType::Hello);
+    assert_eq!(hello(&mut again, CLIENT_PROTO).await.kind, FrameType::Hello);
 
     hub.kill().unwrap();
     hub.wait().unwrap();

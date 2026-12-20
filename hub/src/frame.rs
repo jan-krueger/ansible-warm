@@ -226,6 +226,85 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     }))
 }
 
+enum Decoded {
+    Frame(Frame, usize),
+    Need(usize),
+}
+
+fn decode(buf: &[u8], limits: &Limits) -> Result<Decoded, FrameError> {
+    let Some(header) = buf.first_chunk::<HEADER_LEN>() else {
+        return Ok(Decoded::Need(HEADER_LEN));
+    };
+    let [l0, l1, l2, l3, kind_byte, r0, r1, r2, r3] = *header;
+    let len = u32::from_be_bytes([l0, l1, l2, l3]);
+    if len < PREFIX_LEN {
+        return Err(FrameError::Length(len));
+    }
+    let kind = FrameType::from_u8(kind_byte).ok_or(FrameError::UnknownType(kind_byte))?;
+    let request = u32::from_be_bytes([r0, r1, r2, r3]);
+    let body_len = len - PREFIX_LEN;
+    check(kind, request, body_len, limits)?;
+    let size = usize::try_from(body_len).map_err(|_| FrameError::Length(len))?;
+    let total = HEADER_LEN + size;
+    let Some(body) = buf.get(HEADER_LEN..total) else {
+        return Ok(Decoded::Need(total));
+    };
+    let frame = Frame {
+        kind,
+        request,
+        body: Zeroizing::new(body.to_vec()),
+    };
+    Ok(Decoded::Frame(frame, total))
+}
+
+pub struct FrameReader<R> {
+    inner: R,
+    buf: Zeroizing<Vec<u8>>,
+}
+
+impl<R> fmt::Debug for FrameReader<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameReader")
+            .field("buffered", &self.buf.len())
+            .finish()
+    }
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: Zeroizing::new(Vec::new()),
+        }
+    }
+
+    pub async fn next(&mut self, limits: &Limits) -> Result<Option<Frame>, FrameError> {
+        loop {
+            let need = match decode(&self.buf, limits)? {
+                Decoded::Frame(frame, used) => {
+                    self.buf = Zeroizing::new(self.buf.get(used..).unwrap_or_default().to_vec());
+                    return Ok(Some(frame));
+                }
+                Decoded::Need(total) => total.max(self.buf.len() + READ_CHUNK),
+            };
+            if self.buf.capacity() < need {
+                let mut grown = Zeroizing::new(Vec::with_capacity(need));
+                grown.extend_from_slice(&self.buf);
+                self.buf = grown;
+            }
+            if self.inner.read_buf(&mut *self.buf).await? == 0 {
+                return if self.buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(FrameError::Truncated)
+                };
+            }
+        }
+    }
+}
+
+const READ_CHUNK: usize = 8 * 1024;
+
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     kind: FrameType,

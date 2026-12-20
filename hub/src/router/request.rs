@@ -56,6 +56,16 @@ pub enum ClientRequest {
 }
 
 impl ClientRequest {
+    pub fn converses(&self) -> bool {
+        matches!(
+            self,
+            Self::Launch {
+                become_: Some(_),
+                ..
+            }
+        )
+    }
+
     pub fn takes_stdin(&self) -> bool {
         matches!(self, Self::Exec(_) | Self::Put { .. })
     }
@@ -115,7 +125,6 @@ impl ExecRequest {
 pub(super) struct Launch<'a> {
     pub command: &'a str,
     pub failure_key: &'a str,
-    pub become_: Option<&'a Become>,
 }
 
 #[cfg(test)]
@@ -136,11 +145,18 @@ mod tests {
         assert!(serde_json::from_str::<ClientRequest>(r#"{"op":"shell","cmd":"id"}"#).is_err());
         let launch: ClientRequest = serde_json::from_str(
             r#"{"op":"launch","target":{"control_path":"/c","host":"h","become_user":"root","audit":false},
-                "command":"sudo x","become":{"success":"S","prompt":"P","fail":[],"missing":[],"password":"pw"},
+                "command":"sudo x","become":{"success":"S"},
                 "expected_user":"root","timeout":10}"#,
         )
         .unwrap();
-        assert!(!format!("{launch:?}").contains("\"pw\""));
+        assert!(launch.converses());
+        assert!(
+            serde_json::from_str::<ClientRequest>(
+                r#"{"op":"launch","target":{"control_path":"/c","host":"h"},"command":"sudo x",
+                    "become":{"success":"S","password":"pw"},"expected_user":"root","timeout":10}"#,
+            )
+            .is_err()
+        );
     }
 
     #[test]

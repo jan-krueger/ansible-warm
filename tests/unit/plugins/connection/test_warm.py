@@ -49,8 +49,9 @@ def read_frame(conn):
 
 
 class FakeHub:
-    def __init__(self, behaviour, limits=None, hello=None, path=None):
+    def __init__(self, behaviour, limits=None, hello=None, path=None, takes_stdin=True):
         self.limits = limits or {"data": 65536}
+        self.takes_stdin = takes_stdin
         self.hello = hello or frame(warm.HELLO, 0, json.dumps({"proto": warm.PROTO, "limits": self.limits}).encode())
         self.dir = tempfile.mkdtemp()
         self.path = path or os.path.join(self.dir, "hub.sock")
@@ -74,7 +75,7 @@ class FakeHub:
             if received is None:
                 return
             request = received[1]
-            while True:
+            while self.takes_stdin:
                 f = read_frame(conn)
                 if f is not None:
                     self.frames.append((f[0], len(f[2])))
@@ -661,7 +662,7 @@ class LaunchTests(unittest.TestCase):
         calls = []
 
         class Client:
-            def call(self, request, stdin=None):
+            def call(self, request, stdin=None, converse=None):
                 calls.append(dict(request))
                 if request["op"] == "stage0":
                     return {"stage0": "stage0 for " + request["python"]}, b"", b""
@@ -803,7 +804,7 @@ class InterruptedCallTests(unittest.TestCase):
         class TaskTimeout(Exception):
             pass
 
-        def interrupt(request):
+        def interrupt(request, converse=None):
             raise TaskTimeout()
 
         hub = FakeHub(answer_error)
@@ -902,6 +903,135 @@ class BecomeKeyTests(unittest.TestCase):
 
     def test_without_a_salt_there_is_no_key(self):
         self.assertIsNone(self.key(types.SimpleNamespace(become_salt=None), become_pass="pw"))
+
+def become(name, **options):
+    from ansible.plugins.loader import shell_loader
+    plugin = become_loader.get(name)
+    plugin.set_options(direct=dict({"become_user": "root"}, **options))
+    plugin.build_become_command("echo hi", shell_loader.get("sh"))
+    return plugin
+
+
+SUDO_PROMPT = "[sudo via ansible, key=%s] password:"
+
+
+class BecomeConversationTests(unittest.TestCase):
+    def talk(self, plugin, *chunks):
+        conversation = warm._BecomeConversation(plugin, PlayContext(), 10)
+        return [conversation(kind, data)["become"] for kind, data in chunks], conversation
+
+    def test_the_port_examines_output_exactly_like_ansible_builtin_ssh(self):
+        from ansible.plugins.connection import ssh as vanilla
+        cases = [
+            ("sudo", {"become_pass": "pw"}, [b"[sudo via ansible, key=K] password:", b"Sorry, try again.\n"]),
+            ("sudo", {}, [b"sudo: a password is required\n", b"Sorry, a password is required to run sudo\n"]),
+            ("su", {"become_pass": "pw"}, [b"Password: ", b"\n", b"su: Authentication failure\n"]),
+            ("su", {}, [b"Password: ", b"su: Authentication fail", b"ure\nmore"]),
+            ("su", {"become_pass": "pw"}, [b"debug1: Password: \n", b"debug3: su: Authentication failure\n"]),
+            ("sudo", {"become_pass": "pw"}, [b"motd\nBECOME-SUC", b"CESS-K \r\nrest\n", b"partial"]),
+            ("su", {"become_pass": "pw"}, [b"\xff\xfe broken\n", b"Passwort: ", b"\xe5\xaf\x86\xe7\xa0\x81\xef\xbc\x9a"]),
+        ]
+        for name, options, chunks in cases:
+            plugin = become(name, **options)
+            plugin.success = "BECOME-SUCCESS-K"
+            if name == "sudo" and options:
+                plugin.prompt = SUDO_PROMPT % "K"
+            ours = warm._BecomeConversation(plugin, PlayContext(), 10)
+            theirs = types.SimpleNamespace(become=plugin, _flags=dict(
+                become_prompt=False, become_success=False, become_error=False, become_nopasswd_error=False))
+            pending = b""
+            for chunk in chunks:
+                expected = vanilla.Connection._examine_output(theirs, "stderr", "awaiting_prompt", pending + chunk, True)
+                got = ours._examine(pending + chunk)
+                self.assertEqual(got, expected, (name, chunk))
+                pending = got[1]
+                flags = {"prompt": theirs._flags["become_prompt"], "success": theirs._flags["become_success"],
+                         "error": theirs._flags["become_error"], "nopasswd": theirs._flags["become_nopasswd_error"]}
+                self.assertEqual(ours.flags, flags, (name, chunk))
+
+    def test_sudo_with_a_password_answers_the_prompt_then_sees_the_marker(self):
+        plugin = become("sudo", become_pass="s3cret")
+        said, conversation = self.talk(plugin, (warm.STDERR, plugin.prompt.encode()),
+                                       (warm.STDOUT, plugin.success.encode() + b"\n"), (warm.STDOUT, b"late"))
+        self.assertEqual(said, ["password", "success", "wait"])
+        self.assertFalse(conversation.waiting)
+
+    def test_the_password_is_the_become_password(self):
+        plugin = become("su", become_pass="s3cret")
+        conversation = warm._BecomeConversation(plugin, PlayContext(), 10)
+        self.assertEqual(conversation(warm.STDERR, b"Password: "), {"become": "password", "password": "s3cret"})
+
+    def test_wrong_and_missing_passwords_are_told_apart(self):
+        sudo = become("sudo", become_pass="pw")
+        self.assertEqual(self.talk(sudo, (warm.STDERR, sudo.prompt.encode()), (warm.STDERR, b"Sorry, try again.\n"))[0],
+                         ["password", "incorrect"])
+        self.assertEqual(self.talk(sudo, (warm.STDERR, sudo.prompt.encode()), (warm.STDERR, sudo.prompt.encode()))[0],
+                         ["password", "incorrect"])
+        self.assertEqual(self.talk(become("sudo"), (warm.STDERR, b"sudo: a password is required\n"))[0], ["missing"])
+        self.assertEqual(self.talk(become("su", become_pass="pw"), (warm.STDERR, b"Password: "),
+                                   (warm.STDERR, b"\nsu: Authentication failure\n"))[0], ["password", "incorrect"])
+
+    def test_su_without_a_password_only_waits_like_ansible_builtin_ssh(self):
+        said, conversation = self.talk(become("su"), (warm.STDERR, b"Password: "))
+        self.assertEqual(said, ["wait"])
+        self.assertTrue(conversation.waiting)
+        self.assertEqual(conversation.timeout, 12)
+
+    def test_the_timeout_reports_the_output_ansible_builtin_ssh_would(self):
+        plugin = become("sudo", become_pass="pw")
+        _, conversation = self.talk(plugin, (warm.STDOUT, b"motd\n"), (warm.STDERR, plugin.prompt.encode()),
+                                    (warm.STDOUT, b"half"))
+        e = conversation.timed_out()
+        self.assertIs(type(e), warm._BECOME_TIMEOUT)
+        self.assertEqual(str(e), str(warm._BECOME_TIMEOUT("Timeout (12s) waiting for privilege escalation prompt: "
+                                                          "motd\n")))
+
+    def test_the_timeout_is_the_exception_ansible_builtin_ssh_raises(self):
+        import inspect
+        from ansible.plugins.connection import ssh as vanilla
+        source = inspect.getsource(vanilla)
+        self.assertIn("raise %s('Timeout (%%ds) waiting for privilege escalation prompt" % warm._BECOME_TIMEOUT.__name__,
+                      source)
+
+
+def converse_with(*answers_wanted):
+    def behaviour(conn, request):
+        for kind, body in answers_wanted:
+            conn.sendall(frame(kind, request, body))
+            f = read_frame(conn)
+            behaviour.answers.append((f[0], f[1], json.loads(f[2])))
+        conn.sendall(frame(warm.RESULT, request, b'{"user": "root"}'))
+    behaviour.answers = []
+    return behaviour
+
+
+class ConversingCallTests(unittest.TestCase):
+    def test_each_become_output_frame_is_answered_for_its_request(self):
+        plugin = become("su", become_pass="pw")
+        behaviour = converse_with((warm.STDERR, b"Password: "), (warm.STDOUT, plugin.success.encode() + b"\n"))
+        hub = FakeHub(behaviour, takes_stdin=False)
+        self.addCleanup(hub.close)
+        client = warm.HubClient(hub.path)
+        self.addCleanup(client.close)
+        conversation = warm._BecomeConversation(plugin, PlayContext(), 10)
+        self.assertEqual(client.call({"op": "launch"}, converse=conversation)[0], {"user": "root"})
+        self.assertEqual(behaviour.answers, [(warm.STDIN, 1, {"become": "password", "password": "pw"}),
+                                             (warm.STDIN, 1, {"become": "success"})])
+        self.assertIsNone(client.sock.gettimeout())
+
+    def test_silence_while_waiting_is_the_timeout_of_ansible_builtin_ssh(self):
+        def silent(conn, request):
+            conn.recv(1)
+        hub = FakeHub(silent, takes_stdin=False)
+        self.addCleanup(hub.close)
+        client = warm.HubClient(hub.path)
+        self.addCleanup(client.close)
+        conversation = warm._BecomeConversation(become("su"), PlayContext(), 10)
+        conversation.timeout = 0.2
+        with self.assertRaises(warm._BECOME_TIMEOUT) as caught:
+            client.call({"op": "launch"}, converse=conversation)
+        self.assertIn("waiting for privilege escalation prompt", str(caught.exception))
+        self.assertTrue(client.broken)
 
 
 class RealPluginTests(unittest.TestCase):

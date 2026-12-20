@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::frame::Limits;
 
-pub const CLIENT_PROTO: u32 = 1;
+pub const CLIENT_PROTO: u32 = 2;
 pub const HUB_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Deserialize, Debug)]

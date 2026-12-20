@@ -76,7 +76,6 @@ options:
       - name: ansible_warm_audit
 """
 
-import gettext
 import hashlib
 import hmac
 import json
@@ -168,7 +167,7 @@ display = Display()
 
 VERSION = "0.2.1"
 HUB = "ansible-warm-hub"
-PROTO = 1
+PROTO = 2
 HELLO = 1
 REQUEST = 2
 STDIN = 3
@@ -183,6 +182,10 @@ HUB_ERRORS = frozenset((
     "become_incorrect", "become_missing", "agent_lost", "agent_retired", "busy", "failed", "resolve_failed",
     "protocol",
 ))
+_ANSIBLE = tuple(int(p) for p in ansible_version.split(".")[:2])
+_BECOME_TIMEOUT = AnsibleConnectionFailure if _ANSIBLE >= (2, 19) else AnsibleError
+_SSH_DEBUG = getattr(ssh_connection, "SSH_DEBUG", re.compile(r"^debug\d+: .*"))
+BECOME_METHODS = ("sudo",)
 LOG_AGENT = "ansible-warm: agent for %s as %s (python %s) in %s"
 LOG_SHELL_SPEED = "ansible-warm: module ran in the shell at vanilla speed: %s"
 LOG_PLAIN = "ansible-warm: %s via plain ssh (%s) total=%s"
@@ -397,7 +400,7 @@ class HubClient:
             raise HubError("protocol", "hub closed the connection")
         return kind, request, body
 
-    def call(self, header, stdin=None):
+    def call(self, header, stdin=None, converse=None):
         if self.broken or self.interrupted:
             raise HubError("unavailable", "the hub connection is no longer usable")
         body = self._json(header)
@@ -420,7 +423,11 @@ class HubClient:
             self.interrupted = True
             raise
         try:
-            kind, body, out, err = self._answer(request)
+            kind, body, out, err = self._answer(request, converse)
+        except socket.timeout:
+            self.broken = True
+            self.close()
+            raise converse.timed_out()
         except (OSError, ValueError, HubError) as e:
             self.broken = True
             code = "lost" if header.get("op") == "exec" else "unavailable"
@@ -435,13 +442,18 @@ class HubClient:
             raise HubError("lost", "the hub answered the command without a status")
         return body, out, err
 
-    def _answer(self, request):
+    def _answer(self, request, converse=None):
         out, err = [], []
         while True:
+            if converse is not None:
+                self.sock.settimeout(converse.timeout if converse.waiting else None)
             kind, req, body = self._recv()
             if req != request:
                 raise HubError("protocol", "answer for another request")
-            if kind == STDOUT:
+            if converse is not None and kind in (STDOUT, STDERR):
+                self._send(STDIN, request, self._json(converse(kind, body)))
+                self.file.flush()
+            elif kind == STDOUT:
                 out.append(body)
             elif kind == STDERR:
                 err.append(body)
@@ -457,6 +469,75 @@ class HubClient:
             pass
         finally:
             self.sock.close()
+
+
+class _BecomeConversation:
+    def __init__(self, become, play_context, timeout):
+        self.become = become
+        self.play_context = play_context
+        self.timeout = 2 + timeout
+        self.prompting = bool(getattr(become, "prompt", None))
+        self.waiting = True
+        self.flags = dict.fromkeys(("prompt", "success", "error", "nopasswd"), False)
+        self.pending = {STDOUT: b"", STDERR: b""}
+        self.stdout = b""
+
+    def _examine(self, b_chunk):
+        output = []
+        for b_line in b_chunk.splitlines(True):
+            suppress = False
+            if _SSH_DEBUG.match(to_text(b_line).rstrip("\r\n")):
+                pass
+            elif self.become.expect_prompt() and self.become.check_password_prompt(b_line):
+                self.flags["prompt"] = suppress = True
+            elif self.become.success and self.become.check_success(b_line):
+                self.flags["success"] = suppress = True
+            elif self.become.check_incorrect_password(b_line):
+                self.flags["error"] = True
+            elif self.become.check_missing_password(b_line):
+                self.flags["nopasswd"] = True
+            if not suppress:
+                output.append(b_line)
+        remainder = b""
+        if output and not output[-1].endswith(b"\n"):
+            remainder = output.pop()
+        return b"".join(output), remainder
+
+    def _outcome(self):
+        if self.flags["success"]:
+            return "success"
+        if self.flags["error"]:
+            return "incorrect"
+        if self.flags["nopasswd"]:
+            return "missing"
+        if self.flags["prompt"]:
+            return "incorrect"
+        return None
+
+    def __call__(self, kind, b_chunk):
+        if not self.waiting:
+            return {"become": "wait"}
+        output, self.pending[kind] = self._examine(self.pending[kind] + b_chunk)
+        if kind == STDOUT:
+            self.stdout += output
+        answer = {"become": "wait"}
+        if self.prompting:
+            if self.flags["prompt"]:
+                self.flags["prompt"] = self.prompting = False
+                password = self.become.get_option("become_pass", playcontext=self.play_context)
+                answer = {"become": "password", "password": to_text(password, errors="surrogate_or_strict")}
+            elif self.flags["success"]:
+                self.prompting = False
+        if not self.prompting:
+            outcome = self._outcome()
+            if outcome is not None:
+                self.waiting = False
+                answer = {"become": outcome}
+        return answer
+
+    def timed_out(self):
+        return _BECOME_TIMEOUT("Timeout (%ds) waiting for privilege escalation prompt: %s" % (
+            self.timeout, to_native(self.stdout)))
 
 
 class _BecomeRecorder:
@@ -477,7 +558,7 @@ class _BecomeRecorder:
         return out
 
 
-_NOT_SSH_ERRORS_IN_STDERR = tuple(int(p) for p in ansible_version.split(".")[:2]) >= (2, 13)
+_NOT_SSH_ERRORS_IN_STDERR = _ANSIBLE >= (2, 13)
 
 
 def _ssh_session_error(rc, out, err, no_log, in_data=None, host=None):
@@ -794,13 +875,15 @@ class Connection(ConnectionBase):
     def _warm_launch(self, client, target, payload):
         python = self._warm_agent_python(payload)
         stage0 = client.call({"op": "stage0", "python": python})[0]["stage0"]
+        timeout = int(self._warm_delegate.get_option("timeout") or 10)
+        conversation = None
         request = {
             "op": "launch",
             "target": target,
             "command": stage0,
             "become": None,
             "expected_user": None,
-            "timeout": int(self._warm_delegate.get_option("timeout") or 10) + 20,
+            "timeout": timeout + 20,
             "ssh": self._warm_ssh_executable(),
             "python": python,
         }
@@ -809,20 +892,11 @@ class Connection(ConnectionBase):
             if b is None:
                 raise HubError("unsupported", "become plugin unavailable")
             request["command"] = b.build_become_command(stage0, self._shell)
-            request["become"] = {
-                "success": b.success,
-                "prompt": b.prompt or None,
-                "fail": [gettext.dgettext(b.name, m) for m in b.fail],
-                "missing": [gettext.dgettext(b.name, m) for m in b.missing],
-                "password": (to_text(b.get_option("become_pass")) if b.get_option("become_pass") not in (None, "")
-                             else None) if b.prompt else None,
-            }
+            request["become"] = {"success": b.success}
             request["expected_user"] = target["become_user"]
+            conversation = _BecomeConversation(b, self._play_context, timeout)
         started = time.monotonic()
-        try:
-            result = client.call(request)[0]
-        finally:
-            request.pop("become", None)
+        result = client.call(request, converse=conversation)[0]
         display.vvv(LOG_AGENT % (
             self._warm_host(), result.get("user"), result.get("python"), _ms(started)), host=self._warm_host())
         if _unprotected(result):
@@ -839,7 +913,7 @@ class Connection(ConnectionBase):
             raise _Fallback("not run through a shell")
         become_user = None
         if inner in self._warm_built:
-            if self.become.name != "sudo":
+            if self.become.name not in BECOME_METHODS:
                 raise _Fallback("become method %s" % self.become.name)
             become_user = self.become.get_option("become_user") or "root"
             inner = self._warm_built[inner]
