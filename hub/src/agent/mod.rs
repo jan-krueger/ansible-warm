@@ -31,13 +31,15 @@ use wire::{HubToAgentHello, RemoteError, WireLimits, clean_result, placeholder_h
 #[cfg(test)]
 use wire::{MAX_REASON, TIMING_ENTRIES, clean_timing, plain_text};
 
-pub const PROTO: u32 = 1;
+pub const AGENT_PROTO: u32 = 1;
 const EXIT_SSH: i32 = 255;
 const MAX_OUTPUT: usize = 512 * 1024 * 1024;
 const STDERR_TAIL: usize = 4096;
 const STDERR_BUDGET: usize = 1 << 20;
 const WRITE_BUFFER: usize = 2 * 1024 * 1024;
 const KNOWN_CAPABILITIES: &[&str] = &["exec", "put", "dedup", "script"];
+pub const REMOTE_STALE: &str = "stale";
+const REMOTE_DEDUP_MISMATCH: &str = "dedup_mismatch";
 
 #[derive(Debug)]
 pub enum AgentError {
@@ -280,7 +282,7 @@ impl Agent {
             self.become_handshake(b, &mut rx).await?;
         }
         let hello = json::encode(&HubToAgentHello {
-            proto: PROTO,
+            proto: AGENT_PROTO,
             agent_sha256: &sha256_hex(source),
             limits: WireLimits {
                 json: self.limits.json,
@@ -303,7 +305,7 @@ impl Agent {
             )));
         }
         let hello: AgentHello = json::parse(&reply.body)?;
-        if hello.proto != PROTO {
+        if hello.proto != AGENT_PROTO {
             return Err(AgentError::Handshake(format!(
                 "protocol {} not supported",
                 hello.proto
@@ -522,11 +524,7 @@ impl Agent {
         )
         .await?;
         if let Some(data) = stdin {
-            let chunk = usize::try_from(self.limits.data).unwrap_or(usize::MAX);
-            for part in data.chunks(chunk) {
-                frame::queue_frame(&mut self.writer, FrameType::Stdin, id, part, &self.limits)
-                    .await?;
-            }
+            frame::queue_chunks(&mut self.writer, FrameType::Stdin, id, data, &self.limits).await?;
             frame::queue_frame(&mut self.writer, FrameType::StdinEnd, id, &[], &self.limits)
                 .await?;
         }
@@ -540,7 +538,7 @@ impl Agent {
             let f = frame::read_frame(&mut self.reader, &self.limits)
                 .await?
                 .ok_or_else(|| AgentError::Protocol("agent closed the channel".into()))?;
-            out.received += f.body.len() + 9;
+            out.received += f.body.len() + frame::HEADER_LEN;
             if f.request != id {
                 return Err(AgentError::Protocol(format!(
                     "{:?} frame for request {} while waiting for {id}",
@@ -628,12 +626,11 @@ impl Agent {
             env,
             tty,
         } = *spec;
-        let (python, script, env) =
-            if script.is_some() && !self.hello.capabilities.iter().any(|c| c == "script") {
-                (None, None, None)
-            } else {
-                (python, script, env)
-            };
+        let (python, script, env) = if script.is_some() && !self.has_capability("script") {
+            (None, None, None)
+        } else {
+            (python, script, env)
+        };
         let mut header = serde_json::json!({
             "op": "exec",
             "cmd": cmd,
@@ -647,10 +644,7 @@ impl Agent {
         if let (Some(script), Some(h)) = (script, header.as_object_mut()) {
             h.insert("script".into(), script.into());
         }
-        if python.is_some()
-            && script.is_none()
-            && self.hello.capabilities.iter().any(|c| c == "dedup")
-        {
+        if python.is_some() && script.is_none() && self.has_capability("dedup") {
             let budget = dedup::STORE_LIMIT.saturating_sub(self.known_bytes);
             let started = std::time::Instant::now();
             let encoded = dedup::encode(stdin, &self.known, budget, &dedup::RECENT);
@@ -680,7 +674,7 @@ impl Agent {
                         }
                         return Ok(out);
                     }
-                    Err(AgentError::Remote { code, message }) if code == "dedup_mismatch" => {
+                    Err(AgentError::Remote { code, message }) if code == REMOTE_DEDUP_MISMATCH => {
                         log_debug!("dedup mismatch ({message}), resending in full");
                         self.known.clear();
                         self.known_bytes = 0;
@@ -693,6 +687,10 @@ impl Agent {
             }
         }
         self.call(&header, Some(stdin), mode).await
+    }
+
+    fn has_capability(&self, name: &str) -> bool {
+        self.hello.capabilities.iter().any(|c| c == name)
     }
 
     fn fits_json_frame(&self, header: &serde_json::Value) -> bool {
@@ -965,7 +963,7 @@ mod tests {
     #[tokio::test]
     async fn handshake_reports_the_agent() {
         let agent = start().await;
-        assert_eq!(agent.hello.proto, PROTO);
+        assert_eq!(agent.hello.proto, AGENT_PROTO);
         assert_eq!(agent.hello.agent_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(agent.hello.uid, rustix::process::geteuid().as_raw());
         if cfg!(target_os = "linux") {

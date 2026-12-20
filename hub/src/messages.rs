@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::frame::Limits;
 
-pub const PROTO: u32 = 1;
+pub const CLIENT_PROTO: u32 = 1;
 pub const HUB_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Deserialize, Debug)]
@@ -32,7 +32,7 @@ impl HubHello {
     pub fn new(limits: &Limits, become_salt: Option<String>) -> Self {
         Self {
             become_salt,
-            proto: PROTO,
+            proto: CLIENT_PROTO,
             hub_version: HUB_VERSION,
             limits: WireLimits {
                 json: limits.json,

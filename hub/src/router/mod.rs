@@ -500,7 +500,7 @@ fn settle(
 ) -> Reply {
     match result {
         Ok(reply) => reply,
-        Err(AgentError::Remote { code, message }) if code == "stale" => {
+        Err(AgentError::Remote { code, message }) if code == agent::REMOTE_STALE => {
             log_debug!("agent for {} retired: {message}", target.host);
             **guard = None;
             Reply::failed(ErrorCode::AgentRetired, message)

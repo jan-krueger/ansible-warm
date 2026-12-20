@@ -133,7 +133,7 @@ fn main() -> ExitCode {
         eprintln!(
             "ansible-warm-hub {} (protocol {})",
             messages::HUB_VERSION,
-            messages::PROTO
+            messages::CLIENT_PROTO
         );
         return ExitCode::SUCCESS;
     }

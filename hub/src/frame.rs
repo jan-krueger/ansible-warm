@@ -5,6 +5,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 const PREFIX_LEN: u32 = 5;
+pub const HEADER_LEN: usize = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameType {
@@ -237,6 +238,20 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+pub async fn queue_chunks<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    kind: FrameType,
+    request: u32,
+    data: &[u8],
+    limits: &Limits,
+) -> Result<(), FrameError> {
+    let chunk = usize::try_from(limits.data).unwrap_or(usize::MAX).max(1);
+    for part in data.chunks(chunk) {
+        queue_frame(writer, kind, request, part, limits).await?;
+    }
+    Ok(())
+}
+
 pub async fn queue_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     kind: FrameType,
@@ -244,15 +259,18 @@ pub async fn queue_frame<W: AsyncWrite + Unpin>(
     body: &[u8],
     limits: &Limits,
 ) -> Result<(), FrameError> {
-    let body_len = u32::try_from(body.len()).map_err(|_| FrameError::TooLarge {
-        kind,
-        len: u32::MAX,
-        max: 0,
-    })?;
+    let body_len = u32::try_from(body.len()).unwrap_or(u32::MAX);
     check(kind, request, body_len, limits)?;
-    let mut prefix = [0u8; 9];
+    let len = body_len
+        .checked_add(PREFIX_LEN)
+        .ok_or(FrameError::TooLarge {
+            kind,
+            len: body_len,
+            max: u32::MAX - PREFIX_LEN,
+        })?;
+    let mut prefix = [0u8; HEADER_LEN];
     let (len_part, rest) = prefix.split_at_mut(4);
-    len_part.copy_from_slice(&(body_len + PREFIX_LEN).to_be_bytes());
+    len_part.copy_from_slice(&len.to_be_bytes());
     let (kind_part, request_part) = rest.split_at_mut(1);
     kind_part.copy_from_slice(&[kind.as_u8()]);
     request_part.copy_from_slice(&request.to_be_bytes());

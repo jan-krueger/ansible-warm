@@ -9,7 +9,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use crate::frame::{self, FrameError, FrameType, Limits};
 use crate::json::{self, JsonError};
-use crate::messages::{ClientHello, ErrorBody, ErrorCode, HubHello, PROTO};
+use crate::messages::{CLIENT_PROTO, ClientHello, ErrorBody, ErrorCode, HubHello};
 use crate::router::{ClientRequest, Hub, MAX_STDIN, Reply};
 use crate::{log_debug, log_error, log_info};
 
@@ -190,7 +190,7 @@ where
         return Err(ConnError::Protocol("first frame must be HELLO"));
     }
     let hello: ClientHello = json::parse(&first.body)?;
-    if hello.proto != PROTO {
+    if hello.proto != CLIENT_PROTO {
         return Err(ConnError::Unsupported);
     }
     log_debug!("client {} {} connected", hello.client, hello.version);
@@ -319,12 +319,8 @@ async fn send_reply<W: AsyncWrite + Unpin>(
             stdout,
             stderr,
         } => {
-            let chunk = usize::try_from(limits.data).unwrap_or(usize::MAX);
-            for (kind, data) in [(FrameType::Stdout, &stdout), (FrameType::Stderr, &stderr)] {
-                for part in data.chunks(chunk) {
-                    frame::write_frame(writer, kind, request, part, limits).await?;
-                }
-            }
+            frame::queue_chunks(writer, FrameType::Stdout, request, &stdout, limits).await?;
+            frame::queue_chunks(writer, FrameType::Stderr, request, &stderr, limits).await?;
             let body = json::encode(&result)?;
             frame::write_frame(writer, FrameType::Result, request, &body, limits).await?;
             Ok(())
