@@ -443,6 +443,96 @@ mod tests {
         )
     }
 
+    async fn session_error(
+        hub: &Hub,
+        frames: Vec<(FrameType, u32, Vec<u8>)>,
+        pause: Duration,
+    ) -> String {
+        let cfg = test_config();
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let (mut client_r, mut client_w) = tokio::io::split(client);
+        let (mut server_r, mut server_w) = tokio::io::split(server);
+        let session = async { session(&mut server_r, &mut server_w, &cfg, hub).await };
+        let driver = async move {
+            let limits = Limits::default();
+            hello(&mut client_r, &mut client_w).await;
+            for (i, (kind, id, body)) in frames.into_iter().enumerate() {
+                if i == 1 {
+                    tokio::time::sleep(pause).await;
+                }
+                if frame::write_frame(&mut client_w, kind, id, &body, &limits)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            (client_r, client_w)
+        };
+        let (result, _client) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(session, driver)
+        })
+        .await
+        .unwrap();
+        match result {
+            Err(e) => e.to_string(),
+            Ok(()) => panic!("the session ended without an error"),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_stdin_for_the_same_request_may_follow_a_request_that_takes_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = local_hub(dir.path());
+        let exec = || (FrameType::Request, 1, exec("true").into_bytes());
+        let other = vec![exec(), (FrameType::Stdin, 2, b"x".to_vec())];
+        assert_eq!(
+            session_error(&hub, other, Duration::ZERO).await,
+            "frame for another request during stdin"
+        );
+        let twice = vec![exec(), exec()];
+        assert_eq!(
+            session_error(&hub, twice, Duration::ZERO).await,
+            "expected STDIN or STDIN_END"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdin_over_the_limit_ends_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = local_hub(dir.path());
+        let chunk = vec![0u8; usize::try_from(Limits::default().data).unwrap()];
+        let mut frames = vec![(FrameType::Request, 1, exec("true").into_bytes())];
+        frames.extend(std::iter::repeat_n(
+            (FrameType::Stdin, 1, chunk.clone()),
+            MAX_STDIN / chunk.len() + 1,
+        ));
+        assert_eq!(
+            session_error(&hub, frames, Duration::ZERO).await,
+            "stdin exceeds the limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_frame_sent_while_a_request_runs_ends_the_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join("ssh");
+        std::fs::write(&ssh, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hub = Hub::with_ssh(ssh.into_os_string());
+        let launch =
+            format!(r#"{{"op":"launch","target":{TARGET},"command":"python3","timeout":10}}"#);
+        let frames = vec![
+            (FrameType::Request, 1, launch.into_bytes()),
+            (FrameType::Ping, 0, Vec::new()),
+        ];
+        assert_eq!(
+            session_error(&hub, frames, Duration::from_millis(200)).await,
+            "frame sent during a running request"
+        );
+    }
+
     #[tokio::test]
     async fn exec_output_reaches_the_client_in_order_before_the_result() {
         let dir = tempfile::tempdir().unwrap();

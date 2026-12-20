@@ -2122,6 +2122,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reset_closes_every_agent_of_the_host_and_keeps_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::with_ssh(local_ssh(dir.path()));
+        let stage0 = agent::stage0("python3", agent::AGENT_SOURCE).unwrap();
+        let opts = AgentOptions::default();
+        let with_env = Target {
+            ssh_args: vec!["-o".into(), "SetEnv=LC_X=1".into()],
+            ..target()
+        };
+        let other = Target {
+            host: "web2".into(),
+            ..target()
+        };
+        let launch = |t: Target| {
+            let (hub, stage0, opts) = (&hub, &stage0, &opts);
+            async move {
+                match hub.launch(&t, stage0, None, opts).await {
+                    Reply::Done { result, .. } => result["reused"].clone(),
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        for t in [target(), with_env.clone(), other.clone()] {
+            assert_eq!(launch(t).await, json!(false));
+        }
+        let dropped = |reply: Reply| match reply {
+            Reply::Done { result, .. } => result["dropped"].clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(dropped(hub.reset("/tmp/cp", "web1")), json!(2));
+        assert_eq!(dropped(hub.reset("/tmp/cp", "web1")), json!(0));
+        assert_eq!(launch(target()).await, json!(false));
+        assert_eq!(launch(other).await, json!(true));
+    }
+
+    #[tokio::test]
     async fn relative_paths_are_refused() {
         let hub = Hub::new();
         let req = ClientRequest::Put {

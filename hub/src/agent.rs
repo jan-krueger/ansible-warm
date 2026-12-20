@@ -1229,7 +1229,7 @@ mod tests {
     async fn handshake_reports_the_agent() {
         let agent = start().await;
         assert_eq!(agent.hello.proto, PROTO);
-        assert_eq!(agent.hello.agent_version, "0.2.0");
+        assert_eq!(agent.hello.agent_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(agent.hello.uid, rustix::process::geteuid().as_raw());
         if cfg!(target_os = "linux") {
             assert!(!agent.hello.dumpable);
@@ -1320,6 +1320,30 @@ mod tests {
             .unwrap();
         assert_eq!(out.stdout, b"plain\n");
         assert_eq!(out.result.mode.as_deref(), Some("shell"));
+    }
+
+    #[tokio::test]
+    async fn a_dedup_mismatch_forgets_what_the_agent_keeps_and_resends_in_full() {
+        let payload = crate::dedup::python_payload("mismatch");
+        let mut first = start().await;
+        let exe = first.hello.executable.clone();
+        let out = first
+            .exec(&exe, Some(&exe), None, None, None, &payload)
+            .await
+            .unwrap();
+        assert!(out.sent < payload.len());
+        assert!(!first.known.is_empty());
+        let mut fresh = start().await;
+        fresh.known = first.known.clone();
+        fresh.known_bytes = first.known_bytes;
+        let out = fresh
+            .exec(&exe, Some(&exe), None, None, None, &payload)
+            .await
+            .unwrap();
+        assert_eq!(out.sent, payload.len());
+        assert!(fresh.known.is_empty());
+        assert_eq!(fresh.known_bytes, 0);
+        fresh.ping().await.unwrap();
     }
 
     #[tokio::test]
