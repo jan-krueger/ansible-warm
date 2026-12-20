@@ -8,12 +8,11 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use crate::agent::{
-    self, Agent, AgentError, AgentOptions, Become, ExecSpec, OutputSink, Tty, elapsed_ms,
-};
+use crate::agent::{self, Agent, AgentError, AgentOptions, Become, ExecSpec, OutputSink, Tty};
 use crate::log::one_line;
 use crate::log_error;
 use crate::messages::ErrorCode;
+use crate::util::{elapsed_ms, hex};
 use crate::{log_debug, log_info};
 
 pub const MAX_STDIN: usize = 64 * 1024 * 1024;
@@ -699,7 +698,7 @@ fn random_salt() -> Option<String> {
         log_error!("cannot read /dev/urandom for the become salt, become keying is off: {e}");
         return None;
     }
-    Some(agent::hex(&bytes))
+    Some(hex(&bytes))
 }
 
 fn live(guard: &mut OwnedMutexGuard<Option<Agent>>, lifetime: Duration) -> Option<&mut Agent> {

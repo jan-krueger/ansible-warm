@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use ansible_warm_hub::agent::sha256_hex;
 use ansible_warm_hub::dedup;
+use ansible_warm_hub::util::sha256_hex;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use libfuzzer_sys::fuzz_target;

@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
@@ -17,6 +16,7 @@ use crate::dedup;
 use crate::frame::{self, FrameError, FrameType, Limits};
 use crate::json::{self, JsonError};
 use crate::secret::Secret;
+use crate::util::{elapsed_ms, sha256_hex};
 use crate::{log_debug, log_info};
 
 pub const AGENT_SOURCE: &[u8] = include_bytes!("../../agent/ansible_warm_agent.py");
@@ -29,23 +29,6 @@ const STDERR_BUDGET: usize = 1 << 20;
 const BECOME_OUTPUT: usize = 64 * 1024;
 const WRITE_BUFFER: usize = 2 * 1024 * 1024;
 const KNOWN_CAPABILITIES: &[&str] = &["exec", "put", "dedup", "script"];
-
-pub fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
-pub fn sha256_hex(data: &[u8]) -> String {
-    hex(&Sha256::digest(data))
-}
-
-pub fn elapsed_ms(started: std::time::Instant) -> f64 {
-    (started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0
-}
 
 pub fn agent_sha256() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();

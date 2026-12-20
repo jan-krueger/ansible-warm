@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use crate::agent::sha256_hex;
+use crate::util::sha256_hex;
 
 pub const MIN_BLOB: usize = 128;
 pub const STORE_LIMIT: usize = 64 * 1024 * 1024;

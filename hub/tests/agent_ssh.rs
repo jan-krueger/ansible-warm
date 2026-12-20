@@ -86,7 +86,7 @@ async fn agent_over_ssh() {
         .unwrap();
     assert!(
         String::from_utf8_lossy(&sum.stdout)
-            .starts_with(&ansible_warm_hub::agent::sha256_hex(&data)),
+            .starts_with(&ansible_warm_hub::util::sha256_hex(&data)),
         "{sum:?}"
     );
     agent
