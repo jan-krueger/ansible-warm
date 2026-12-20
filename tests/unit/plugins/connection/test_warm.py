@@ -22,8 +22,15 @@ os.environ["ANSIBLE_COLLECTIONS_PATH"] = COLLECTIONS
 
 from ansible.errors import AnsibleConnectionFailure
 from ansible.playbook.play_context import PlayContext
+from ansible.plugins import loader as plugin_loader
 from ansible.plugins.loader import become_loader, connection_loader
 
+if hasattr(plugin_loader, "init_plugin_loader"):
+    plugin_loader.init_plugin_loader()
+else:
+    plugin_loader._configure_collection_loader()
+
+shared = importlib.import_module("ansible_collections.jan_krueger.warm.plugins.plugin_utils.warm")
 PLUGIN = os.path.join(COLLECTIONS, "ansible_collections", "jan_krueger", "warm", "plugins", "connection", "ssh.py")
 SPEC = importlib.util.spec_from_file_location("warm_under_test", PLUGIN)
 warm = importlib.util.module_from_spec(SPEC)
@@ -52,7 +59,7 @@ class FakeHub:
     def __init__(self, behaviour, limits=None, hello=None, path=None, takes_stdin=True):
         self.limits = limits or {"data": 65536}
         self.takes_stdin = takes_stdin
-        self.hello = hello or frame(warm.HELLO, 0, json.dumps({"proto": warm.PROTO, "limits": self.limits}).encode())
+        self.hello = hello or frame(shared.HELLO, 0, json.dumps({"proto": shared.PROTO, "limits": self.limits}).encode())
         self.dir = tempfile.mkdtemp()
         self.path = path or os.path.join(self.dir, "hub.sock")
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -79,7 +86,7 @@ class FakeHub:
                 f = read_frame(conn)
                 if f is not None:
                     self.frames.append((f[0], len(f[2])))
-                if f is None or f[0] in (warm.STDIN_END, warm.REQUEST):
+                if f is None or f[0] in (shared.STDIN_END, shared.REQUEST):
                     break
             try:
                 self.behaviour(conn, request)
@@ -93,27 +100,27 @@ class FakeHub:
 
 
 def hang_up(conn, request):
-    conn.sendall(frame(warm.STDOUT, request, b"partial"))
+    conn.sendall(frame(shared.STDOUT, request, b"partial"))
 
 
 def answer_error(conn, request):
-    conn.sendall(frame(warm.ERROR, request, json.dumps({"code": "need_launch", "message": "no agent"}).encode()))
+    conn.sendall(frame(shared.ERROR, request, json.dumps({"code": "need_launch", "message": "no agent"}).encode()))
 
 
 def answer_other_request(conn, request):
-    conn.sendall(frame(warm.RESULT, request + 7, b"{}"))
+    conn.sendall(frame(shared.RESULT, request + 7, b"{}"))
 
 
 def answer(body):
     def send(conn, request):
-        conn.sendall(frame(warm.RESULT, request, body))
+        conn.sendall(frame(shared.RESULT, request, body))
     return send
 
 
 def hello(body, kind=None):
     if not isinstance(body, bytes):
         body = json.dumps(body).encode()
-    return frame(warm.HELLO if kind is None else kind, 0, body)
+    return frame(shared.HELLO if kind is None else kind, 0, body)
 
 
 OPTION_CHECK = r"""
@@ -215,21 +222,21 @@ class ErrorCodeTests(unittest.TestCase):
             body = re.search(r"pub enum ErrorCode \{(.*?)\}", f.read(), re.S).group(1)
         names = re.findall(r"^\s*([A-Z][A-Za-z]*),", body, re.M)
         codes = {re.sub(r"(?<!^)([A-Z])", r"_\1", name).lower() for name in names}
-        self.assertEqual(codes, warm.HUB_ERRORS)
+        self.assertEqual(codes, shared.HUB_ERRORS)
 
     def test_an_unknown_code_from_the_hub_counts_as_a_protocol_error(self):
-        self.assertEqual(warm._hub_error({"code": "something_new", "message": "x"}).code, "protocol")
-        self.assertEqual(warm._hub_error({"code": ["need_launch"]}).code, "protocol")
-        self.assertEqual(warm._hub_error({"code": "need_launch"}).code, "need_launch")
+        self.assertEqual(shared._hub_error({"code": "something_new", "message": "x"}).code, "protocol")
+        self.assertEqual(shared._hub_error({"code": ["need_launch"]}).code, "protocol")
+        self.assertEqual(shared._hub_error({"code": "need_launch"}).code, "need_launch")
 
 
 class LogFormatTests(unittest.TestCase):
     def test_the_lines_the_test_scripts_look_for_match_what_the_plugin_logs(self):
         root = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")
         lines = {
-            "agent": warm.LOG_AGENT % ("web1", "root", "3.11.2", "5ms"),
-            "shell": warm.LOG_SHELL_SPEED % "LANG needs a fresh interpreter",
-            "plain": warm.LOG_PLAIN % ("exec", "busy", "3ms"),
+            "agent": shared.LOG_AGENT % ("web1", "root", "3.11.2", "5ms"),
+            "shell": shared.LOG_SHELL_SPEED % "LANG needs a fresh interpreter",
+            "plain": shared.LOG_PLAIN % ("exec", "ssh", "busy", "3ms"),
         }
         expected = {
             "tests/differential/run.sh": [
@@ -256,9 +263,9 @@ class HubClientTests(unittest.TestCase):
     def call(self, behaviour, header, stdin=b""):
         hub = FakeHub(behaviour)
         try:
-            client = warm.HubClient(hub.path)
+            client = shared.HubClient(hub.path)
             try:
-                with self.assertRaises(warm.HubError) as caught:
+                with self.assertRaises(shared.HubError) as caught:
                     client.call(header, stdin)
                 return caught.exception, client
             finally:
@@ -296,12 +303,12 @@ class HubClientTests(unittest.TestCase):
     def test_a_status_is_only_required_for_commands(self):
         hub = FakeHub(answer(b'{"ok": true}'))
         self.addCleanup(hub.close)
-        client = warm.HubClient(hub.path)
+        client = shared.HubClient(hub.path)
         self.addCleanup(client.close)
         self.assertEqual(client.call({"op": "put"}, b"")[0], {"ok": True})
 
     def test_a_malformed_hello_closes_the_socket_with_a_clear_code(self):
-        proto = warm.PROTO
+        proto = shared.PROTO
         cases = {
             "bad_hello": [
                 hello(b"not json"),
@@ -311,19 +318,19 @@ class HubClientTests(unittest.TestCase):
                 hello({"proto": proto, "limits": {"json": "65536"}}),
                 hello({"proto": proto, "become_salt": "zz"}),
                 hello({"proto": proto, "become_salt": 7}),
-                hello({"proto": proto}, kind=warm.STDOUT),
+                hello({"proto": proto}, kind=shared.STDOUT),
             ],
             "unsupported": [
                 hello({"proto": proto + 1}),
-                hello({"code": "unsupported", "message": "protocol 1 is not supported"}, kind=warm.ERROR),
+                hello({"code": "unsupported", "message": "protocol 1 is not supported"}, kind=shared.ERROR),
             ],
         }
         for code, hellos in cases.items():
             for body in hellos:
                 hub = FakeHub(answer_error, hello=body)
                 try:
-                    with self.assertRaises(warm.HubError) as caught:
-                        warm.HubClient(hub.path)
+                    with self.assertRaises(shared.HubError) as caught:
+                        shared.HubClient(hub.path)
                     self.assertEqual(caught.exception.code, code, body)
                 finally:
                     hub.close()
@@ -331,11 +338,11 @@ class HubClientTests(unittest.TestCase):
     def test_stdin_is_sent_in_chunks_of_the_hubs_data_limit(self):
         hub = FakeHub(answer_error, {"data": 1000})
         self.addCleanup(hub.close)
-        client = warm.HubClient(hub.path)
+        client = shared.HubClient(hub.path)
         self.addCleanup(client.close)
-        with self.assertRaises(warm.HubError):
+        with self.assertRaises(shared.HubError):
             client.call({"op": "exec", "cmd": "true"}, b"x" * 2500)
-        self.assertEqual(hub.frames, [(warm.STDIN, 1000), (warm.STDIN, 1000), (warm.STDIN, 500), (warm.STDIN_END, 0)])
+        self.assertEqual(hub.frames, [(shared.STDIN, 1000), (shared.STDIN, 1000), (shared.STDIN, 500), (shared.STDIN_END, 0)])
 
     def test_hub_errors_pass_through_and_keep_the_client(self):
         e, client = self.call(answer_error, {"op": "exec", "cmd": "true"})
@@ -345,14 +352,14 @@ class HubClientTests(unittest.TestCase):
     def test_requests_over_the_hub_limits_are_not_sent_and_keep_the_client(self):
         hub = FakeHub(answer_error, {"data": 65536, "json": 1024, "stdin": 4096})
         try:
-            client = warm.HubClient(hub.path)
+            client = shared.HubClient(hub.path)
             try:
                 for header, stdin in (({"op": "exec", "cmd": "x" * 2000}, b""), ({"op": "put"}, b"x" * 5000)):
-                    with self.assertRaises(warm.HubError) as caught:
+                    with self.assertRaises(shared.HubError) as caught:
                         client.call(header, stdin)
                     self.assertEqual(caught.exception.code, "too_large")
                     self.assertFalse(client.broken)
-                with self.assertRaises(warm.HubError) as caught:
+                with self.assertRaises(shared.HubError) as caught:
                     client.call({"op": "exec", "cmd": "true"}, b"x" * 4096)
                 self.assertEqual(caught.exception.code, "need_launch")
             finally:
@@ -362,7 +369,7 @@ class HubClientTests(unittest.TestCase):
 
     def test_broken_client_refuses_further_calls(self):
         _, client = self.call(hang_up, {"op": "exec", "cmd": "true"})
-        with self.assertRaises(warm.HubError) as caught:
+        with self.assertRaises(shared.HubError) as caught:
             client.call({"op": "exec", "cmd": "true"}, b"")
         self.assertEqual(caught.exception.code, "unavailable")
 
@@ -378,30 +385,30 @@ class SocketTrustTests(unittest.TestCase):
         shutil.rmtree(self.base, ignore_errors=True)
 
     def test_private_directory_is_accepted(self):
-        self.assertIsNone(warm._private_dir_problem(self.dir))
-        self.assertIsNone(warm._private_dir_problem(os.path.join(self.base, "missing")))
+        self.assertIsNone(shared._private_dir_problem(self.dir))
+        self.assertIsNone(shared._private_dir_problem(os.path.join(self.base, "missing")))
 
     def test_open_symlinked_or_non_directories_are_refused(self):
         os.chmod(self.dir, 0o755)
-        self.assertIn("other users", warm._private_dir_problem(self.dir))
+        self.assertIn("other users", shared._private_dir_problem(self.dir))
         os.chmod(self.dir, 0o700)
         link = os.path.join(self.base, "link")
         os.symlink(self.dir, link)
-        self.assertEqual(warm._private_dir_problem(link), "is not a directory")
+        self.assertEqual(shared._private_dir_problem(link), "is not a directory")
         plain = os.path.join(self.base, "file")
         open(plain, "w").close()
-        self.assertEqual(warm._private_dir_problem(plain), "is not a directory")
+        self.assertEqual(shared._private_dir_problem(plain), "is not a directory")
 
     def test_hub_run_by_another_user_is_not_trusted(self):
         hub = FakeHub(answer_error)
-        saved = warm._peer_uid
-        warm._peer_uid = lambda sock, path: os.getuid() + 1
+        saved = shared._peer_uid
+        shared._peer_uid = lambda sock, path: os.getuid() + 1
         try:
-            with self.assertRaises(warm.HubError) as caught:
-                warm.HubClient(hub.path)
+            with self.assertRaises(shared.HubError) as caught:
+                shared.HubClient(hub.path)
             self.assertEqual(caught.exception.code, "untrusted")
         finally:
-            warm._peer_uid = saved
+            shared._peer_uid = saved
             socket.socket(socket.AF_UNIX).connect(hub.path)
             hub.close()
 
@@ -410,7 +417,7 @@ class SocketTrustTests(unittest.TestCase):
             self.skipTest("no SO_PEERCRED")
         a, b = socket.socketpair()
         with a, b:
-            self.assertEqual(warm._peer_uid(a, "/nonexistent"), os.getuid())
+            self.assertEqual(shared._peer_uid(a, "/nonexistent"), os.getuid())
 
     def test_without_peer_credentials_the_socket_owner_is_checked(self):
         saved = socket.SO_PEERCRED
@@ -418,8 +425,8 @@ class SocketTrustTests(unittest.TestCase):
         try:
             hub = FakeHub(answer_error)
             try:
-                self.assertEqual(warm._peer_uid(None, hub.path), os.getuid())
-                warm.HubClient(hub.path).close()
+                self.assertEqual(shared._peer_uid(None, hub.path), os.getuid())
+                shared.HubClient(hub.path).close()
             finally:
                 hub.close()
         finally:
@@ -430,6 +437,7 @@ class SocketTrustTests(unittest.TestCase):
         started = []
         stub = types.SimpleNamespace(
             _warm_hub=None,
+            _WARM_PLAIN="ssh",
             _warm_hub_failed=False,
             _warm_socket_path=lambda: (self.dir, 4242),
             _warm_start_hub=lambda directory, run: started.append(run) or True,
@@ -443,12 +451,13 @@ class SocketTrustTests(unittest.TestCase):
     def test_a_hub_that_cannot_be_executed_is_not_tried_again_in_the_run(self):
         options = {"warm_hub": os.path.join(self.dir, "missing-hub")}
         warnings = []
-        saved = warm.display.warning
-        warm.display.warning = warnings.append
+        saved = shared.display.warning
+        shared.display.warning = warnings.append
         try:
             for _ in range(3):
                 stub = types.SimpleNamespace(
                     _warm_hub=None,
+                    _WARM_PLAIN="ssh",
                     _warm_hub_failed=False,
                     _warm_socket_path=lambda: (self.dir, 4242),
                     _warm_host=lambda: "web1",
@@ -458,7 +467,7 @@ class SocketTrustTests(unittest.TestCase):
                     stub, directory, run)
                 self.assertIsNone(warm.Connection._warm_client(stub))
         finally:
-            warm.display.warning = saved
+            shared.display.warning = saved
         self.assertEqual(len(warnings), 1, warnings)
         self.assertIn("cannot start the hub", warnings[0])
 
@@ -566,16 +575,16 @@ class HubExecutableTests(unittest.TestCase):
         venv = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, venv, True)
         hub = os.path.join(venv, "ansible-warm-hub")
-        original = warm.sys.executable
-        warm.sys.executable = os.path.join(venv, "python3")
-        self.addCleanup(setattr, warm.sys, "executable", original)
-        self.assertEqual(warm._hub_executable("ansible-warm-hub"), "ansible-warm-hub")
+        original = shared.sys.executable
+        shared.sys.executable = os.path.join(venv, "python3")
+        self.addCleanup(setattr, shared.sys, "executable", original)
+        self.assertEqual(shared._hub_executable("ansible-warm-hub"), "ansible-warm-hub")
         open(hub, "w").close()
-        self.assertEqual(warm._hub_executable("ansible-warm-hub"), "ansible-warm-hub")
+        self.assertEqual(shared._hub_executable("ansible-warm-hub"), "ansible-warm-hub")
         os.chmod(hub, 0o755)
-        self.assertEqual(warm._hub_executable("ansible-warm-hub"), hub)
-        self.assertEqual(warm._hub_executable("/opt/hub"), "/opt/hub")
-        self.assertEqual(warm._hub_executable("my-hub"), "my-hub")
+        self.assertEqual(shared._hub_executable("ansible-warm-hub"), hub)
+        self.assertEqual(shared._hub_executable("/opt/hub"), "/opt/hub")
+        self.assertEqual(shared._hub_executable("my-hub"), "my-hub")
 
 
 class VersionTests(unittest.TestCase):
@@ -584,7 +593,7 @@ class VersionTests(unittest.TestCase):
         with open(cargo) as f:
             section = f.read().split("[workspace.package]", 1)[1]
         version = re.search(r'^version = "([^"]+)"$', section, re.M).group(1)
-        self.assertEqual(warm.VERSION, version)
+        self.assertEqual(shared.VERSION, version)
 
 
 class UnwrapTests(unittest.TestCase):
@@ -618,7 +627,7 @@ class BecomeRecorderTests(unittest.TestCase):
         become = become_loader.get("sudo")
         become.set_options(direct={"become_user": "root"})
         built = {}
-        recorder = warm._BecomeRecorder(become, built)
+        recorder = shared._BecomeRecorder(become, built)
         shell = shell_loader.get("sh")
         wrapped = recorder.build_become_command("echo hi", shell)
         self.assertNotEqual(wrapped, "echo hi")
@@ -638,7 +647,7 @@ class RelaunchTests(unittest.TestCase):
             def call(self, request, data):
                 calls.append(request)
                 if codes:
-                    raise warm.HubError(codes.pop(0), "from the hub")
+                    raise shared.HubError(codes.pop(0), "from the hub")
                 return {"rc": 0}, b"", b""
 
         stub = types.SimpleNamespace(_warm_host=lambda: "web1",
@@ -652,7 +661,7 @@ class RelaunchTests(unittest.TestCase):
 
     def test_other_errors_and_a_second_refusal_are_not_retried(self):
         for codes in (["busy"], ["need_launch", "need_launch"]):
-            with self.assertRaises(warm.HubError) as caught:
+            with self.assertRaises(shared.HubError) as caught:
                 self.call(list(codes))
             self.assertEqual(caught.exception.code, codes[-1])
 
@@ -671,6 +680,8 @@ class LaunchTests(unittest.TestCase):
         stub = types.SimpleNamespace(get_option={"warm_agent_python": "auto"}.get, _warm_host=lambda: "web1",
                                      _warm_delegate=types.SimpleNamespace(get_option={"timeout": 10}.get),
                                      _warm_ssh_executable=lambda: None)
+        stub._warm_timeout = lambda: warm.Connection._warm_timeout(stub)
+        stub._warm_launch_fields = lambda: warm.Connection._warm_launch_fields(stub)
         stub._warm_agent_python = lambda payload: warm.Connection._warm_agent_python(stub, payload)
         warm.Connection._warm_launch(stub, Client(), {"become_user": None}, "/usr/bin/python3")
         self.assertEqual([c["op"] for c in calls], ["stage0", "launch"])
@@ -686,13 +697,13 @@ class SplitEnvTests(unittest.TestCase):
     def test_ansible_env_prefix_is_split_into_variables_and_interpreter(self):
         env = {"http_proxy": "http://p:3128", "ODD": "it's $HOME `x` \"q\" \\ \n end", "EMPTY": ""}
         cmd = self.shell.env_prefix(**env) + " /usr/bin/python3"
-        self.assertEqual(warm._split_env(self.shell, cmd), (env, "/usr/bin/python3"))
+        self.assertEqual(shared._split_env(self.shell, cmd), (env, "/usr/bin/python3"))
 
     def test_anything_else_stays_one_command(self):
         for cmd in ("/usr/bin/python3", "A=1 B=2", "A=$(id) /usr/bin/python3", "A=1 /usr/bin/python3 -u",
                     "A=1  /usr/bin/python3", "1A=x /usr/bin/python3", "A=1 A=2 /usr/bin/python3",
                     "A=\"x\" /usr/bin/python3", "A='x /usr/bin/python3", "cd /tmp; A=1 /usr/bin/python3"):
-            self.assertEqual(warm._split_env(self.shell, cmd), (None, cmd), cmd)
+            self.assertEqual(shared._split_env(self.shell, cmd), (None, cmd), cmd)
 
 
 class SplitScriptTests(unittest.TestCase):
@@ -705,7 +716,7 @@ class SplitScriptTests(unittest.TestCase):
         for env in ({}, {"http_proxy": "http://p:3128", "ODD": "it's $HOME"}):
             cmd = self.shell.build_module_command(self.shell.env_prefix(**env) if env else "", "#!/usr/bin/python3",
                                                   self.path).strip()
-            self.assertEqual(warm._split_script(self.shell, cmd), (env or None, "/usr/bin/python3", self.path), cmd)
+            self.assertEqual(shared._split_script(self.shell, cmd), (env or None, "/usr/bin/python3", self.path), cmd)
 
     def test_anything_else_is_not_a_module_file(self):
         for cmd in ("/usr/bin/python3", "/usr/bin/python3 " + self.path + " /tmp/args",
@@ -714,7 +725,7 @@ class SplitScriptTests(unittest.TestCase):
                     "A=$(id) /usr/bin/python3 " + self.path, "A=1 A=2 /usr/bin/python3 " + self.path,
                     "/usr/bin/python3 '/tmp/a b/AnsiballZ_ping.py'", "X=1 " + self.path,
                     "/usr/bin/python3 -u " + self.path):
-            self.assertIsNone(warm._split_script(self.shell, cmd), cmd)
+            self.assertIsNone(shared._split_script(self.shell, cmd), cmd)
 
 class TtyNoteTests(unittest.TestCase):
     def note(self, info):
@@ -736,16 +747,16 @@ class TtyNoteTests(unittest.TestCase):
 
 class UnprotectedAgentTests(unittest.TestCase):
     def test_only_a_new_linux_agent_that_stayed_dumpable_is_reported(self):
-        self.assertTrue(warm._unprotected({"dumpable": True, "platform": "linux", "reused": False}))
+        self.assertTrue(shared._unprotected({"dumpable": True, "platform": "linux", "reused": False}))
         for result in ({"dumpable": False, "platform": "linux"}, {"dumpable": True, "platform": "freebsd14"},
                        {"dumpable": True, "platform": "linux", "reused": True}, {"platform": "linux"}):
-            self.assertFalse(warm._unprotected(result), result)
+            self.assertFalse(shared._unprotected(result), result)
 
 
 class HubStartTests(unittest.TestCase):
     def stub(self, base, hub):
         options = {"warm_hub": hub}
-        stub = types.SimpleNamespace(_warm_hub=None, _warm_hub_failed=False, get_option=options.get,
+        stub = types.SimpleNamespace(_warm_hub=None, _warm_hub_failed=False, _WARM_PLAIN="ssh", get_option=options.get,
                                      _warm_socket_path=lambda: (base, 4242), _warm_host=lambda: "web1")
         for name in ("_warm_start_hub", "_warm_hub_gave_up"):
             setattr(stub, name, getattr(warm.Connection, name).__get__(stub))
@@ -760,17 +771,17 @@ class HubStartTests(unittest.TestCase):
             f.write("#!/bin/sh\necho 'ansible-warm-hub[1] Error: cannot listen: \033[31mboom' >&2\nexit 1\n")
         os.chmod(hub, 0o700)
         warnings = []
-        original = warm.display.warning
-        warm.display.warning = warnings.append
+        original = shared.display.warning
+        shared.display.warning = warnings.append
         try:
             started = time.monotonic()
             self.assertIsNone(warm.Connection._warm_client(self.stub(base, hub)))
-            self.assertLess(time.monotonic() - started, warm.HUB_START_WAIT)
+            self.assertLess(time.monotonic() - started, shared.HUB_START_WAIT)
             self.assertTrue(os.path.exists(os.path.join(base, "hub-4242.failed")))
             os.unlink(hub)
             self.assertIsNone(warm.Connection._warm_client(self.stub(base, hub)))
         finally:
-            warm.display.warning = original
+            shared.display.warning = original
         self.assertEqual(len(warnings), 1)
         self.assertIn("status 1: ansible-warm-hub[1] Error: cannot listen: ?[31mboom", warnings[0])
 
@@ -783,16 +794,16 @@ class HubStartTests(unittest.TestCase):
         with open(hub_program, "w") as f:
             f.write("#!/bin/sh\ntouch %s\nsleep 30\n" % started)
         os.chmod(hub_program, 0o700)
-        hub = FakeHub(answer_error, hello=hello({"proto": warm.PROTO + 1}), path=os.path.join(base, "hub-4242.sock"))
+        hub = FakeHub(answer_error, hello=hello({"proto": shared.PROTO + 1}), path=os.path.join(base, "hub-4242.sock"))
         self.addCleanup(hub.close)
         warnings = []
-        original = warm.display.warning
-        warm.display.warning = warnings.append
+        original = shared.display.warning
+        shared.display.warning = warnings.append
         try:
             stub = self.stub(base, hub_program)
             self.assertIsNone(warm.Connection._warm_client(stub))
         finally:
-            warm.display.warning = original
+            shared.display.warning = original
         self.assertTrue(stub._warm_hub_failed)
         self.assertFalse(os.path.exists(started))
         self.assertEqual(len(warnings), 1)
@@ -809,18 +820,18 @@ class InterruptedCallTests(unittest.TestCase):
 
         hub = FakeHub(answer_error)
         self.addCleanup(hub.close)
-        client = warm.HubClient(hub.path)
+        client = shared.HubClient(hub.path)
         client._answer = interrupt
         with self.assertRaises(TaskTimeout):
             client.call({"op": "exec"})
         self.assertTrue(client.interrupted)
         self.assertFalse(client.broken)
-        with self.assertRaises(warm.HubError):
+        with self.assertRaises(shared.HubError):
             client.call({"op": "exec"})
         base = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, base, True)
         os.chmod(base, 0o700)
-        stub = types.SimpleNamespace(_warm_hub=client, _warm_hub_failed=False,
+        stub = types.SimpleNamespace(_warm_hub=client, _warm_hub_failed=False, _WARM_PLAIN="ssh",
                                      _warm_socket_path=lambda: (base, 4242), _warm_host=lambda: "web1")
         self.assertIsNone(warm.Connection._warm_client(stub, start=False))
         self.assertIsNone(stub._warm_hub)
@@ -829,6 +840,8 @@ class InterruptedCallTests(unittest.TestCase):
 
 
 class Stub:
+    _WARM_PLAIN = "ssh"
+
     def _warm_host(self):
         return "web1"
 
@@ -836,9 +849,9 @@ class Stub:
 class PlainTests(unittest.TestCase):
     def test_plain_ssh_runs_the_call_and_logs_why_even_when_it_fails(self):
         logged = []
-        stub = types.SimpleNamespace(get_option={"warm_enabled": True}.get, _warm_host=lambda: "web1")
-        saved = warm.display.vvv
-        warm.display.vvv = lambda message, host=None: logged.append(message.split(" total=")[0])
+        stub = types.SimpleNamespace(get_option={"warm_enabled": True}.get, _warm_host=lambda: "web1", _WARM_PLAIN="ssh")
+        saved = shared.display.vvv
+        shared.display.vvv = lambda message, host=None: logged.append(message.split(" total=")[0])
         try:
             self.assertEqual(warm.Connection._warm_plain(stub, "put", "relative path", lambda a, b: (a, b), 1, b=2),
                              (1, 2))
@@ -847,7 +860,7 @@ class PlainTests(unittest.TestCase):
             stub.get_option = {"warm_enabled": False}.get
             warm.Connection._warm_plain(stub, "fetch", "fetch is not offloaded", lambda: None)
         finally:
-            warm.display.vvv = saved
+            shared.display.vvv = saved
         self.assertEqual(logged, ["ansible-warm: put via plain ssh (relative path)",
                                   "ansible-warm: exec via plain ssh (no hub)"])
 
@@ -855,23 +868,23 @@ class PlainTests(unittest.TestCase):
 class ErrorHandlingTests(unittest.TestCase):
     def test_lost_exec_fails_the_task_instead_of_running_it_again(self):
         with self.assertRaises(AnsibleConnectionFailure):
-            warm.Connection._warm_handle_error(Stub(), warm.HubError("lost", "hub went away"))
+            warm.Connection._warm_handle_error(Stub(), shared.HubError("lost", "hub went away"))
 
     def test_a_put_whose_control_path_cannot_be_resolved_uses_plain_ssh(self):
         def resolve_fails(client, become_user, become_key=None):
-            raise warm.HubError("resolve_failed", "ssh -G failed")
+            raise shared.HubError("resolve_failed", "ssh -G failed")
 
         options = {"warm_enabled": True, "warm_put_max": 1 << 20}
         stub = types.SimpleNamespace(get_option=options.get, _warm_client=lambda: object(), _warm_target=resolve_fails,
-                                     _warm_host=lambda: "web1", _shell=None)
+                                     _warm_host=lambda: "web1", _shell=None, _WARM_PLAIN="ssh")
         stub._warm_handle_error = lambda e: warm.Connection._warm_handle_error(stub, e)
         with tempfile.NamedTemporaryFile() as f:
-            with self.assertRaisesRegex(warm._Fallback, "^resolve_failed$"):
+            with self.assertRaisesRegex(shared._Fallback, "^resolve_failed$"):
                 warm.Connection._warm_fast_put(stub, f.name, "/tmp/x")
 
     def test_unavailable_hub_falls_back_to_plain_ssh(self):
-        with self.assertRaisesRegex(warm._Fallback, "^unavailable$"):
-            warm.Connection._warm_handle_error(Stub(), warm.HubError("unavailable", "x"))
+        with self.assertRaisesRegex(shared._Fallback, "^unavailable$"):
+            warm.Connection._warm_handle_error(Stub(), shared.HubError("unavailable", "x"))
 
 
 class BecomeKeyTests(unittest.TestCase):
@@ -951,36 +964,36 @@ class BecomeConversationTests(unittest.TestCase):
 
     def test_sudo_with_a_password_answers_the_prompt_then_sees_the_marker(self):
         plugin = become("sudo", become_pass="s3cret")
-        said, conversation = self.talk(plugin, (warm.STDERR, plugin.prompt.encode()),
-                                       (warm.STDOUT, plugin.success.encode() + b"\n"), (warm.STDOUT, b"late"))
+        said, conversation = self.talk(plugin, (shared.STDERR, plugin.prompt.encode()),
+                                       (shared.STDOUT, plugin.success.encode() + b"\n"), (shared.STDOUT, b"late"))
         self.assertEqual(said, ["password", "success", "wait"])
         self.assertFalse(conversation.waiting)
 
     def test_the_password_is_the_become_password(self):
         plugin = become("su", become_pass="s3cret")
         conversation = warm._BecomeConversation(plugin, PlayContext(), 10)
-        self.assertEqual(conversation(warm.STDERR, b"Password: "), {"become": "password", "password": "s3cret"})
+        self.assertEqual(conversation(shared.STDERR, b"Password: "), {"become": "password", "password": "s3cret"})
 
     def test_wrong_and_missing_passwords_are_told_apart(self):
         sudo = become("sudo", become_pass="pw")
-        self.assertEqual(self.talk(sudo, (warm.STDERR, sudo.prompt.encode()), (warm.STDERR, b"Sorry, try again.\n"))[0],
+        self.assertEqual(self.talk(sudo, (shared.STDERR, sudo.prompt.encode()), (shared.STDERR, b"Sorry, try again.\n"))[0],
                          ["password", "incorrect"])
-        self.assertEqual(self.talk(sudo, (warm.STDERR, sudo.prompt.encode()), (warm.STDERR, sudo.prompt.encode()))[0],
+        self.assertEqual(self.talk(sudo, (shared.STDERR, sudo.prompt.encode()), (shared.STDERR, sudo.prompt.encode()))[0],
                          ["password", "incorrect"])
-        self.assertEqual(self.talk(become("sudo"), (warm.STDERR, b"sudo: a password is required\n"))[0], ["missing"])
-        self.assertEqual(self.talk(become("su", become_pass="pw"), (warm.STDERR, b"Password: "),
-                                   (warm.STDERR, b"\nsu: Authentication failure\n"))[0], ["password", "incorrect"])
+        self.assertEqual(self.talk(become("sudo"), (shared.STDERR, b"sudo: a password is required\n"))[0], ["missing"])
+        self.assertEqual(self.talk(become("su", become_pass="pw"), (shared.STDERR, b"Password: "),
+                                   (shared.STDERR, b"\nsu: Authentication failure\n"))[0], ["password", "incorrect"])
 
     def test_su_without_a_password_only_waits_like_ansible_builtin_ssh(self):
-        said, conversation = self.talk(become("su"), (warm.STDERR, b"Password: "))
+        said, conversation = self.talk(become("su"), (shared.STDERR, b"Password: "))
         self.assertEqual(said, ["wait"])
         self.assertTrue(conversation.waiting)
         self.assertEqual(conversation.timeout, 12)
 
     def test_the_timeout_reports_the_output_ansible_builtin_ssh_would(self):
         plugin = become("sudo", become_pass="pw")
-        _, conversation = self.talk(plugin, (warm.STDOUT, b"motd\n"), (warm.STDERR, plugin.prompt.encode()),
-                                    (warm.STDOUT, b"half"))
+        _, conversation = self.talk(plugin, (shared.STDOUT, b"motd\n"), (shared.STDERR, plugin.prompt.encode()),
+                                    (shared.STDOUT, b"half"))
         e = conversation.timed_out()
         self.assertIs(type(e), warm._BECOME_TIMEOUT)
         self.assertEqual(str(e), str(warm._BECOME_TIMEOUT("Timeout (12s) waiting for privilege escalation prompt: "
@@ -1000,7 +1013,7 @@ def converse_with(*answers_wanted):
             conn.sendall(frame(kind, request, body))
             f = read_frame(conn)
             behaviour.answers.append((f[0], f[1], json.loads(f[2])))
-        conn.sendall(frame(warm.RESULT, request, b'{"user": "root"}'))
+        conn.sendall(frame(shared.RESULT, request, b'{"user": "root"}'))
     behaviour.answers = []
     return behaviour
 
@@ -1008,15 +1021,15 @@ def converse_with(*answers_wanted):
 class ConversingCallTests(unittest.TestCase):
     def test_each_become_output_frame_is_answered_for_its_request(self):
         plugin = become("su", become_pass="pw")
-        behaviour = converse_with((warm.STDERR, b"Password: "), (warm.STDOUT, plugin.success.encode() + b"\n"))
+        behaviour = converse_with((shared.STDERR, b"Password: "), (shared.STDOUT, plugin.success.encode() + b"\n"))
         hub = FakeHub(behaviour, takes_stdin=False)
         self.addCleanup(hub.close)
-        client = warm.HubClient(hub.path)
+        client = shared.HubClient(hub.path)
         self.addCleanup(client.close)
         conversation = warm._BecomeConversation(plugin, PlayContext(), 10)
         self.assertEqual(client.call({"op": "launch"}, converse=conversation)[0], {"user": "root"})
-        self.assertEqual(behaviour.answers, [(warm.STDIN, 1, {"become": "password", "password": "pw"}),
-                                             (warm.STDIN, 1, {"become": "success"})])
+        self.assertEqual(behaviour.answers, [(shared.STDIN, 1, {"become": "password", "password": "pw"}),
+                                             (shared.STDIN, 1, {"become": "success"})])
         self.assertIsNone(client.sock.gettimeout())
 
     def test_silence_while_waiting_is_the_timeout_of_ansible_builtin_ssh(self):
@@ -1024,7 +1037,7 @@ class ConversingCallTests(unittest.TestCase):
             conn.recv(1)
         hub = FakeHub(silent, takes_stdin=False)
         self.addCleanup(hub.close)
-        client = warm.HubClient(hub.path)
+        client = shared.HubClient(hub.path)
         self.addCleanup(client.close)
         conversation = warm._BecomeConversation(become("su"), PlayContext(), 10)
         conversation.timeout = 0.2
