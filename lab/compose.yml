@@ -43,6 +43,7 @@ services:
       SUDO_MODE: password
       SUDO_PASSWORD: lab-become-password
       SUDO_AUTH_DELAY: "0.7"
+      SU_PASSWORD: lab-su-password
     volumes:
       - ./.state/lab_key.pub:/state/lab_key.pub:ro
       - ./.state/hostkeys/target-b:/hostkeys

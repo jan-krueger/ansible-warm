@@ -185,7 +185,7 @@ HUB_ERRORS = frozenset((
 _ANSIBLE = tuple(int(p) for p in ansible_version.split(".")[:2])
 _BECOME_TIMEOUT = AnsibleConnectionFailure if _ANSIBLE >= (2, 19) else AnsibleError
 _SSH_DEBUG = getattr(ssh_connection, "SSH_DEBUG", re.compile(r"^debug\d+: .*"))
-BECOME_METHODS = ("sudo",)
+BECOME_METHODS = ("sudo", "su")
 LOG_AGENT = "ansible-warm: agent for %s as %s (python %s) in %s"
 LOG_SHELL_SPEED = "ansible-warm: module ran in the shell at vanilla speed: %s"
 LOG_PLAIN = "ansible-warm: %s via plain ssh (%s) total=%s"

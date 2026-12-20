@@ -18,6 +18,11 @@ case "${SUDO_MODE:-none}" in
 esac
 [ -f /etc/sudoers.d/ops ] && chmod 440 /etc/sudoers.d/ops
 
+if [ -n "${SU_PASSWORD:-}" ]; then
+  id app >/dev/null 2>&1 || useradd -m -s /bin/bash -u 1001 app
+  printf 'root:%s\napp:%s\n' "$SU_PASSWORD" "$SU_PASSWORD" | chpasswd
+fi
+
 if [ -n "${SUDO_AUTH_DELAY:-}" ] && ! grep -q auth-delay /etc/pam.d/sudo; then
   printf '#!/bin/sh\nsleep %s\n' "$SUDO_AUTH_DELAY" > /usr/local/bin/auth-delay
   chmod 755 /usr/local/bin/auth-delay

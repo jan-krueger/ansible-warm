@@ -1,7 +1,7 @@
 # ansible-warm
 
 A faster `ssh` connection for Ansible. Instead of a new ssh session, `sudo`
-and Python start-up for every task, it keeps one Python agent per host and
+or `su`, and Python start-up for every task, it keeps one Python agent per host and
 user running for the whole play.
 
 - Login, keys, jump hosts and `ssh_args` stay `ansible.builtin.ssh`.
@@ -73,7 +73,7 @@ small when a task's own work dominates, such as installing packages.
 
 [Mitogen](https://mitogen.networkgenomics.com/ansible_detailed.html) is
 faster on most of these roles and supports more: connection types such as
-docker, kubectl and lxd, and the `su` and `doas` become methods.
+docker, kubectl and lxd, and the `doas` become method.
 ansible-warm makes other trade-offs:
 
 - **Only a connection plugin.** It works with every strategy, including
@@ -114,7 +114,7 @@ sequenceDiagram
 
     Note over P,R: First become task
     P->>H: run this module as root
-    H->>R: one sudo starts the root agent
+    H->>R: one sudo or su starts the root agent
 
     Note over P,R: Every task after that
     P->>H: module and arguments, over a unix socket
@@ -137,7 +137,8 @@ Nothing is installed on the host. Hub and agents exit with `ansible-playbook`.
 | ansible-core | 2.12 to `devel`; CI tests 2.12, 2.16, 2.19, 2.20, `devel` |
 | Controller | Linux, macOS |
 | Managed hosts | Linux with Python 3; tested 3.7 to 3.13 |
-| Falls back to `ansible.builtin.ssh` | Windows hosts, become methods other than `sudo`, anything not recognised exactly |
+| Become methods | `sudo` and `su`; others fall back to `ansible.builtin.ssh` |
+| Falls back to `ansible.builtin.ssh` | Windows hosts, anything not recognised exactly |
 | Pipelining | Recommended. Without it modules still run warm, but Ansible's extra commands per task remain |
 
 A differential test suite runs the same tasks both ways and compares the
@@ -148,8 +149,10 @@ results. Remaining differences: [docs/known-differences.md](docs/known-differenc
 - Hub: unix socket only, in a `0700` directory, own user only.
 - Agents: only the pipes of their ssh sessions; no sockets, no ports.
 - Credentials: login never passes through warm. A `become` password goes
-  once to the `sudo` that starts the root agent; never logged or stored.
-- Auditing: `sudo` logs one command per host and user, not per task.
+  once to the `sudo` or `su` that starts the agent, and only after the become
+  plugin recognised its prompt, as with `ansible.builtin.ssh`; never logged or
+  stored.
+- Auditing: `sudo` and `su` log one command per host and user, not per task.
   `warm_audit` logs every operation to the host's syslog.
 - Lifetime: agents exit with their ssh session, the hub with
   `ansible-playbook` or after 10 idle minutes.
@@ -181,7 +184,7 @@ In `ansible.cfg`: section `[warm_connection]`, key without `warm_`
 | `hub/` | Rust hub |
 | `agent/` | Python agent |
 | `python/` | Collection with the connection plugin |
-| `lab/` | Docker Compose lab: controller, jump host, targets with and without a `sudo` password |
+| `lab/` | Docker Compose lab: controller, jump host, targets with and without a `sudo` password, `su` |
 | `tests/check.sh` | Unit tests and linters |
 | `tests/differential/run.sh` | Compares results with `ansible.builtin.ssh` in the lab |
 

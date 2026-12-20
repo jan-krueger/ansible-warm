@@ -272,6 +272,56 @@
             ansible_become_password: wrong-password
           when: inventory_hostname == 'target-b'
 
+        - name: su
+          when: inventory_hostname == 'target-b'
+          vars:
+            ansible_become_method: su
+            ansible_become_password: lab-su-password
+          block:
+            - name: env as root via su
+              probe_env:
+              become: true
+
+            - name: command as another user via su
+              ansible.builtin.shell: echo "home=$HOME user=$USER logname=${LOGNAME-unset}"; id -un; pwd
+              become: true
+              become_user: app
+
+            - name: command via su with a login shell
+              ansible.builtin.shell: echo "home=$HOME user=$USER path=$PATH"; pwd
+              become: true
+              become_flags: "-l"
+
+            - name: command via su with become_exe
+              ansible.builtin.command: id -un
+              become: true
+              become_exe: /bin/su
+
+            - name: copy as root via su
+              ansible.builtin.copy:
+                content: written via su
+                dest: "{{ work }}/su.txt"
+                mode: "0640"
+              become: true
+
+            - name: wrong su password
+              ansible.builtin.command: id -un
+              become: true
+              vars:
+                ansible_become_password: wrong-password
+
+            - name: su without a password
+              ansible.builtin.command: id -un
+              become: true
+              ignore_unreachable: true
+              vars:
+                ansible_become_password: ""
+                ansible_timeout: 3
+
+            - name: command via su after a timed out su
+              ansible.builtin.command: id -un
+              become: true
+
     - name: final listing
       ansible.builtin.shell: cd {{ work }} && find . -printf '%p %y %m %u %s\n' | sort
       become: true

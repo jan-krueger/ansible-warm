@@ -7,7 +7,8 @@ known in `compare.py`.
 
 - `probes.yml`: the tasks. Environment, identity, stdio, signals, tracebacks,
   commands, scripts, uploads, templates, file states, fetch, async, become
-  with and without a password.
+  with and without a password, and su (to root and to another user, with
+  flags, with become_exe, with a wrong and without a password).
 - `library/probe_env.py`, `library/probe_behave.py`: modules that report
   what a module sees and does things vanilla Ansible handles in a specific
   way.

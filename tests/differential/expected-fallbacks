@@ -6,3 +6,4 @@
 ^command after a connection reset: exec via plain ssh \(no ssh master yet\)$
 ^copy above the warm put limit: put via plain ssh \(larger than warm_put_max\)$
 ^delegated command: (exec|put) via plain ssh \(busy\)$
+^su without a password: exec via plain ssh \(no hub\)$

@@ -46,10 +46,15 @@ reason`.
   default `timestamp_type=tty` vanilla prompts in every task, so both agree.
   With `timestamp_type=global`, or credentials cached before the agent
   started, they can differ.
-- **One sudo per host, user and become settings.** The root agent is started
-  with one sudo call and runs all later become tasks, so sudo logs one
-  command instead of one per task. Set `warm_audit` to have the agent log
+- **One sudo or su per host, user and become settings.** The agent for the
+  become user is started with one sudo or su call and runs all later become
+  tasks with the same settings, so sudo or su logs one command instead of one
+  per task. Set `warm_audit` to have the agent log
   each operation to the target's syslog.
+- **A become failure the become plugin does not recognise**, such as busybox
+  su's `incorrect password`, ends the agent's start without a verdict. Warm
+  then warns and runs the task through `ansible.builtin.ssh`, which gives
+  vanilla's result, so the become program sees one more attempt.
 - **Module processes are not dumpable** and leave no core dumps, because they
   share memory with the agent, which holds earlier tasks' payloads.
 
