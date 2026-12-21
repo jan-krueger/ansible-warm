@@ -94,8 +94,13 @@ ran in the shell at vanilla speed: reason`.
   `TZ`, `OPENSSL_*`, `TZDIR`) in a task's `environment` need a fresh
   interpreter, so such modules run at vanilla speed.
 - **Fetch** always goes through the wrapped plugin.
-- **Podman puts** always go through `containers.podman.podman`, which copies
-  into the container's mount or with `podman cp` and `chown`.
+- **Podman puts** go through `containers.podman.podman` when it can mount
+  the container (rootful podman on the controller) and when `remote_user`
+  names a group. With `remote_user` set, `podman cp` and `chown` leave the
+  file in the container's default group, so puts also go through the
+  collection's plugin when that user cannot give files that group (for
+  example `app` in a container whose default user is root) or when the
+  container has no `id` program to find it.
 - **One interpreter per agent.** An agent runs modules with the interpreter
   it was started with. Tasks for the same user that name another interpreter
   run correctly, at vanilla speed.
