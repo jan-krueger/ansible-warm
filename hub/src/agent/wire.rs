@@ -23,6 +23,8 @@ pub(super) struct HubToAgentHello<'a> {
     pub agent_sha256: &'a str,
     pub limits: WireLimits,
     pub audit: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_gid: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -32,6 +34,14 @@ pub enum Session {
     Ssh,
     Exec,
     Shell(String),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Archive {
+    pub mtime: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_group: bool,
 }
 
 #[derive(Serialize, Debug)]

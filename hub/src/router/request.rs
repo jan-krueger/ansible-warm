@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use super::validate::{check_env, check_remote_path, check_script, check_tty};
 use super::{Reply, invalid};
-use crate::agent::{self, Become, ExecSpec, Session, Tty};
+use crate::agent::{self, Archive, Become, ExecSpec, Session, Tty};
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
@@ -83,6 +83,8 @@ pub enum ClientRequest {
         python: Option<String>,
         #[serde(default)]
         argv: Option<Vec<String>>,
+        #[serde(default)]
+        default_gid: Option<u32>,
     },
     Exec(ExecRequest),
     Resolve {
@@ -99,6 +101,8 @@ pub enum ClientRequest {
         target: Target,
         path: String,
         mode: Option<u32>,
+        #[serde(default)]
+        archive: Option<Archive>,
     },
 }
 
@@ -285,8 +289,28 @@ mod tests {
             matches!(parsed, ClientRequest::Exec(ref e) if e.cmd == "true" && !e.tty),
             "{parsed:?}"
         );
+        let put = format!(r#"{{"op":"put","target":{target},"path":"/x","mode":384"#);
+        let parsed = crate::json::parse::<ClientRequest>(
+            format!(r#"{put},"archive":{{"mtime":1577934246,"default_group":true}}}}"#).as_bytes(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                parsed,
+                ClientRequest::Put {
+                    archive: Some(Archive {
+                        mtime: 1577934246,
+                        default_group: true
+                    }),
+                    ..
+                }
+            ),
+            "{parsed:?}"
+        );
         for body in [
             format!(r#"{exec},"bogus":1}}"#),
+            format!(r#"{put},"archive":{{"mtime":1,"atime":1}}}}"#),
+            format!(r#"{put},"archive":{{"mtime":-1}}}}"#),
             r#"{"op":"reset","control_path":"/tmp/cp","host":"web1","bogus":1}"#.to_string(),
         ] {
             assert!(

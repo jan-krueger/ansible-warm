@@ -26,7 +26,7 @@ pub use prompt::BecomeTalk;
 use prompt::{Answer, BecomeOutput, Marker, parse_answer};
 use stage0::EXIT_INTEGRITY;
 pub use stage0::{AGENT_SOURCE, agent_sha256, stage0, valid_interpreter};
-pub use wire::{AgentHello, AgentResult, Session};
+pub use wire::{AgentHello, AgentResult, Archive, Session};
 use wire::{HubToAgentHello, RemoteError, WireLimits, clean_result, placeholder_hello};
 #[cfg(test)]
 use wire::{MAX_REASON, TIMING_ENTRIES, clean_timing, plain_text};
@@ -142,6 +142,7 @@ pub struct AgentOptions {
     pub expected_user: Option<String>,
     pub audit: bool,
     pub hello_timeout: Duration,
+    pub default_gid: Option<u32>,
 }
 
 impl Default for AgentOptions {
@@ -150,6 +151,7 @@ impl Default for AgentOptions {
             expected_user: None,
             audit: false,
             hello_timeout: Duration::from_secs(30),
+            default_gid: None,
         }
     }
 }
@@ -293,6 +295,7 @@ impl Agent {
                 data: self.limits.data,
             },
             audit: opts.audit,
+            default_gid: opts.default_gid,
         })?;
         self.writer
             .write_all(source)
@@ -759,8 +762,12 @@ impl Agent {
         path: &str,
         data: &[u8],
         mode: Option<u32>,
+        archive: Option<Archive>,
     ) -> Result<AgentResult, AgentError> {
-        let header = serde_json::json!({ "op": "put", "path": path, "mode": mode });
+        let mut header = serde_json::json!({ "op": "put", "path": path, "mode": mode });
+        if let (Some(archive), Some(h)) = (archive, header.as_object_mut()) {
+            h.insert("archive".into(), serde_json::json!(archive));
+        }
         let out = self
             .call(&header, Some(data), &mut CallMode::collect(0))
             .await?;
@@ -1149,7 +1156,7 @@ mod tests {
         let path_s = path.to_str().unwrap();
         let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
         let mut agent = start().await;
-        let r = agent.put(path_s, &data, Some(0o640)).await.unwrap();
+        let r = agent.put(path_s, &data, Some(0o640), None).await.unwrap();
         assert_eq!(r.size, Some(data.len() as u64));
         let timing = r.timing.unwrap();
         assert!(timing.contains_key("receive"));
@@ -1161,10 +1168,69 @@ mod tests {
         assert_eq!(mode(&path), Mode::from_raw_mode(0o640) & !umask);
         let other = dir.path().join("other");
         agent
-            .put(other.to_str().unwrap(), b"x", None)
+            .put(other.to_str().unwrap(), b"x", None, None)
             .await
             .unwrap();
         assert_eq!(mode(&other), Mode::from_raw_mode(0o666) & !umask);
+    }
+
+    #[tokio::test]
+    async fn an_archive_put_creates_the_file_like_podman_cp() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let path_s = path.to_str().unwrap();
+        let mut agent = start().await;
+        let archive = Some(Archive {
+            mtime: 1_577_934_246,
+            default_group: false,
+        });
+        agent
+            .put(path_s, b"data", Some(0o751), archive)
+            .await
+            .unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"data");
+        assert_eq!(meta.mode() & 0o7777, 0o751);
+        assert_eq!(meta.gid(), rustix::process::getgid().as_raw());
+        assert_eq!((meta.mtime(), meta.mtime_nsec()), (1_577_934_246, 0));
+        assert_eq!((meta.atime(), meta.atime_nsec()), (1_577_934_246, 0));
+        agent
+            .put(path_s, b"other", Some(0o600), archive)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"other");
+        let e = agent
+            .put(dir.path().to_str().unwrap(), b"x", Some(0o600), archive)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, AgentError::Remote { .. }), "{e:?}");
+        agent.ping().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_default_group_reaches_the_agent_in_its_hello() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Some(Archive {
+            mtime: 1,
+            default_group: true,
+        });
+        let gid = rustix::process::getgid().as_raw();
+        for default_gid in [None, Some(gid)] {
+            let opts = AgentOptions {
+                default_gid,
+                ..AgentOptions::default()
+            };
+            let mut agent = Agent::spawn(&local("python3", AGENT_SOURCE), &opts, None)
+                .await
+                .unwrap();
+            let path = dir.path().join(format!("{default_gid:?}"));
+            let result = agent
+                .put(path.to_str().unwrap(), b"x", Some(0o600), archive)
+                .await;
+            assert_eq!(result.is_ok(), default_gid.is_some(), "{result:?}");
+            assert_eq!(path.exists(), default_gid.is_some());
+        }
     }
 
     #[tokio::test]
@@ -1176,7 +1242,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let mut agent = start().await;
         agent
-            .put(link.to_str().unwrap(), b"new", None)
+            .put(link.to_str().unwrap(), b"new", None, None)
             .await
             .unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
@@ -1208,10 +1274,13 @@ mod tests {
     #[tokio::test]
     async fn operation_errors_keep_the_agent_usable() {
         let mut agent = start().await;
-        let e = agent.put("relative/path", b"x", None).await.unwrap_err();
+        let e = agent
+            .put("relative/path", b"x", None, None)
+            .await
+            .unwrap_err();
         assert!(matches!(e, AgentError::Remote { .. }), "{e}");
         let e = agent
-            .put("/nonexistent/ansible-warm/x", b"x", None)
+            .put("/nonexistent/ansible-warm/x", b"x", None, None)
             .await
             .unwrap_err();
         assert!(matches!(e, AgentError::Remote { .. }), "{e}");
@@ -1530,7 +1599,7 @@ exit 1
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
         let e = agent
-            .put(path.to_str().unwrap(), b"data", None)
+            .put(path.to_str().unwrap(), b"data", None, None)
             .await
             .unwrap_err();
         assert!(

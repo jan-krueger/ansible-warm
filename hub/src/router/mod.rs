@@ -212,10 +212,12 @@ impl Hub {
                 ssh,
                 python,
                 argv,
+                default_gid,
             } => {
                 let opts = AgentOptions {
                     expected_user,
                     audit: target.audit,
+                    default_gid,
                     hello_timeout: Duration::from_secs(
                         timeout
                             .unwrap_or(DEFAULT_LAUNCH_TIMEOUT)
@@ -269,12 +271,20 @@ impl Hub {
             }
             ClientRequest::Resolve { args, host, ssh } => self.resolve(ssh, args, host).await,
             ClientRequest::Reset { control_path, host } => self.reset(&control_path, &host),
-            ClientRequest::Put { target, path, mode } => {
+            ClientRequest::Put {
+                target,
+                path,
+                mode,
+                archive,
+            } => {
                 if let Err(message) = check_remote_path(&path) {
                     return invalid(message);
                 }
                 if mode.is_some_and(|m| m > 0o777) {
                     return invalid("mode must be at most 0o777");
+                }
+                if archive.is_some() && mode.is_none() {
+                    return invalid("archive needs a mode");
                 }
                 let mut guard = match self.checkout(&target) {
                     Ok(g) => g,
@@ -284,7 +294,7 @@ impl Hub {
                     return need_launch();
                 };
                 let started = Instant::now();
-                let result = agent.put(&path, stdin, mode).await;
+                let result = agent.put(&path, stdin, mode, archive).await;
                 let hub_ms = elapsed_ms(started);
                 settle(
                     &mut guard,
@@ -643,6 +653,7 @@ pub mod fuzz {
 mod tests {
     use super::pool::superseded_by;
     use super::*;
+    use crate::agent::Archive;
     use crate::frame::FrameType;
     use std::collections::BTreeMap;
 
@@ -1016,6 +1027,7 @@ mod tests {
             ssh: Some(ssh.into()),
             python: None,
             argv: None,
+            default_gid: None,
         };
         let reply = hub.handle(launch(&ours), b"").await;
         assert!(matches!(reply, Reply::Done { .. }), "{reply:?}");
@@ -1259,6 +1271,7 @@ mod tests {
             ssh: None,
             python: Some(python.into()),
             argv: None,
+            default_gid: None,
         };
         let codes = [
             ("exit 127 # first", "python3", ErrorCode::BootstrapFailed),
@@ -1447,6 +1460,7 @@ mod tests {
                 target: target(),
                 path: dir.path().join("f").to_str().unwrap().into(),
                 mode: None,
+                archive: None,
             },
         ];
         for req in requests {
@@ -1615,6 +1629,7 @@ mod tests {
             target: target(),
             path: "/tmp/x".into(),
             mode: Some(0o600),
+            archive: None,
         };
         match hub.handle(req, b"").await {
             Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::BecomeIncorrect),
@@ -1628,6 +1643,24 @@ mod tests {
             target: target(),
             path: "/tmp/x".into(),
             mode: Some(0o4755),
+            archive: None,
+        };
+        match Hub::new().handle(req, b"").await {
+            Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_archive_put_needs_a_mode() {
+        let req = ClientRequest::Put {
+            target: target(),
+            path: "/tmp/x".into(),
+            mode: None,
+            archive: Some(Archive {
+                mtime: 1,
+                default_group: false,
+            }),
         };
         match Hub::new().handle(req, b"").await {
             Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
@@ -1730,6 +1763,7 @@ mod tests {
             target: target(),
             path: "etc/passwd".into(),
             mode: None,
+            archive: None,
         };
         match hub.handle(req, b"").await {
             Reply::Failed { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),

@@ -10,6 +10,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -703,6 +704,7 @@ class Agent:
         self.blobs = BlobStore()
         self.zips = {}
         self.audit = False
+        self.default_gid = None
 
     def handshake(self, dumpable):
         kind, request, body = self.ch.recv()
@@ -715,6 +717,9 @@ class Agent:
         self.ch.json_limit = int(limits.get("json", self.ch.json_limit))
         self.ch.data_limit = int(limits.get("data", self.ch.data_limit))
         self.audit = bool(hello.get("audit"))
+        default_gid = hello.get("default_gid")
+        if isinstance(default_gid, int) and not isinstance(default_gid, bool) and default_gid >= 0:
+            self.default_gid = default_gid
         try:
             import pwd
             user = pwd.getpwuid(os.geteuid()).pw_name
@@ -1130,8 +1135,38 @@ class Agent:
         if not isinstance(mode, int) or isinstance(mode, bool) or not 0 <= mode <= 0o777:
             self.collect_stdin(request)
             raise OpError("put needs a mode between 0 and 0o777")
+        archive = header.get("archive")
+        if archive is not None:
+            mtime = archive.get("mtime") if isinstance(archive, dict) else None
+            default_group = archive.get("default_group", False) if isinstance(archive, dict) else None
+            if (header.get("mode") is None or not set(archive) <= {"mtime", "default_group"}
+                    or not isinstance(mtime, int) or isinstance(mtime, bool) or mtime < 0
+                    or not isinstance(default_group, bool)):
+                self.collect_stdin(request)
+                raise OpError("put needs a mode and an archive with a non-negative mtime")
+            gid = self.default_gid if default_group else os.getgid()
+            if gid is None:
+                self.collect_stdin(request)
+                raise OpError("the container's default group is unknown")
+            if os.geteuid() != 0 and gid != os.getegid() and gid not in os.getgroups():
+                self.collect_stdin(request)
+                raise OpError("files cannot get group %d" % gid)
+            try:
+                replaced = os.lstat(path)
+            except OSError:
+                replaced = None
+            if replaced is not None and not stat.S_ISREG(replaced.st_mode):
+                self.collect_stdin(request)
+                raise OpError("%s is not a regular file" % path)
+            if replaced is not None:
+                try:
+                    os.unlink(path)
+                except OSError as e:
+                    self.collect_stdin(request)
+                    raise OpError("cannot replace %s: %s" % (path, e.strerror))
+        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | (os.O_EXCL if archive else os.O_TRUNC)
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_CLOEXEC", 0), mode)
+            fd = os.open(path, flags, mode)
         except OSError as e:
             self.collect_stdin(request)
             raise OpError("cannot create %s: %s" % (path, e.strerror))
@@ -1148,9 +1183,18 @@ class Agent:
                     size += len(body)
                 f.flush()
                 timing["receive"] = elapsed_ms(started)
+                if archive:
+                    os.fchmod(f.fileno(), mode)
+                    os.fchown(f.fileno(), -1, gid)
+                    os.utime(f.fileno(), (archive["mtime"], archive["mtime"]))
         except OSError as e:
             for _ in chunks:
                 pass
+            if archive:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
             raise OpError("cannot write %s: %s" % (path, e.strerror))
         self.log("put size=%d path=%s" % (size, path))
         self.ch.send_json(RESULT, request, {"size": size, "sha256": digest.hexdigest(), "timing": timing})

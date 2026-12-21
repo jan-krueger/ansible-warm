@@ -115,7 +115,7 @@ async fn agent_over_ssh() {
     );
     let data: Vec<u8> = (0..2_500_000u32).map(|i| (i % 253) as u8).collect();
     agent
-        .put("/tmp/ansible-warm-test", &data, None)
+        .put("/tmp/ansible-warm-test", &data, None, None)
         .await
         .unwrap();
     let sum = agent

@@ -1027,6 +1027,7 @@ class PutTests(unittest.TestCase):
         ch.send(agent_mod.STDIN_END, 1, b"")
         sent = io.BytesIO()
         agent = agent_mod.Agent(agent_mod.Channel(io.BytesIO(frames.getvalue()), sent), self.dir)
+        agent.default_gid = getattr(self, "default_gid", None)
         agent.serve()
         kind, _, body = agent_mod.Channel(io.BytesIO(sent.getvalue()), io.BytesIO()).recv()
         return kind, json.loads(body.decode())
@@ -1057,6 +1058,94 @@ class PutTests(unittest.TestCase):
                     self.assertEqual(f.read(), b"data")
         finally:
             os.umask(umask)
+
+    def test_an_archive_put_sets_the_exact_mode_the_primary_group_and_the_times(self):
+        others = [g for g in os.getgroups() if g != os.getgid()]
+        if others:
+            os.chown(self.dir, -1, others[0])
+            os.chmod(self.dir, 0o2700)
+        umask = os.umask(0o077)
+        try:
+            path = os.path.join(self.dir, "f")
+            kind, body = self.put({"op": "put", "path": path, "mode": 0o751, "archive": {"mtime": 1577934246}})
+        finally:
+            os.umask(umask)
+        self.assertEqual(kind, agent_mod.RESULT, body)
+        st = os.stat(path)
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o751)
+        self.assertEqual((st.st_uid, st.st_gid), (os.getuid(), os.getgid()))
+        self.assertEqual((st.st_mtime_ns, st.st_atime_ns), (1577934246 * 10**9,) * 2)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"data")
+
+    def test_an_archive_put_gives_the_default_group_the_hub_sent(self):
+        others = [g for g in os.getgroups() if g != os.getgid()]
+        for default_gid, expected in ((None, None), (os.getgid(), os.getgid())) + tuple((g, g) for g in others[:1]):
+            path = os.path.join(self.dir, "f%s" % default_gid)
+            self.default_gid = default_gid
+            kind, body = self.put({"op": "put", "path": path, "mode": 0o640,
+                                   "archive": {"mtime": 1, "default_group": True}})
+            if expected is None:
+                self.assertEqual(kind, agent_mod.ERROR, body)
+                self.assertFalse(os.path.exists(path))
+            else:
+                self.assertEqual(kind, agent_mod.RESULT, body)
+                self.assertEqual(os.stat(path).st_gid, expected)
+
+    def test_an_archive_put_replaces_a_regular_file_and_nothing_else(self):
+        old = os.path.join(self.dir, "old")
+        hard = os.path.join(self.dir, "hard")
+        with open(old, "w") as f:
+            f.write("old\n")
+        os.chmod(old, 0o604)
+        os.link(old, hard)
+        kind, body = self.put({"op": "put", "path": old, "mode": 0o751, "archive": {"mtime": 1}}, b"new\n")
+        self.assertEqual(kind, agent_mod.RESULT, body)
+        with open(old, "rb") as f:
+            self.assertEqual(f.read(), b"new\n")
+        self.assertEqual(stat.S_IMODE(os.stat(old).st_mode), 0o751)
+        with open(hard, "rb") as f:
+            self.assertEqual(f.read(), b"old\n")
+        self.assertEqual(stat.S_IMODE(os.stat(hard).st_mode), 0o604)
+        target = os.path.join(self.dir, "target")
+        with open(target, "w") as f:
+            f.write("target\n")
+        os.symlink(target, os.path.join(self.dir, "link"))
+        os.symlink(os.path.join(self.dir, "nowhere"), os.path.join(self.dir, "dangling"))
+        os.mkdir(os.path.join(self.dir, "dir"))
+        for name in ("link", "dangling", "dir"):
+            kind, body = self.put({"op": "put", "path": os.path.join(self.dir, name), "mode": 0o600,
+                                   "archive": {"mtime": 1}})
+            self.assertEqual(kind, agent_mod.ERROR, body)
+        with open(target) as f:
+            self.assertEqual(f.read(), "target\n")
+        self.assertTrue(os.path.islink(os.path.join(self.dir, "link")))
+        self.assertFalse(os.path.lexists(os.path.join(self.dir, "nowhere")))
+        self.assertEqual(os.listdir(os.path.join(self.dir, "dir")), [])
+
+    def test_invalid_archives_are_refused_and_nothing_is_written(self):
+        path = os.path.join(self.dir, "bad")
+        for header in ({"archive": {"mtime": 1}}, {"mode": 0o600, "archive": {"mtime": -1}},
+                       {"mode": 0o600, "archive": {"mtime": True}}, {"mode": 0o600, "archive": {"mtime": 1.5}},
+                       {"mode": 0o600, "archive": {"mtime": 1, "atime": 1}}, {"mode": 0o600, "archive": [1]},
+                       {"mode": 0o600, "archive": {"mtime": 1, "default_group": 1}},
+                       {"mode": 0o600, "archive": {}}):
+            header.update(op="put", path=path)
+            kind, body = self.put(header)
+            self.assertEqual(kind, agent_mod.ERROR, header)
+            self.assertFalse(os.path.exists(path))
+
+    def test_a_failed_archive_put_removes_the_file(self):
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (10, hard))
+        try:
+            kind, body = self.put({"op": "put", "path": os.path.join(self.dir, "big"), "mode": 0o600,
+                                   "archive": {"mtime": 1}}, b"x" * 100)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        self.assertEqual(kind, agent_mod.ERROR, body)
+        self.assertEqual(os.listdir(self.dir), [])
 
     def test_a_failed_write_reads_the_rest_of_the_upload_and_the_agent_stays(self):
         import resource
