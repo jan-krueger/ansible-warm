@@ -463,7 +463,6 @@ class WarmConnection(ConnectionBase):
     _WARM_PLAIN = None
     _WARM_TARGET_OPTIONS = ()
     _WARM_BECOME_METHODS = ()
-    _WARM_PUT_MODE = True
 
     def _warm_delegate_name(self):
         raise NotImplementedError
@@ -480,7 +479,7 @@ class WarmConnection(ConnectionBase):
     def _warm_conversation(self, become, timeout):
         raise NotImplementedError
 
-    def _warm_launch_fields(self, command):
+    def _warm_launch_fields(self, command, target):
         return {}
 
     def _warm_tty(self, client, request, in_data, sudoable):
@@ -500,6 +499,9 @@ class WarmConnection(ConnectionBase):
 
     def _warm_put_path(self, out_path):
         return out_path
+
+    def _warm_put_fields(self, st):
+        return {"mode": stat.S_IMODE(st.st_mode)}
 
     def _warm_put_failed(self, e, out_path):
         raise AnsibleError("failed to transfer file to %s: %s" % (out_path, e))
@@ -731,7 +733,7 @@ class WarmConnection(ConnectionBase):
             request["become"] = {"success": b.success}
             request["expected_user"] = target["become_user"]
             conversation = self._warm_conversation(b, timeout)
-        request.update(self._warm_launch_fields(request["command"]))
+        request.update(self._warm_launch_fields(request["command"], target))
         started = time.monotonic()
         result = client.call(request, converse=conversation)[0]
         display.vvv(LOG_AGENT % (
@@ -877,8 +879,9 @@ class WarmConnection(ConnectionBase):
             target = self._warm_target(client, None)
             with open(in_path, "rb") as f:
                 data = f.read()
-                mode = stat.S_IMODE(os.fstat(f.fileno()).st_mode) if self._WARM_PUT_MODE else None
-            request = {"op": "put", "target": target, "path": out_path, "mode": mode}
+                st = os.fstat(f.fileno())
+            request = {"op": "put", "target": target, "path": out_path}
+            request.update(self._warm_put_fields(st))
             started, (result, _, _) = self._warm_call(client, target, None, request, data)
             display.vvvv("ansible-warm: put %dB total=%s %s" % (
                 len(data), _ms(started), _timing(result, len(data))), host=self._warm_host())

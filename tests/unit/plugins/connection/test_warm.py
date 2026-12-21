@@ -689,7 +689,7 @@ class LaunchTests(unittest.TestCase):
                                      _warm_delegate=types.SimpleNamespace(get_option={"timeout": 10}.get),
                                      _warm_ssh_executable=lambda: None)
         stub._warm_timeout = lambda: warm.Connection._warm_timeout(stub)
-        stub._warm_launch_fields = lambda command: warm.Connection._warm_launch_fields(stub, command)
+        stub._warm_launch_fields = lambda command, target: warm.Connection._warm_launch_fields(stub, command, target)
         stub._warm_agent_python = lambda payload: warm.Connection._warm_agent_python(stub, payload)
         warm.Connection._warm_launch(stub, Client(), {"become_user": None}, "/usr/bin/python3")
         self.assertEqual([c["op"] for c in calls], ["stage0", "launch"])
@@ -884,7 +884,7 @@ class ErrorHandlingTests(unittest.TestCase):
 
         options = {"warm_enabled": True, "warm_put_max": 1 << 20}
         stub = types.SimpleNamespace(get_option=options.get, _warm_client=lambda: object(), _warm_target=resolve_fails,
-                                     _warm_host=lambda: "web1", _shell=None, _WARM_PLAIN="ssh", _WARM_PUT_MODE=True,
+                                     _warm_host=lambda: "web1", _shell=None, _WARM_PLAIN="ssh",
                                      _warm_unavailable=lambda: None, _warm_put_path=lambda path: path)
         stub._warm_ready = lambda: warm.Connection._warm_ready(stub)
         stub._warm_handle_error = lambda e: warm.Connection._warm_handle_error(stub, e)
@@ -1279,21 +1279,101 @@ class ContainerTargetTests(unittest.TestCase):
         self.assertEqual(warm.Connection._warm_exec_fields(stub, False, None), {})
 
     def test_podman_agents_start_from_the_words_containers_podman_would_run(self):
-        self.assertEqual(podman.Connection._warm_launch_fields(None, "sudo -u root /bin/sh -c 'echo x; python3'"),
+        stub, _ = self.podman_put_stub()
+        self.assertEqual(podman.Connection._warm_launch_fields(stub, "sudo -u root /bin/sh -c 'echo x; python3'",
+                                                               {"become_user": None}),
                          {"argv": ["sudo", "-u", "root", "/bin/sh", "-c", "echo x; python3"]})
+
+    def test_a_podman_agent_for_a_remote_user_learns_the_default_group_once_at_launch(self):
+        for become_user, answer, expected in ((None, (0, b"60\n", b""), {"default_gid": 60}),
+                                              (None, (1, b"", b"no id"), {}),
+                                              (None, RuntimeError("gone"), {}),
+                                              (None, (0, b"games\n", b""), {}),
+                                              ("root", (0, b"60\n", b""), {})):
+            stub, delegate = self.podman_put_stub(remote_user="ops")
+            calls = []
+
+            def run(args, include_container=True, answer=answer):
+                calls.append((args, include_container))
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+            delegate._run_podman_command = run
+            stub._warm_host = lambda: "web"
+            stub._warm_default_gid = lambda: podman.Connection._warm_default_gid(stub)
+            fields = podman.Connection._warm_launch_fields(stub, "python3", {"become_user": become_user})
+            self.assertEqual(fields, dict({"argv": ["python3"]}, **expected))
+            self.assertEqual(calls, [] if become_user else [(["exec", "web", "id", "-g"], False)])
+        stub, delegate = self.podman_put_stub()
+        delegate._run_podman_command = None
+        self.assertEqual(podman.Connection._warm_launch_fields(stub, "python3", {"become_user": None}),
+                         {"argv": ["python3"]})
 
     def test_a_non_string_extra_env_value_is_left_to_community_docker(self):
         with self.assertRaises(shared._Fallback):
             self.docker_target(extra_env={"A": 1})
 
-    def test_docker_puts_only_normalised_paths_and_podman_puts_none(self):
+    def test_docker_puts_only_normalised_paths_with_the_container_umask(self):
         self.assertEqual(docker.Connection._warm_put_path(None, "/tmp/x"), "/tmp/x")
         for path in ("/tmp/./x", "/tmp/a/../x", "/tmp//x"):
             with self.assertRaises(shared._Fallback):
                 docker.Connection._warm_put_path(None, path)
-        with self.assertRaises(shared._Fallback):
-            podman.Connection._warm_put_path(None, "/tmp/x")
-        self.assertIs(docker.Connection._WARM_PUT_MODE, False)
+        self.assertEqual(docker.Connection._warm_put_fields(None, os.stat(__file__)), {"mode": None})
+
+    def podman_put_stub(self, mount=None, **options):
+        options = dict({"remote_user": None, "mount_detection": True}, **options)
+        delegate = types.SimpleNamespace(get_option=options.get, _mount_point=None, mounts=0)
+
+        def setup():
+            delegate.mounts += 1
+            if isinstance(mount, Exception):
+                raise mount
+            delegate._mount_point = mount
+
+        delegate._setup_mount_point = setup
+        return types.SimpleNamespace(_warm_delegate=delegate), delegate
+
+    def test_podman_puts_through_the_agent_only_where_podman_cp_would_copy(self):
+        stub, delegate = self.podman_put_stub()
+        self.assertEqual(podman.Connection._warm_put_path(stub, "/tmp/x"), "/tmp/x")
+        self.assertEqual(delegate.mounts, 1)
+        stub, delegate = self.podman_put_stub(mount_detection=False)
+        self.assertEqual(podman.Connection._warm_put_path(stub, "/tmp/x"), "/tmp/x")
+        self.assertEqual(delegate.mounts, 0)
+        stub, delegate = self.podman_put_stub(remote_user="ops")
+        self.assertEqual(podman.Connection._warm_put_path(stub, "/tmp/x"), "/tmp/x")
+        self.assertEqual(delegate.mounts, 1)
+        for stub, why in ((self.podman_put_stub(remote_user="ops:ops")[0], "remote_user names a group"),
+                          (self.podman_put_stub(mount="/merged")[0], "the container is mounted"),
+                          (self.podman_put_stub(mount=RuntimeError("no"))[0], "the container could not be mounted")):
+            with self.assertRaisesRegex(shared._Fallback, "^%s$" % why):
+                podman.Connection._warm_put_path(stub, "/tmp/x")
+        for path in ("/tmp/./x", "/tmp/a/../x", "/tmp//x"):
+            with self.assertRaises(shared._Fallback):
+                podman.Connection._warm_put_path(self.podman_put_stub()[0], path)
+        stub, delegate = self.podman_put_stub()
+        del delegate._mount_point
+        with self.assertRaisesRegex(shared._Fallback, "^containers.podman has no mount detection the plugin knows$"):
+            podman.Connection._warm_put_path(stub, "/tmp/x")
+
+    def test_podman_puts_keep_the_mode_and_the_rounded_mtime_like_podman_cp(self):
+        def st(mode, ns):
+            return types.SimpleNamespace(st_mode=0o100000 | mode, st_mtime_ns=ns)
+
+        plain, _ = self.podman_put_stub()
+        for ns, mtime in ((1577934245499999999, 1577934245), (1577934245500000000, 1577934246),
+                          (1577934245000000000, 1577934245), (0, 0)):
+            self.assertEqual(podman.Connection._warm_put_fields(plain, st(0o751, ns)),
+                             {"mode": 0o751, "archive": {"mtime": mtime}})
+        as_ops, _ = self.podman_put_stub(remote_user="ops")
+        self.assertEqual(podman.Connection._warm_put_fields(as_ops, st(0o600, 0)),
+                         {"mode": 0o600, "archive": {"mtime": 0, "default_group": True}})
+        for mode, ns in ((0o4755, 0), (0o1777, 0), (0o644, -1)):
+            with self.assertRaises(shared._Fallback):
+                podman.Connection._warm_put_fields(plain, st(mode, ns))
+        with self.assertRaisesRegex(shared._Fallback, "^the agent could not write the file: exists$"):
+            podman.Connection._warm_put_failed(None, shared.HubError("failed", "exists"), "/tmp/x")
 
     def test_podman_settings_the_agent_cannot_honour_turn_it_off(self):
         for options, why in (({"privilege_escalation_method": "sudo", "container_timeout": 0},

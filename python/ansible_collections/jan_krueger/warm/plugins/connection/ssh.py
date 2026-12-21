@@ -182,7 +182,7 @@ class Connection(WarmConnection):
     def _warm_conversation(self, become, timeout):
         return _BecomeConversation(become, self._play_context, timeout)
 
-    def _warm_launch_fields(self, command):
+    def _warm_launch_fields(self, command, target):
         return {"ssh": self._warm_ssh_executable()}
 
     def _warm_tty(self, client, request, in_data, sudoable):

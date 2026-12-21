@@ -13,7 +13,9 @@ extends_documentation_fragment:
   - jan_krueger.warm.warm_options
 """
 
+import os
 import shlex
+import stat
 import sys
 
 from ansible.errors import AnsibleConnectionFailure
@@ -96,8 +98,22 @@ class Connection(WarmConnection):
     def _warm_exec_fields(self, bare, in_data):
         return {"session": "exec", "stdin_null": in_data is None}
 
-    def _warm_launch_fields(self, command):
-        return {"argv": shlex.split(to_native(command, errors="surrogate_or_strict"))}
+    def _warm_launch_fields(self, command, target):
+        fields = {"argv": shlex.split(to_native(command, errors="surrogate_or_strict"))}
+        if self._warm_delegate.get_option("remote_user") and target["become_user"] is None:
+            gid = self._warm_default_gid()
+            if gid is not None:
+                fields["default_gid"] = gid
+        return fields
+
+    def _warm_default_gid(self):
+        try:
+            rc, out, err = self._warm_delegate._run_podman_command(
+                ["exec", self._warm_host(), "id", "-g"], include_container=False)
+        except Exception:
+            return None
+        out = to_text(out, errors="surrogate_or_strict").strip()
+        return int(out) if rc == 0 and out.isdigit() else None
 
     def _warm_target(self, client, become_user, become_key=None):
         d = self._warm_delegate
@@ -130,4 +146,32 @@ class Connection(WarmConnection):
         return rc, out, err
 
     def _warm_put_path(self, out_path):
-        raise _Fallback("put is not offloaded")
+        d = self._warm_delegate
+        if ":" in (d.get_option("remote_user") or ""):
+            raise _Fallback("remote_user names a group")
+        if not hasattr(d, "_mount_point") or not hasattr(d, "_setup_mount_point"):
+            raise _Fallback("containers.podman has no mount detection the plugin knows")
+        if d._mount_point is None and d.get_option("mount_detection"):
+            try:
+                d._setup_mount_point()
+            except Exception:
+                raise _Fallback("the container could not be mounted")
+        if d._mount_point:
+            raise _Fallback("the container is mounted")
+        if os.path.normpath(out_path) != out_path:
+            raise _Fallback("path is not normalised")
+        return out_path
+
+    def _warm_put_fields(self, st):
+        mode = stat.S_IMODE(st.st_mode)
+        if mode > 0o777:
+            raise _Fallback("the file has special mode bits")
+        if st.st_mtime_ns < 0:
+            raise _Fallback("the file is older than 1970")
+        archive = {"mtime": (st.st_mtime_ns + 500000000) // 1000000000}
+        if self._warm_delegate.get_option("remote_user"):
+            archive["default_group"] = True
+        return {"mode": mode, "archive": archive}
+
+    def _warm_put_failed(self, e, out_path):
+        raise _Fallback("the agent could not write the file: %s" % e)

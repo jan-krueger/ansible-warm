@@ -69,7 +69,6 @@ class Connection(WarmConnection):
     has_pipelining = True
     _WARM_PLAIN = "docker"
     _WARM_BECOME_METHODS = BECOME_METHODS
-    _WARM_PUT_MODE = False
 
     def __init__(self, play_context, *args, **kwargs):
         super().__init__(play_context, *args, **kwargs)
@@ -138,6 +137,9 @@ class Connection(WarmConnection):
         if os.path.normpath(out_path) != out_path:
             raise _Fallback("path is not normalised")
         return out_path
+
+    def _warm_put_fields(self, st):
+        return {"mode": None}
 
     def _warm_put_failed(self, e, out_path):
         raise _Fallback("the agent could not write the file")
