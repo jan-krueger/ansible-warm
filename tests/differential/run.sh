@@ -18,7 +18,7 @@ for pipelining in ${PIPELINING:-True False}; do
     rm -rf "$run" && mkdir -p "$run"
     (
       export ANSIBLE_CALLBACKS_ENABLED=record ANSIBLE_CALLBACK_PLUGINS="$here/callback_plugins" \
-        ANSIBLE_LIBRARY="$here/library" ANSIBLE_PIPELINING=$pipelining DIFF_RECORD="$run.jsonl" \
+        ANSIBLE_LIBRARY="$here/library" ANSIBLE_ACTION_PLUGINS="$here/action_plugins" ANSIBLE_PIPELINING=$pipelining DIFF_RECORD="$run.jsonl" \
         ANSIBLE_COLLECTIONS_PATH="${DIFF_COLLECTIONS:+$DIFF_COLLECTIONS:}/root/.ansible/collections:/usr/share/ansible/collections"
       if [ $mode = warm ]; then
         export ANSIBLE_TRANSPORT=jan_krueger.warm.ssh ANSIBLE_WARM_HUB="$hub" \

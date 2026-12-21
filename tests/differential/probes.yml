@@ -144,6 +144,9 @@
             executable: /bin/missing-shell
           ignore_unreachable: true
 
+        - name: put attributes
+          probe_put:
+
         - name: copy content
           ansible.builtin.copy:
             content: "hello\n"
@@ -388,5 +391,5 @@
               become: true
 
     - name: final listing
-      ansible.builtin.shell: cd {{ work }} && find . -printf '%p %y %m %u %s\n' | sort
+      ansible.builtin.shell: cd {{ work }} && find . -printf '%p %y %m %u %g %s\n' | sort
       become: true

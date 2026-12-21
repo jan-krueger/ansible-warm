@@ -15,6 +15,9 @@ field. Any difference fails the run unless it is listed as known in
 - `library/probe_env.py`, `library/probe_behave.py`: modules that report
   what a module sees and does things vanilla Ansible handles in a specific
   way.
+- `action_plugins/probe_put.py`: uploads a file with a known mode and
+  modification time, twice, and reports the mode, owner, group and time the
+  upload left.
 - `callback_plugins/record.py`: writes each result as one JSON line.
 - `compare.py`: normalizes volatile values (times, temp names, ports) and
   prints the differences.
