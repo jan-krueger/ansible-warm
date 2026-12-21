@@ -13,7 +13,6 @@ extends_documentation_fragment:
   - jan_krueger.warm.warm_options
 """
 
-import os
 import shlex
 import stat
 import sys
@@ -22,7 +21,7 @@ from ansible.errors import AnsibleConnectionFailure
 from ansible.module_utils.common.text.converters import to_bytes, to_native, to_text
 
 from ansible_collections.jan_krueger.warm.plugins.plugin_utils.warm import (
-    WarmConnection, _Fallback, register_options, upstream_definitions, upstream_version,
+    WarmConnection, _Fallback, _normalised, register_options, upstream_definitions, upstream_version,
 )
 
 UPSTREAM = "containers.podman.podman"
@@ -63,6 +62,7 @@ class Connection(WarmConnection):
     has_pipelining = True
     _WARM_PLAIN = "podman"
     _WARM_BECOME_METHODS = BECOME_METHODS
+    _WARM_PUT_FAILURE_FALLS_BACK = True
 
     def __init__(self, play_context, *args, **kwargs):
         super().__init__(play_context, *args, **kwargs)
@@ -145,10 +145,23 @@ class Connection(WarmConnection):
             out = to_bytes(became.success) + b"\n" + out
         return rc, out, err
 
-    def _warm_put_path(self, out_path):
-        d = self._warm_delegate
-        if ":" in (d.get_option("remote_user") or ""):
+    def _warm_put_fields(self, out_path, st):
+        remote_user = self._warm_delegate.get_option("remote_user")
+        if ":" in (remote_user or ""):
             raise _Fallback("remote_user names a group")
+        self._warm_refuse_mounted()
+        mode = stat.S_IMODE(st.st_mode)
+        if mode > 0o777:
+            raise _Fallback("the file has special mode bits")
+        if st.st_mtime_ns < 0:
+            raise _Fallback("the file is older than 1970")
+        archive = {"mtime": (st.st_mtime_ns + 500000000) // 1000000000}
+        if remote_user:
+            archive["default_group"] = True
+        return {"path": _normalised(out_path), "mode": mode, "archive": archive}
+
+    def _warm_refuse_mounted(self):
+        d = self._warm_delegate
         if not hasattr(d, "_mount_point") or not hasattr(d, "_setup_mount_point"):
             raise _Fallback("containers.podman has no mount detection the plugin knows")
         if d._mount_point is None and d.get_option("mount_detection"):
@@ -158,20 +171,3 @@ class Connection(WarmConnection):
                 raise _Fallback("the container could not be mounted")
         if d._mount_point:
             raise _Fallback("the container is mounted")
-        if os.path.normpath(out_path) != out_path:
-            raise _Fallback("path is not normalised")
-        return out_path
-
-    def _warm_put_fields(self, st):
-        mode = stat.S_IMODE(st.st_mode)
-        if mode > 0o777:
-            raise _Fallback("the file has special mode bits")
-        if st.st_mtime_ns < 0:
-            raise _Fallback("the file is older than 1970")
-        archive = {"mtime": (st.st_mtime_ns + 500000000) // 1000000000}
-        if self._warm_delegate.get_option("remote_user"):
-            archive["default_group"] = True
-        return {"mode": mode, "archive": archive}
-
-    def _warm_put_failed(self, e, out_path):
-        raise _Fallback("the agent could not write the file: %s" % e)

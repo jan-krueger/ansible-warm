@@ -232,6 +232,12 @@ def _peer_uid(sock, path):
     return struct.unpack("iII", data)[1]
 
 
+def _normalised(path):
+    if os.path.normpath(path) != path:
+        raise _Fallback("path is not normalised")
+    return path
+
+
 class _Fallback(Exception):
     pass
 
@@ -463,6 +469,7 @@ class WarmConnection(ConnectionBase):
     _WARM_PLAIN = None
     _WARM_TARGET_OPTIONS = ()
     _WARM_BECOME_METHODS = ()
+    _WARM_PUT_FAILURE_FALLS_BACK = False
 
     def _warm_delegate_name(self):
         raise NotImplementedError
@@ -497,14 +504,8 @@ class WarmConnection(ConnectionBase):
     def _warm_result(self, rc, out, err, in_data, became):
         return rc, out, err
 
-    def _warm_put_path(self, out_path):
-        return out_path
-
-    def _warm_put_fields(self, st):
-        return {"mode": stat.S_IMODE(st.st_mode)}
-
-    def _warm_put_failed(self, e, out_path):
-        raise AnsibleError("failed to transfer file to %s: %s" % (out_path, e))
+    def _warm_put_fields(self, out_path, st):
+        return {"path": out_path, "mode": stat.S_IMODE(st.st_mode)}
 
     def __init__(self, play_context, *args, **kwargs):
         self._warm_created = time.monotonic()
@@ -865,7 +866,6 @@ class WarmConnection(ConnectionBase):
         self._warm_ready()
         if not os.path.isabs(out_path):
             raise _Fallback("relative path")
-        out_path = self._warm_put_path(out_path)
         try:
             size = os.path.getsize(in_path)
         except OSError:
@@ -880,15 +880,16 @@ class WarmConnection(ConnectionBase):
             with open(in_path, "rb") as f:
                 data = f.read()
                 st = os.fstat(f.fileno())
-            request = {"op": "put", "target": target, "path": out_path}
-            request.update(self._warm_put_fields(st))
+            request = dict(self._warm_put_fields(out_path, st), op="put", target=target)
             started, (result, _, _) = self._warm_call(client, target, None, request, data)
             display.vvvv("ansible-warm: put %dB total=%s %s" % (
                 len(data), _ms(started), _timing(result, len(data))), host=self._warm_host())
             return None
         except HubError as e:
+            if e.code == "failed" and self._WARM_PUT_FAILURE_FALLS_BACK:
+                raise _Fallback("the agent could not write the file: %s" % e)
             if e.code == "failed":
-                self._warm_put_failed(e, out_path)
+                raise AnsibleError("failed to transfer file to %s: %s" % (out_path, e))
             self._warm_handle_error(e)
 
     def fetch_file(self, in_path, out_path):

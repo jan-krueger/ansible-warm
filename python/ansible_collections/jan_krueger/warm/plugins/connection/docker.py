@@ -13,13 +13,12 @@ extends_documentation_fragment:
   - jan_krueger.warm.warm_options
 """
 
-import os
 
 from ansible.errors import AnsibleError
 from ansible.module_utils.common.text.converters import to_bytes, to_text
 
 from ansible_collections.jan_krueger.warm.plugins.plugin_utils.warm import (
-    WarmConnection, _Fallback, register_options, upstream_definitions, upstream_version,
+    WarmConnection, _Fallback, _normalised, register_options, upstream_definitions, upstream_version,
 )
 
 UPSTREAM = "community.docker.docker"
@@ -69,6 +68,7 @@ class Connection(WarmConnection):
     has_pipelining = True
     _WARM_PLAIN = "docker"
     _WARM_BECOME_METHODS = BECOME_METHODS
+    _WARM_PUT_FAILURE_FALLS_BACK = True
 
     def __init__(self, play_context, *args, **kwargs):
         super().__init__(play_context, *args, **kwargs)
@@ -133,13 +133,5 @@ class Connection(WarmConnection):
             out = to_bytes(became.success) + b"\n" + out
         return rc, out, err
 
-    def _warm_put_path(self, out_path):
-        if os.path.normpath(out_path) != out_path:
-            raise _Fallback("path is not normalised")
-        return out_path
-
-    def _warm_put_fields(self, st):
-        return {"mode": None}
-
-    def _warm_put_failed(self, e, out_path):
-        raise _Fallback("the agent could not write the file")
+    def _warm_put_fields(self, out_path, st):
+        return {"path": _normalised(out_path), "mode": None}

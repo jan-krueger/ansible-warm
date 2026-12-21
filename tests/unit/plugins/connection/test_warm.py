@@ -885,12 +885,34 @@ class ErrorHandlingTests(unittest.TestCase):
         options = {"warm_enabled": True, "warm_put_max": 1 << 20}
         stub = types.SimpleNamespace(get_option=options.get, _warm_client=lambda: object(), _warm_target=resolve_fails,
                                      _warm_host=lambda: "web1", _shell=None, _WARM_PLAIN="ssh",
-                                     _warm_unavailable=lambda: None, _warm_put_path=lambda path: path)
+                                     _warm_unavailable=lambda: None)
         stub._warm_ready = lambda: warm.Connection._warm_ready(stub)
         stub._warm_handle_error = lambda e: warm.Connection._warm_handle_error(stub, e)
         with tempfile.NamedTemporaryFile() as f:
             with self.assertRaisesRegex(shared._Fallback, "^resolve_failed$"):
                 warm.Connection._warm_fast_put(stub, f.name, "/tmp/x")
+
+    def test_a_put_the_agent_cannot_write_fails_under_ssh_and_falls_back_in_containers(self):
+        def call(client, target, become, request, data):
+            self.assertEqual(request, {"op": "put", "target": {}, "path": "/tmp/x", "mode": 0o600})
+            raise shared.HubError("failed", "no space")
+
+        options = {"warm_enabled": True, "warm_put_max": 1 << 20}
+        for falls_back in (False, True):
+            stub = types.SimpleNamespace(get_option=options.get, _warm_client=lambda: object(), _warm_host=lambda: "web1",
+                                         _warm_target=lambda client, become_user: {}, _warm_call=call,
+                                         _warm_put_fields=lambda path, st: {"path": path, "mode": 0o600},
+                                         _WARM_PUT_FAILURE_FALLS_BACK=falls_back, _warm_ready=lambda: None)
+            with tempfile.NamedTemporaryFile() as f:
+                if falls_back:
+                    with self.assertRaisesRegex(shared._Fallback, "^the agent could not write the file: no space$"):
+                        warm.Connection._warm_fast_put(stub, f.name, "/tmp/x")
+                else:
+                    with self.assertRaisesRegex(shared.AnsibleError, "^failed to transfer file to /tmp/x: no space$"):
+                        warm.Connection._warm_fast_put(stub, f.name, "/tmp/x")
+        self.assertIs(warm.Connection._WARM_PUT_FAILURE_FALLS_BACK, False)
+        self.assertIs(docker.Connection._WARM_PUT_FAILURE_FALLS_BACK, True)
+        self.assertIs(podman.Connection._WARM_PUT_FAILURE_FALLS_BACK, True)
 
     def test_unavailable_hub_falls_back_to_plain_ssh(self):
         with self.assertRaisesRegex(shared._Fallback, "^unavailable$"):
@@ -1315,11 +1337,11 @@ class ContainerTargetTests(unittest.TestCase):
             self.docker_target(extra_env={"A": 1})
 
     def test_docker_puts_only_normalised_paths_with_the_container_umask(self):
-        self.assertEqual(docker.Connection._warm_put_path(None, "/tmp/x"), "/tmp/x")
+        st = os.stat(__file__)
+        self.assertEqual(docker.Connection._warm_put_fields(None, "/tmp/x", st), {"path": "/tmp/x", "mode": None})
         for path in ("/tmp/./x", "/tmp/a/../x", "/tmp//x"):
-            with self.assertRaises(shared._Fallback):
-                docker.Connection._warm_put_path(None, path)
-        self.assertEqual(docker.Connection._warm_put_fields(None, os.stat(__file__)), {"mode": None})
+            with self.assertRaisesRegex(shared._Fallback, "^path is not normalised$"):
+                docker.Connection._warm_put_fields(None, path, st)
 
     def podman_put_stub(self, mount=None, **options):
         options = dict({"remote_user": None, "mount_detection": True}, **options)
@@ -1334,46 +1356,43 @@ class ContainerTargetTests(unittest.TestCase):
         delegate._setup_mount_point = setup
         return types.SimpleNamespace(_warm_delegate=delegate), delegate
 
+    def podman_put_fields(self, stub, path="/tmp/x", mode=0o751, ns=1577934245600000000):
+        st = types.SimpleNamespace(st_mode=0o100000 | mode, st_mtime_ns=ns)
+        stub._warm_refuse_mounted = lambda: podman.Connection._warm_refuse_mounted(stub)
+        return podman.Connection._warm_put_fields(stub, path, st)
+
     def test_podman_puts_through_the_agent_only_where_podman_cp_would_copy(self):
+        expected = {"path": "/tmp/x", "mode": 0o751, "archive": {"mtime": 1577934246}}
         stub, delegate = self.podman_put_stub()
-        self.assertEqual(podman.Connection._warm_put_path(stub, "/tmp/x"), "/tmp/x")
+        self.assertEqual(self.podman_put_fields(stub), expected)
         self.assertEqual(delegate.mounts, 1)
         stub, delegate = self.podman_put_stub(mount_detection=False)
-        self.assertEqual(podman.Connection._warm_put_path(stub, "/tmp/x"), "/tmp/x")
+        self.assertEqual(self.podman_put_fields(stub), expected)
         self.assertEqual(delegate.mounts, 0)
         stub, delegate = self.podman_put_stub(remote_user="ops")
-        self.assertEqual(podman.Connection._warm_put_path(stub, "/tmp/x"), "/tmp/x")
+        self.assertEqual(self.podman_put_fields(stub),
+                         dict(expected, archive={"mtime": 1577934246, "default_group": True}))
         self.assertEqual(delegate.mounts, 1)
-        for stub, why in ((self.podman_put_stub(remote_user="ops:ops")[0], "remote_user names a group"),
-                          (self.podman_put_stub(mount="/merged")[0], "the container is mounted"),
-                          (self.podman_put_stub(mount=RuntimeError("no"))[0], "the container could not be mounted")):
-            with self.assertRaisesRegex(shared._Fallback, "^%s$" % why):
-                podman.Connection._warm_put_path(stub, "/tmp/x")
-        for path in ("/tmp/./x", "/tmp/a/../x", "/tmp//x"):
-            with self.assertRaises(shared._Fallback):
-                podman.Connection._warm_put_path(self.podman_put_stub()[0], path)
         stub, delegate = self.podman_put_stub()
         del delegate._mount_point
-        with self.assertRaisesRegex(shared._Fallback, "^containers.podman has no mount detection the plugin knows$"):
-            podman.Connection._warm_put_path(stub, "/tmp/x")
+        for stub, why in ((self.podman_put_stub(remote_user="ops:ops")[0], "remote_user names a group"),
+                          (self.podman_put_stub(mount="/merged")[0], "the container is mounted"),
+                          (self.podman_put_stub(mount=RuntimeError("no"))[0], "the container could not be mounted"),
+                          (stub, "containers.podman has no mount detection the plugin knows")):
+            with self.assertRaisesRegex(shared._Fallback, "^%s$" % why):
+                self.podman_put_fields(stub)
+        for path in ("/tmp/./x", "/tmp/a/../x", "/tmp//x"):
+            with self.assertRaisesRegex(shared._Fallback, "^path is not normalised$"):
+                self.podman_put_fields(self.podman_put_stub()[0], path)
 
     def test_podman_puts_keep_the_mode_and_the_rounded_mtime_like_podman_cp(self):
-        def st(mode, ns):
-            return types.SimpleNamespace(st_mode=0o100000 | mode, st_mtime_ns=ns)
-
-        plain, _ = self.podman_put_stub()
         for ns, mtime in ((1577934245499999999, 1577934245), (1577934245500000000, 1577934246),
                           (1577934245000000000, 1577934245), (0, 0)):
-            self.assertEqual(podman.Connection._warm_put_fields(plain, st(0o751, ns)),
-                             {"mode": 0o751, "archive": {"mtime": mtime}})
-        as_ops, _ = self.podman_put_stub(remote_user="ops")
-        self.assertEqual(podman.Connection._warm_put_fields(as_ops, st(0o600, 0)),
-                         {"mode": 0o600, "archive": {"mtime": 0, "default_group": True}})
-        for mode, ns in ((0o4755, 0), (0o1777, 0), (0o644, -1)):
-            with self.assertRaises(shared._Fallback):
-                podman.Connection._warm_put_fields(plain, st(mode, ns))
-        with self.assertRaisesRegex(shared._Fallback, "^the agent could not write the file: exists$"):
-            podman.Connection._warm_put_failed(None, shared.HubError("failed", "exists"), "/tmp/x")
+            self.assertEqual(self.podman_put_fields(self.podman_put_stub()[0], ns=ns)["archive"], {"mtime": mtime})
+        for mode, ns, why in ((0o4755, 0, "the file has special mode bits"), (0o1777, 0, "the file has special mode bits"),
+                              (0o644, -1, "the file is older than 1970")):
+            with self.assertRaisesRegex(shared._Fallback, "^%s$" % why):
+                self.podman_put_fields(self.podman_put_stub()[0], mode=mode, ns=ns)
 
     def test_podman_settings_the_agent_cannot_honour_turn_it_off(self):
         for options, why in (({"privilege_escalation_method": "sudo", "container_timeout": 0},
