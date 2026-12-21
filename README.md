@@ -11,7 +11,7 @@ for the whole play.
 - Anything it cannot run exactly like the wrapped plugin falls back to it.
 - Public Ansible interfaces only. ansible-core 2.12 to `devel`.
 
-> Version 0.1. Try it on test systems first.
+> Early release. Try it on test systems first.
 
 ## Install
 
@@ -39,13 +39,26 @@ pipelining = True
 Or `ansible-playbook -c jan_krueger.warm.ssh`, or
 `ansible_connection: jan_krueger.warm.ssh` in the inventory.
 
-Containers: `ansible_connection: jan_krueger.warm.docker` (needs
-`community.docker` 3.13 or later) or `jan_krueger.warm.podman` (needs
-`containers.podman` 1.18.1 or later), with the same inventory variables as
-the collection's plugin. With an older collection the plugin runs the
-collection's plugin unchanged.
+Containers take the same inventory variables as the collection's plugin:
 
-- Check: `-vvv` shows `ansible-warm: agent for HOST as USER (python X) in Nms`.
+```yaml
+# inventory.yml
+all:
+  hosts:
+    web:
+      ansible_connection: jan_krueger.warm.docker   # community.docker 3.13 or later
+    db:
+      ansible_connection: jan_krueger.warm.podman   # containers.podman 1.18.1 or later
+```
+
+With an older collection the plugin runs the collection's plugin unchanged.
+
+- Check: `-vvv` shows `ansible-warm: agent for HOST as USER (python X) in Nms`
+  when an agent starts.
+- Fallbacks: `-vvv` also shows a line such as
+  `ansible-warm: exec via plain ssh (no ssh master yet) total=Nms` for every
+  command or file transfer warm handed to the wrapped plugin, with the
+  reason.
 - Off: `ANSIBLE_WARM_ENABLED=false` makes each plugin the one it wraps.
 
 ## Demo
@@ -77,6 +90,26 @@ runs, first run / repeat run with nothing left to change:
 
 Gains are largest with many small tasks, slow `sudo` and high latency, and
 small when a task's own work dominates, such as installing packages.
+
+Containers on the same machine, time per task after the first, with
+pipelining / without:
+
+| Task | `community.docker.docker` | Mitogen 0.3.55 | `jan_krueger.warm.docker` |
+|---|---|---|---|
+| `ping` | 240 / 627 ms | 10 / 11 ms | 21 / 45 ms |
+| `ping` with `become` | 245 / 627 ms | 10 / 11 ms | 22 / 65 ms |
+| `command` | 266 / 577 ms | 18 / 19 ms | 41 / 63 ms |
+| `copy` | 881 / 1137 ms | 26 / 27 ms | 87 / 109 ms |
+
+| Task | `containers.podman.podman` | Mitogen 0.3.55 | `jan_krueger.warm.podman` |
+|---|---|---|---|
+| `ping` | 303 / 1105 ms | 11 / 11 ms | 34 / 94 ms |
+| `ping` with `become` | 295 / 1166 ms | 12 / 11 ms | 47 / 107 ms |
+| `command` | 326 / 1074 ms | 20 / 19 ms | 64 / 94 ms |
+| `copy` | 1395 / 2276 ms | 27 / 26 ms | 149 / 183 ms |
+
+Mitogen runs modules in its own long-lived interpreter, so it stays ahead
+here; warm forks a fresh process for every task.
 
 ## ansible-warm or Mitogen?
 
