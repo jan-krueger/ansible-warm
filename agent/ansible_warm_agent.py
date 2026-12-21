@@ -21,7 +21,7 @@ import zipfile
 import zipimport
 
 PROTO = 1
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 CAPABILITIES = ["exec", "put", "dedup", "script"]
 
 HELLO, REQUEST, STDIN, STDIN_END, STDOUT, STDERR, RESULT, ERROR = range(1, 9)
