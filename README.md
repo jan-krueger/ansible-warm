@@ -1,15 +1,14 @@
 # ansible-warm
 
-Faster `ssh`, `docker` and `podman` connections for Ansible. Instead of a
-new ssh session or `docker exec`, `sudo` or `su`, and Python start-up for
-every task, it keeps one Python agent per host or container and user running
-for the whole play.
+Faster `ssh`, `docker` and `podman` connections for Ansible: one Python
+agent per host or container and user stays up for the whole play, instead
+of a new session, `sudo` and Python start-up for every task.
 
-- Each plugin wraps the one it replaces: `ansible.builtin.ssh`,
-  `community.docker.docker` or `containers.podman.podman`. Login, keys, jump
-  hosts and engine options stay theirs.
-- Anything it cannot run exactly like the wrapped plugin falls back to it.
-- Public Ansible interfaces only. ansible-core 2.12 to `devel`.
+- Wraps `ansible.builtin.ssh`, `community.docker.docker` or
+  `containers.podman.podman`; login, keys, jump hosts and engine options
+  stay theirs.
+- Falls back to the wrapped plugin whenever it cannot match it exactly.
+- Public Ansible interfaces only; ansible-core 2.12 to `devel`.
 
 > Early release. Try it on test systems first.
 
@@ -21,9 +20,9 @@ pipx inject ansible-core ansible-warm             # pipx
 uv tool install ansible-core --with ansible-warm  # uv
 ```
 
-With pipx or uv, use `ansible` instead of `ansible-core` if that is what you
-installed. Wheels: Linux x86_64 and aarch64 (glibc and musl), macOS Intel
-and Apple silicon. Other platforms build from source with Rust 1.85+.
+pipx or uv: name `ansible` instead of `ansible-core` if you installed that.
+Wheels: Linux x86_64 and aarch64 (glibc, musl), macOS Intel and Apple
+silicon; elsewhere it builds with Rust 1.85+.
 
 ## Use
 
@@ -39,7 +38,7 @@ pipelining = True
 Or `ansible-playbook -c jan_krueger.warm.ssh`, or
 `ansible_connection: jan_krueger.warm.ssh` in the inventory.
 
-Containers take the same inventory variables as the collection's plugin:
+Containers, with the same variables as the collection's plugin:
 
 ```yaml
 # inventory.yml
@@ -51,22 +50,20 @@ all:
       ansible_connection: jan_krueger.warm.podman   # containers.podman 1.18.1 or later
 ```
 
-With an older collection the plugin runs the collection's plugin unchanged.
+Older collections: the collection's plugin runs unchanged.
 
 - Check: `-vvv` shows `ansible-warm: agent for HOST as USER (python X) in Nms`
-  when an agent starts.
-- Fallbacks: `-vvv` also shows a line such as
-  `ansible-warm: exec via plain ssh (no ssh master yet) total=Nms` for every
-  command or file transfer warm handed to the wrapped plugin, with the
-  reason.
-- Off: `ANSIBLE_WARM_ENABLED=false` makes each plugin the one it wraps.
+  for each agent start.
+- Fallbacks: `-vvv` shows `ansible-warm: exec via plain ssh (REASON) total=Nms`
+  for each command or file transfer handed to the wrapped plugin.
+- Off: `ANSIBLE_WARM_ENABLED=false` runs only the wrapped plugin.
 
 ## Demo
 
 ![The same 30-task playbook over ansible.builtin.ssh and over jan_krueger.warm.ssh, side by side](docs/demo.gif)
 
-Real time, recorded in the project's lab: 30 tasks, one host behind a jump
-host with 22 ms latency, passwordless `sudo`.
+Real time, in the project's lab: 30 tasks, one host behind a jump host,
+22 ms latency, passwordless `sudo`.
 
 ## How much faster
 
@@ -76,8 +73,8 @@ host with 22 ms latency, passwordless `sudo`.
 | Same, 2 hosts, one with a `sudo` password and 0.7 s simulated PAM delay | 67 s | 10.5 s |
 | One `ping` with `become`, after the first task | 368 ms | 138 ms |
 
-Popular roles on a fresh Debian 12 VM with 22 ms latency, median of three
-runs, first run / repeat run with nothing left to change:
+Popular roles, fresh Debian 12 VM, 22 ms latency, median of three runs,
+first run / repeat run:
 
 | Role | `ansible.builtin.ssh` | Mitogen 0.3.55 | `jan_krueger.warm.ssh` |
 |---|---|---|---|
@@ -88,11 +85,10 @@ runs, first run / repeat run with nothing left to change:
 | geerlingguy.postgresql | 33 s / 8.6 s | 30 s / 6.0 s | 30 s / 6.1 s |
 | geerlingguy.nginx | 11 s / 5.7 s | 8.8 s / 4.4 s | 9.1 s / 4.1 s |
 
-Gains are largest with many small tasks, slow `sudo` and high latency, and
-small when a task's own work dominates, such as installing packages.
+Biggest gains: many small tasks, slow `sudo`, high latency. Smallest: tasks
+whose own work dominates, such as installing packages.
 
-Containers on the same machine, time per task after the first, with
-pipelining / without:
+Containers on a local engine, per task after the first, pipelining on / off:
 
 | Task | `community.docker.docker` | Mitogen 0.3.55 | `jan_krueger.warm.docker` |
 |---|---|---|---|
@@ -108,30 +104,17 @@ pipelining / without:
 | `command` | 326 / 1074 ms | 20 / 19 ms | 64 / 94 ms |
 | `copy` | 1395 / 2276 ms | 27 / 26 ms | 149 / 183 ms |
 
-Mitogen runs modules in its own long-lived interpreter, so it stays ahead
-here; warm forks a fresh process for every task.
-
 ## ansible-warm or Mitogen?
 
-[Mitogen](https://mitogen.networkgenomics.com/ansible_detailed.html) is
-faster on most of these roles and supports more: connection types such as
-kubectl and lxd, and the `doas` become method.
-ansible-warm makes other trade-offs:
+| | ansible-warm | [Mitogen](https://mitogen.networkgenomics.com/ansible_detailed.html) |
+|---|---|---|
+| Speed | well ahead of vanilla | faster in most of the runs above |
+| Plugs in as | a connection plugin; works with every strategy, including `free` | its own strategy plugins; since ansible-core 2.19 Ansible warns that third-party strategies are deprecated |
+| Modules | Ansible's unchanged payload, a fresh process per task | interpreters reused across tasks; documents its differences from vanilla |
+| Connections | ssh, docker, podman | also kubectl, lxd and others |
+| Become | sudo, su | also doas |
 
-- **Only a connection plugin.** It works with every strategy, including
-  `free` and third-party ones. Mitogen hooks in through its own strategy
-  plugins, and since ansible-core 2.19 Ansible warns that third-party
-  strategy plugins are deprecated and will be removed.
-- **Modules run as in vanilla Ansible.** Every task runs Ansible's unchanged
-  module payload in a fresh process forked from the agent. Mitogen reuses
-  interpreters across tasks and documents its differences from vanilla
-  Ansible.
-- **Public interfaces only.** Nothing in Ansible is patched, and CI tests
-  ansible-core `devel` to catch changes early.
-- **Anything not recognised falls back** to the wrapped plugin, and a
-  differential test suite compares results with it.
-
-Pick Mitogen for the most speed or its connection types, and ansible-warm to
+Pick Mitogen for the most speed or more connection types, ansible-warm to
 stay on Ansible's own strategies and module execution.
 
 ## How it works
@@ -170,10 +153,9 @@ sequenceDiagram
     end
 ```
 
-For docker and podman, the hub starts each agent with `docker exec -i` or
-`podman exec -i` instead of over an ssh master.
-
-Nothing is installed on the host. Hub and agents exit with `ansible-playbook`.
+docker and podman: the hub starts agents with `docker exec -i` or
+`podman exec -i` instead of over an ssh master. Nothing is installed on the
+host; hub and agents exit with `ansible-playbook`.
 
 ## Compatibility
 
@@ -187,26 +169,26 @@ Nothing is installed on the host. Hub and agents exit with `ansible-playbook`.
 | Falls back to the wrapped plugin | Windows hosts, anything not recognised exactly |
 | Pipelining | Recommended. Without it modules still run warm, but Ansible's extra commands per task remain |
 
-A differential test suite runs the same tasks both ways and compares the
-results. Remaining differences: [docs/known-differences.md](docs/known-differences.md).
+A differential test suite compares every result with the wrapped plugin.
+Remaining differences: [docs/known-differences.md](docs/known-differences.md).
 
 ## Security
 
-- Hub: unix socket only, in a `0700` directory, own user only.
-- Agents: only the pipes of their ssh session or `docker`/`podman exec`; no
-  sockets, no ports.
-- Credentials: login never passes through warm. A `become` password goes
-  once to the `sudo` or `su` that starts the agent, and only after the become
-  plugin recognised its prompt, as with `ansible.builtin.ssh` and
-  `community.docker.docker`; never logged or stored. Like
-  `containers.podman.podman`, the podman plugin never sends one.
-- Auditing: `sudo` and `su` log one command per host and user, not per task.
+- Hub: unix socket in a `0700` directory, own user only.
+- Agents: only the pipes of their ssh session or `exec`; no sockets, no
+  ports.
+- Login: never passes through warm.
+- `become` password: sent once to the `sudo` or `su` that starts the agent,
+  after the become plugin recognised the prompt, as `ansible.builtin.ssh`
+  and `community.docker.docker` do; never logged or stored. The podman plugin
+  never sends one, like `containers.podman.podman`.
+- Auditing: `sudo` and `su` log one command per host and user, not per task;
   `warm_audit` logs every operation to the host's syslog.
-- Lifetime: agents exit with their ssh session or `exec`, the hub with
+- Lifetime: agents exit with their session or `exec`; the hub with
   `ansible-playbook` or after 10 idle minutes.
 - Residual risk: with `kernel.yama.ptrace_scope=0`, a process of the login
-  user could hijack the session and use the root agent during a run (plain
-  Ansible: it could read the `become` password). Use `ptrace_scope` ≥ 1.
+  user could hijack the root agent during a run (plain Ansible: read the
+  `become` password). Use `ptrace_scope` ≥ 1.
 - No external security review yet.
 
 ## Options
@@ -222,7 +204,7 @@ Each plugin takes all options of the plugin it wraps, plus:
 | `warm_put_max` | `ANSIBLE_WARM_PUT_MAX` | 16 MiB | Larger files go through the wrapped plugin |
 | `warm_audit` | `ANSIBLE_WARM_AUDIT` | `false` | Log each operation to syslog |
 
-In `ansible.cfg`: section `[warm_connection]`, key without `warm_`
+`ansible.cfg`: section `[warm_connection]`, key without `warm_`
 (`audit = true`). Details: `ansible-doc -t connection jan_krueger.warm.ssh`
 (or `.docker`, `.podman`).
 
